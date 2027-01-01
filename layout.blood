@@ -1,0 +1,99 @@
+/// The split-screen tree. A node is a pane, or two nodes side by side or stacked.
+namespace vein
+
+/// Space between panes, which is also the drag handle.
+pub const GUTTER: f32 = 6.0
+
+pub enum Tree {
+    Leaf { pane: u64 }
+    Split { id: u64, across: bool, ratio: f32, a: Tree, b: Tree }
+}
+
+@derive(Copy)
+pub struct Placed { pub pane: u64, pub rect: ui.Rect }
+
+/// A divider between two panes. `area` is the whole split, so a drag can work out the ratio.
+@derive(Copy)
+pub struct Divider { pub id: u64, pub across: bool, pub rect: ui.Rect, pub area: ui.Rect }
+
+pub struct Layout {
+    pub panes: Vec<Placed> = []
+    /// Places in the grid that only show a small picture: the pane itself is large, or cannot be small.
+    pub cards: Vec<Placed> = []
+    pub dividers: Vec<Divider> = []
+}
+
+pub fn Tree.holds(t: Tree, id: u64) -> bool {
+    let all: Vec<u64> = []
+    Tree.leaves(t, mut all)
+    all.contains(id)
+}
+
+pub fn Tree.leaves(t: Tree, mut out: Vec<u64>) {
+    match t {
+        .Leaf { pane } => out.push(pane)
+        .Split { a, b, .. } => {
+            Tree.leaves(a, mut out)
+            Tree.leaves(b, mut out)
+        }
+    }
+}
+
+/// Splits `target` in two, with `fresh` to its right (`across`) or below it.
+pub fn Tree.split(t: Tree, target: u64, fresh: u64, across: bool, id: u64) -> Tree {
+    match t {
+        .Leaf { pane } => if pane == target {
+            Tree.Split { id, across, ratio: 0.5, a: .Leaf { pane }, b: .Leaf { pane: fresh } }
+        } else {
+            Tree.Leaf { pane }
+        }
+        .Split { id: old, across: dir, ratio, a, b } => Tree.Split {
+            id: old, across: dir, ratio
+            a: Tree.split(a, target, fresh, across, id)
+            b: Tree.split(b, target, fresh, across, id)
+        }
+    }
+}
+
+/// Removes `target` and gives its space to its neighbour. The last pane stays.
+pub fn Tree.close(t: Tree, target: u64) -> Tree {
+    match t {
+        .Leaf { pane } => Tree.Leaf { pane }
+        .Split { id, across, ratio, a, b } => {
+            if a is .Leaf { pane } && pane == target { return b.clone() }
+            if b is .Leaf { pane } && pane == target { return a.clone() }
+            Tree.Split { id, across, ratio, a: Tree.close(a, target), b: Tree.close(b, target) }
+        }
+    }
+}
+
+pub fn Tree.set_ratio(t: Tree, split: u64, want: f32) -> Tree {
+    match t {
+        .Leaf { pane } => Tree.Leaf { pane }
+        .Split { id, across, ratio, a, b } => {
+            let next = if id == split { if want < 0.12 { 0.12 } else if want > 0.88 { 0.88 } else { want } } else { ratio }
+            Tree.Split { id, across, ratio: next, a: Tree.set_ratio(a, split, want), b: Tree.set_ratio(b, split, want) }
+        }
+    }
+}
+
+pub fn Tree.place(t: Tree, area: ui.Rect, mut out: Layout) {
+    match t {
+        .Leaf { pane } => out.panes.push(Placed { pane, rect: area })
+        .Split { id, across, ratio, a, b } => {
+            if across {
+                let room = ui.nonneg_f32(area.w - GUTTER)
+                let left = room * ratio
+                Tree.place(a, ui.Rect { x: area.x, y: area.y, w: left, h: area.h }, mut out)
+                out.dividers.push(Divider { id, across, area, rect: ui.Rect { x: area.x + left, y: area.y, w: GUTTER, h: area.h } })
+                Tree.place(b, ui.Rect { x: area.x + left + GUTTER, y: area.y, w: room - left, h: area.h }, mut out)
+            } else {
+                let room = ui.nonneg_f32(area.h - GUTTER)
+                let top = room * ratio
+                Tree.place(a, ui.Rect { x: area.x, y: area.y, w: area.w, h: top }, mut out)
+                out.dividers.push(Divider { id, across, area, rect: ui.Rect { x: area.x, y: area.y + top, w: area.w, h: GUTTER } })
+                Tree.place(b, ui.Rect { x: area.x, y: area.y + top + GUTTER, w: area.w, h: room - top }, mut out)
+            }
+        }
+    }
+}

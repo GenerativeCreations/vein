@@ -1,0 +1,182 @@
+/// What fills a folder or a whole disk. `native/room.c` goes through the folders and only reads; this keeps
+/// what is on show, and works out how large each thing is drawn.
+namespace vein
+
+/// How a look through the folders stands.
+pub const ROOM_LOOKING: i32 = 1
+pub const ROOM_LOOKED: i32 = 2
+pub const ROOM_TOO_MUCH: i32 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Piece { Folder, File, Rest }
+/// One thing in the picture, or everything smaller put together.
+pub struct Bit { pub kind: Piece, pub id: u64, pub bytes: u64, pub count: u64, pub name: str }
+pub struct Crumb { pub id: u64, pub name: str }
+
+pub struct Space {
+    pub root: str = ""
+    /// A look is under way or its result is held, and an agent asked for it.
+    pub on: bool = false
+    pub agent: bool = false
+    /// The folders walked into, the first one in front.
+    pub trail: Vec<Crumb> = []
+    pub rows: Vec<Bit> = []
+    /// What is in each of `rows`, for the picture.
+    pub below: Vec<Vec<Bit>> = []
+    pub state: i32 = 0
+    pub bytes: u64 = 0
+    pub files: u64 = 0
+    pub unread: u64 = 0
+    pub total: u64 = 0
+    pub left: u64 = 0
+    /// When the rows were read, and whether they are about another folder than the last of the trail.
+    pub at: u64 = 0
+    pub stale: bool = true
+    /// The thing under the pointer, in words.
+    pub over: str = ""
+}
+
+@derive(Eq)
+pub enum Stroll { Into { id: u64, name: str }, Up(u64), Show(str), Here, Over(str) }
+
+/// The path of the folder on show.
+pub fn Space.here(s: Space) -> str {
+    let p = s.root.clone()
+    for i in 1..s.trail.len() { p = join(p, s.trail[i].name) }
+    p
+}
+
+/// Reads what `native/room.c` lists: kind, number, bytes, files and name, each with a stroke behind it.
+pub fn read_bits(text: str, most: u64) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let w: Vec<str> = text.split("/")
+    let i = 0u64
+    while i + 4 < w.len() && out.len() < most {
+        let kind: Piece = match w[i] { "d" => .Folder, "f" => .File, _ => .Rest }
+        out.push(Bit { kind, id: w[i + 1].parse_u64() ?? 0, bytes: w[i + 2].parse_u64() ?? 0, count: w[i + 3].parse_u64() ?? 0, name: w[i + 4].clone() })
+        i += 5
+    }
+    out
+}
+
+pub fn room_bits(id: u64, most: u64) -> Vec<Bit> needs { Native } {
+    let raw: buf<u8> = std.buf.filled<u8>(32768, 0)
+    let n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 32768); Native.room_list(id.to_u32(), mut room) }
+    read_bits(std.text.from_utf8_lossy(std.buf.slice(raw, 0, n)), most)
+}
+
+/// Opens the box on `path` and starts to look.
+pub fn open_room(mut a: App, path: str) needs { Native } {
+    let b = std.bytes.of_str(path)
+    Native.room_ask(b.view_of())
+    let s = Space { root: path.clone(), on: true, state: ROOM_LOOKING, trail: [Crumb { id: 0, name: if leaf_of(path) == "" { path.clone() } else { leaf_of(path) } }] }
+    let total = 0u64
+    let left = 0u64
+    if Native.room_disk(b.view_of(), mut total, mut left) == 1 { s.total = total; s.left = left }
+    a.space = s
+    a.ask = .Room
+    a.note = ""
+}
+
+/// Keeps the picture up to date while the box is open, and forgets everything once it is shut. True when something changed.
+pub fn room_turn(mut a: App, now: u64) -> bool needs { Native } {
+    if !a.space.on { return false }
+    if a.space.agent {
+        // An agent asks again many times a second. One that stopped has gone.
+        if now > a.space.at && now - a.space.at > 5000000000 { Native.room_ask([]); a.space = Space {} }
+        return false
+    }
+    if !(a.ask is .Room) { Native.room_ask([]); a.space = Space {}; return false }
+    if !a.space.stale && (a.space.state != ROOM_LOOKING || now - a.space.at < 400000000) { return false }
+    let bytes = 0u64
+    let files = 0u64
+    let unread = 0u64
+    a.space.state = Native.room_state(mut bytes, mut files, mut unread)
+    a.space.bytes = bytes
+    a.space.files = files
+    a.space.unread = unread
+    a.space.rows = room_bits(a.space.trail[a.space.trail.len() - 1].id, 100)
+    let below: Vec<Vec<Bit>> = []
+    for b in a.space.rows { below.push(if b.kind == .Folder && b.bytes > 0 { room_bits(b.id, 14) } else { [] }) }
+    a.space.below = below
+    a.space.at = now
+    a.space.stale = false
+    true
+}
+
+pub fn stroll(mut a: App, s: Stroll) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if s is .Over(t) { a.space.over = t.clone(); return }
+    // Until the rows of the new folder are there, a second click would be about the old ones.
+    if a.space.stale { return }
+    let id = a.focus()
+    match s {
+        .Into { id, name } => { a.space.trail.push(Crumb { id, name: name.clone() }); a.space.stale = true }
+        .Up(n) => if n + 1 < a.space.trail.len() { a.space.trail.truncate(n + 1); a.space.stale = true }
+        .Show(name) => {
+            let dir = a.space.here()
+            a.ask = .None
+            if a.pane_ix(id) is .Some(k) { a.panes[k].land_on = name.clone() }
+            go(mut a, id, dir)
+            if a.pane_ix(id) is .Some(k) && !a.panes[k].picked.contains(name) { a.note = "$name is hidden. The eye at the top shows hidden files." }
+        }
+        .Here => { let dir = a.space.here(); a.ask = .None; go(mut a, id, dir) }
+        .Over(_) => {}
+    }
+    a.space.over = ""
+}
+
+/// The top of the disk `path` is on.
+pub fn disk_of(path: str) -> str needs { Native } {
+    let raw: buf<u8> = std.buf.filled<u8>(4096, 0)
+    let b = std.bytes.of_str(path)
+    let n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 4096); Native.room_top(b.view_of(), mut room) }
+    if n == 0 { path.clone() } else { std.text.from_utf8_lossy(std.buf.slice(raw, 0, n)) }
+}
+
+// ---- the picture
+
+/// Divides `r` into one box for each size, as near to square as they get. The areas are in step with the sizes.
+pub fn tiles(sizes: Vec<u64>, r: ui.Rect) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let sum = 0.0f64
+    for s in sizes { sum += s.to_f64() }
+    if sum <= 0.0 { for _ in sizes { out.push(ui.Rect { x: r.x, y: r.y, w: 0.0, h: 0.0 }) }; return out }
+    let scale = r.w.to_f64() * r.h.to_f64() / sum
+    let x = r.x.to_f64()
+    let y = r.y.to_f64()
+    let w = r.w.to_f64()
+    let h = r.h.to_f64()
+    let i = 0u64
+    while i < sizes.len() {
+        // A row goes along the shorter side, and takes more as long as its boxes get squarer.
+        let side = if w < h { w } else { h }
+        let row = 0.0f64
+        let big = 0.0f64
+        let low = 0.0f64
+        let n = 0u64
+        let worst = 0.0f64
+        while i + n < sizes.len() {
+            let v = sizes[i + n].to_f64() * scale
+            let b = if n == 0 || v > big { v } else { big }
+            let l = if n == 0 || v < low { v } else { low }
+            let t = row + v
+            let bad = if l <= 0.0 || side <= 0.0 { 1.0e30 } else { let p = side * side * b / (t * t); let q = t * t / (side * side * l); if p > q { p } else { q } }
+            if n > 0 && bad > worst { break }
+            row = t
+            big = b
+            low = l
+            worst = bad
+            n += 1
+        }
+        let deep = if side > 0.0 { row / side } else { 0.0 }
+        let at = 0.0f64
+        for k in i..i + n {
+            let long = if row > 0.0 { side * sizes[k].to_f64() * scale / row } else { 0.0 }
+            out.push(if w < h { ui.Rect { x: (x + at).to_f32(), y: y.to_f32(), w: long.to_f32(), h: deep.to_f32() } } else { ui.Rect { x: x.to_f32(), y: (y + at).to_f32(), w: deep.to_f32(), h: long.to_f32() } })
+            at += long
+        }
+        if w < h { y += deep; h = if h > deep { h - deep } else { 0.0 } } else { x += deep; w = if w > deep { w - deep } else { 0.0 } }
+        i += n
+    }
+    out
+}

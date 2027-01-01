@@ -1,0 +1,401 @@
+/// Pictures beyond the everyday ones: Photoshop files, raw photos, light maps and game textures. Also turns
+/// photos the way the camera was held, which the picture itself does not do.
+namespace vein
+
+/// A picture ready to show, scaled to fit, and how big it really is.
+pub struct Shot { pub pic: image.Image, pub w: u32, pub h: u32 }
+
+const RAWS: str = "cr2 cr3 crw nef nrw arw sr2 srf dng rw2 orf raf pef srw 3fr erf kdc mrw x3f iiq mos rwl"
+
+pub fn is_raw(ext: str) -> bool { ext != "" && " $RAWS ".contains(" $ext ") }
+
+pub fn open_picture(b: [u8], ext: str, most: u32) -> Option<Shot> {
+    if b.len < 12 { return .None }
+    if be32(b, 0) == 0x38425053 { return psd_picture(b, most) }
+    if be32(b, 0) == 0x44445320 { return finish(dds_picture(b), 1, most) }
+    if b[0] == '#' && b[1] == '?' { return finish(hdr_picture(b), 1, most) }
+    if b[0] == 'P' && (b[1] == '5' || b[1] == '2') { return finish(gray_picture(b), 1, most) }
+    if is_raw(ext) {
+        if b[0] == 'F' && b[1] == 'O' && b[2] == 'V' && b[3] == 'b' { if x3f_picture(b) is .Some(p) { return finish(.Some(p), 1, most) } }
+        let turn = raw_turn(b)
+        let (from, to) = biggest_jpeg(b)
+        if to > from {
+            if turn < 2 { turn = jpeg_turn(b[from..to]) }
+            return finish((try image.decode(b[from..to], image.Caps.default())).ok(), turn, most)
+        }
+    }
+    let turn = if b[0] == 0xFF && b[1] == 0xD8 { jpeg_turn(b) } else { 1 }
+    finish((try image.decode(b, image.Caps.default())).ok(), turn, most)
+}
+
+fn finish(move got: Option<image.Image>, turn: u32, most: u32) -> Option<Shot> {
+    let .Some(pic) = move got else { return .None }
+    let w = pic.w
+    let h = pic.h
+    let small = turned_picture(fit_picture(move pic, most), turn)
+    .Some(if turn >= 5 { Shot { pic: small, w: h, h: w } } else { Shot { pic: small, w, h } })
+}
+
+fn be16(b: [u8], at: u64) -> u32 { if at + 2 > b.len { 0 } else { b[at].to_u32() * 256 + b[at + 1].to_u32() } }
+fn be32(b: [u8], at: u64) -> u32 { if at + 4 > b.len { 0 } else { be16(b, at) * 65536 + be16(b, at + 2) } }
+fn le16(b: [u8], at: u64) -> u32 { if at + 2 > b.len { 0 } else { b[at + 1].to_u32() * 256 + b[at].to_u32() } }
+fn le32(b: [u8], at: u64) -> u32 { if at + 4 > b.len { 0 } else { le16(b, at + 2) * 65536 + le16(b, at) } }
+
+// ---- which way up
+
+/// Applies a camera's orientation mark, 1 to 8.
+pub fn turned_picture(move p: image.Image, turn: u32) -> image.Image {
+    if turn < 2 || turn > 8 { return p }
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let across = if turn >= 5 { h } else { w }
+    let down = if turn >= 5 { w } else { h }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    for y in 0..down { for x in 0..across {
+        let (sx, sy) = match turn {
+            2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y)
+            5 => (y, x), 6 => (y, h - 1 - x), 7 => (w - 1 - y, h - 1 - x), _ => (w - 1 - y, x)
+        }
+        let to = (y * across + x) * 4
+        let from = (sy * w + sx) * 4
+        for i in 0..4u64 { out[to + i] = p.pixels[from + i] }
+    } }
+    image.Image { w: across.to_u32(), h: down.to_u32(), pixels: out }
+}
+
+/// The orientation mark in the first folder of a TIFF-shaped block, or 0.
+fn tiff_turn(b: [u8]) -> u32 {
+    if b.len < 16 { return 0 }
+    let small = b[0] == 'I' && b[1] == 'I'
+    if !small && !(b[0] == 'M' && b[1] == 'M') { return 0 }
+    let at = (if small { le32(b, 4) } else { be32(b, 4) }).to_u64()
+    let n = (if small { le16(b, at) } else { be16(b, at) }).to_u64()
+    for i in 0..n {
+        let e = at + 2 + i * 12
+        if e + 12 > b.len { return 0 }
+        if (if small { le16(b, e) } else { be16(b, e) }) == 0x0112 { return if small { le16(b, e + 8) } else { be16(b, e + 8) } }
+    }
+    0
+}
+
+pub fn jpeg_turn(b: [u8]) -> u32 {
+    let at = 2u64
+    while at + 4 < b.len && b[at] == 0xFF {
+        let kind = b[at + 1]
+        if kind == 0xDA || kind == 0xD9 { break }
+        let long = be16(b, at + 2).to_u64()
+        if long < 2 { break }
+        if kind == 0xE1 && at + 2 + long <= b.len && long > 20 && be32(b, at + 4) == 0x45786966 { let t = tiff_turn(b[at + 10..at + 2 + long]); return if t == 0 { 1 } else { t } }
+        at += 2 + long
+    }
+    1
+}
+
+fn raw_turn(b: [u8]) -> u32 {
+    let t = tiff_turn(b)
+    if t != 0 { return t }
+    // Canon's newer files keep the camera's notes in a box of their own.
+    let i = 0u64
+    while i + 40 < b.len && i < 65536 { if b[i] == 'C' && be32(b, i) == 0x434D5431 { return tiff_turn(b[i + 4..b.len]) }; i += 1 }
+    0
+}
+
+/// Every camera hides a finished JPEG in its raw files. The largest one is what the camera showed.
+fn biggest_jpeg(b: [u8]) -> (u64, u64) {
+    let best = 0u64
+    let from = 0u64
+    let i = 0u64
+    while i + 4 < b.len {
+        if b[i] != 0xFF || b[i + 1] != 0xD8 || b[i + 2] != 0xFF { i += 1; continue }
+        let at = i + 2
+        let size = 0u64
+        while at + 9 < b.len && b[at] == 0xFF {
+            let kind = b[at + 1]
+            if kind == 0xC0 || kind == 0xC1 || kind == 0xC2 { size = be16(b, at + 5).to_u64() * be16(b, at + 7).to_u64(); break }
+            // The picture data itself is a kind of JPEG in some raws, which only the maker's program can read.
+            if kind == 0xC3 || kind == 0xDA || kind == 0xD9 { break }
+            at += 2 + be16(b, at + 2).to_u64()
+        }
+        if size > best { best = size; from = i }
+        i += 2
+    }
+    if best == 0 { (0, 0) } else { (from, b.len) }
+}
+
+// ---- Photoshop
+
+/// The finished picture Photoshop keeps beside the layers.
+fn psd_picture(b: [u8], most: u32) -> Option<Shot> {
+    let big = be16(b, 4) == 2
+    let chans = be16(b, 12).to_u64()
+    let h = be32(b, 14).to_u64()
+    let w = be32(b, 18).to_u64()
+    let deep = be16(b, 22).to_u64() / 8
+    let mode = be16(b, 24)
+    if w == 0 || h == 0 || w > 300000 || h > 300000 || chans == 0 || chans > 56 || (deep != 1 && deep != 2) || !(mode == 1 || mode == 2 || mode == 3 || mode == 4 || mode == 8) { return .None }
+    let at = 26u64
+    let colors = at + 4
+    let color_n = be32(b, at).to_u64()
+    at += 4 + color_n
+    at += 4 + be32(b, at).to_u64()
+    let layers = if big { be32(b, at).to_u64() * 4294967296 + be32(b, at + 4).to_u64() } else { be32(b, at).to_u64() }
+    let head: u64 = if big { 8 } else { 4 }
+    // A negative number of layers says that the fourth channel is see-through, not a saved selection.
+    let clear = layers > head + 2 && be16(b, at + head * 2) >= 32768
+    if layers > b.len { return .None }
+    at += head + layers
+    if at + 2 > b.len { return .None }
+    let how = be16(b, at)
+    at += 2
+    if how > 1 { return .None }
+    let need: u64 = match mode { 3 => if clear && chans > 3 { 4 } else { 3 }, 4 => 4, 1 | 8 => if clear && chans > 1 { 2 } else { 1 }, _ => 1 }
+    if chans < need { return .None }
+    let longest = if w > h { w } else { h }
+    let step = (longest + most.to_u64() - 1) / most.to_u64()
+    let tw = (w + step - 1) / step
+    let th = (h + step - 1) / step
+    let raw: Vec<u8> = Vec.filled(tw * th * 4, 255)
+    let row: Vec<u8> = Vec.filled(w * deep, 0)
+    let count: u64 = if big { 4 } else { 2 }
+    let data = if how == 1 { at + chans * h * count } else { at }
+    for c in 0..need {
+        for y in 0..h {
+            let wanted = y % step == 0
+            if how == 0 {
+                if !wanted { continue }
+                let s = at + (c * h + y) * w * deep
+                if s + w * deep > b.len { return .None }
+                for x in 0..tw { raw[(y / step * tw + x) * 4 + c] = b[s + x * step * deep] }
+                continue
+            }
+            let mark = at + (c * h + y) * count
+            let n = (if big { be32(b, mark) } else { be16(b, mark) }).to_u64()
+            if data + n > b.len { return .None }
+            if wanted {
+                unpack_bits(b[data..data + n], mut row)
+                for x in 0..tw { raw[(y / step * tw + x) * 4 + c] = row[x * step * deep] }
+            }
+            data += n
+        }
+    }
+    for i in 0..tw * th {
+        let p = i * 4
+        match mode {
+            1 | 8 => { let g = raw[p]; let a = if need == 2 { raw[p + 1] } else { 255 }; raw[p + 1] = g; raw[p + 2] = g; raw[p + 3] = a }
+            2 => { let g = raw[p].to_u64(); for k in 0..3u64 { raw[p + k] = if color_n >= 768 && colors + k * 256 + g < b.len { b[colors + k * 256 + g] } else { g.to_u8() } } }
+            // Ink is kept upside down here: 255 is bare paper.
+            4 => { let k = raw[p + 3].to_u32(); for j in 0..3u64 { raw[p + j] = (raw[p + j].to_u32() * k / 255).to_u8() }; raw[p + 3] = 255 }
+            _ => {}
+        }
+    }
+    .Some(Shot { pic: image.Image { w: tw.to_u32(), h: th.to_u32(), pixels: raw }, w: w.to_u32(), h: h.to_u32() })
+}
+
+fn unpack_bits(b: [u8], mut out: Vec<u8>) {
+    let i = 0u64
+    let o = 0u64
+    while i < b.len && o < out.len() {
+        let n = b[i].to_u64()
+        i += 1
+        if n < 128 { for _ in 0..n + 1 { if i < b.len && o < out.len() { out[o] = b[i]; o += 1; i += 1 } } }
+        else if n > 128 { if i < b.len { for _ in 0..257 - n { if o < out.len() { out[o] = b[i]; o += 1 } }; i += 1 } }
+    }
+}
+
+// ---- Radiance light maps
+
+fn hdr_picture(b: [u8]) -> Option<image.Image> {
+    let i = 0u64
+    while i + 1 < b.len && !(b[i] == '\n' && b[i + 1] == '\n') { i += 1 }
+    i += 2
+    let j = i
+    while j < b.len && b[j] != '\n' { j += 1 }
+    if j >= b.len { return .None }
+    let words: Vec<str> = std.text.from_utf8_lossy(b[i..j]).split(" ")
+    if words.len() != 4 || words[0] != "-Y" || words[2] != "+X" { return .None }
+    let h = (try std.text.parse_u64(words[1])).ok() ?? 0
+    let w = (try std.text.parse_u64(words[3])).ok() ?? 0
+    if w == 0 || h == 0 || w > 32768 || h > 32768 || w * h > 134217728 { return .None }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255)
+    let line: Vec<u8> = Vec.filled(w * 4, 0)
+    // From light to the numbers a screen takes, the curve every screen has.
+    let shade: Vec<u8> = Vec.filled(4096, 0)
+    for i in 0..4096u64 { let v = i.to_f32() / 4095.0; let a = ui_sqrt(v); let q = ui_sqrt(a); shade[i] = ((if v <= 0.0031308 { v * 12.92 } else { 0.58512238 * a + 0.78314036 * q - 0.36826274 * ui_sqrt(q) }) * 255.0 + 0.5).to_u8() }
+    let at = j + 1
+    for y in 0..h {
+        if at + 4 > b.len { break }
+        if w >= 8 && w < 32768 && b[at] == 2 && b[at + 1] == 2 && be16(b, at + 2).to_u64() == w {
+            at += 4
+            for c in 0..4u64 {
+                let x = 0u64
+                while x < w && at + 1 < b.len {
+                    let n = b[at].to_u64()
+                    at += 1
+                    if n > 128 { for _ in 0..n - 128 { if x < w { line[x * 4 + c] = b[at]; x += 1 } }; at += 1 }
+                    else if n == 0 { return .None }
+                    else { for _ in 0..n { if x < w && at < b.len { line[x * 4 + c] = b[at]; x += 1; at += 1 } } }
+                }
+            }
+        } else {
+            if at + w * 4 > b.len { break }
+            for x in 0..w * 4 { line[x] = b[at + x] }
+            at += w * 4
+        }
+        for x in 0..w {
+            let e = line[x * 4 + 3].to_i64() - 136
+            let k: f32 = if line[x * 4 + 3] == 0 { 0.0 } else { two_to(e) }
+            for c in 0..3u64 { out[(y * w + x) * 4 + c] = shade[(soft(line[x * 4 + c].to_f32() * k) * 4095.0).to_u64()] }
+        }
+    }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out })
+}
+
+/// Light beyond white is bent back softly, so lamps and skies keep their shape. All below stays as it is.
+fn soft(v: f32) -> f32 { if v <= 0.8 { v } else { let t = (v - 0.8) / 0.2; 0.8 + 0.2 * t / (1.0 + t) } }
+
+/// Gray Netpbm pictures, with 8 or 16 bits a point or written as words.
+fn gray_picture(b: [u8]) -> Option<image.Image> {
+    let at = 2u64
+    let nums: Vec<u64> = []
+    let plain = b[1] == '2'
+    let pixels: Vec<u8> = []
+    while nums.len() < 3 {
+        let .Some((n, to)) = next_number(b, at) else { return .None }
+        nums.push(n)
+        at = to
+    }
+    let w = nums[0]
+    let h = nums[1]
+    let top = nums[2]
+    if w == 0 || h == 0 || w > 32768 || h > 32768 || w * h > 134217728 || top == 0 || top > 65535 { return .None }
+    at += 1
+    let step: u64 = if top > 255 { 2 } else { 1 }
+    if !plain && at + w * h * step > b.len { return .None }
+    pixels = Vec.filled(w * h * 4, 255)
+    for i in 0..w * h {
+        let v = 0u64
+        if plain { let .Some((n, to)) = next_number(b, at) else { return .None }; v = n; at = to }
+        else { v = if step == 2 { be16(b, at + i * 2).to_u64() } else { b[at + i].to_u64() } }
+        let g = (if v >= top { 255 } else { v * 255 / top }).to_u8()
+        for c in 0..3u64 { pixels[i * 4 + c] = g }
+    }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels })
+}
+
+/// The next number of a Netpbm head, past blanks and remarks, and where it ends.
+fn next_number(b: [u8], from: u64) -> Option<(u64, u64)> {
+    let i = from
+    while i < b.len && (b[i] <= ' ' || b[i] == '#') { if b[i] == '#' { while i < b.len && b[i] != '\n' { i += 1 } } else { i += 1 } }
+    let start = i
+    let n = 0u64
+    while i < b.len && b[i] >= '0' && b[i] <= '9' && i - start < 9 { n = n * 10 + (b[i] - '0').to_u64(); i += 1 }
+    if i == start { .None } else { .Some((n, i)) }
+}
+
+/// What a Sigma camera showed: a picture of its own beside the raw one, as a JPEG or as plain points.
+fn x3f_picture(b: [u8]) -> Option<image.Image> {
+    let dir = le32(b, b.len - 4).to_u64()
+    let best = 0u64
+    let size = 0u64
+    let many = le32(b, dir + 8).to_u64()
+    for i in 0..(if many > 64 { 64 } else { many }) {
+        let e = dir + 12 + i * 12
+        let at = le32(b, e).to_u64()
+        let kind = le32(b, at + 12)
+        if at + 28 < b.len && le32(b, at) == 0x69434553 && (kind == 3 || kind == 18) && le32(b, at + 16).to_u64() * le32(b, at + 20).to_u64() > size { best = at; size = le32(b, at + 16).to_u64() * le32(b, at + 20).to_u64() }
+    }
+    if size == 0 { return .None }
+    if le32(b, best + 12) == 18 { return (try image.decode(b[best + 28..b.len], image.Caps.default())).ok() }
+    let w = le32(b, best + 16).to_u64()
+    let h = le32(b, best + 20).to_u64()
+    let row = le32(b, best + 24).to_u64()
+    if row < w * 3 || w > 32768 || h > 32768 || best + 28 + row * h > b.len { return .None }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255)
+    for y in 0..h { for x in 0..w { for c in 0..3u64 { out[(y * w + x) * 4 + c] = b[best + 28 + y * row + x * 3 + c] } } }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out })
+}
+
+fn two_to(e: i64) -> f32 { let v: f32 = 1.0; let n = e; while n > 0 { v *= 2.0; n -= 1 }; while n < 0 { v *= 0.5; n += 1 }; v }
+fn ui_sqrt(v: f32) -> f32 { if v <= 0.0 { return 0.0 }; let r: f32 = if v > 1.0 { v } else { 1.0 }; for _ in 0..8u64 { r = (r + v / r) * 0.5 }; r }
+
+// ---- game textures
+
+fn dds_picture(b: [u8]) -> Option<image.Image> {
+    if b.len < 128 || le32(b, 4) != 124 { return .None }
+    let h = le32(b, 12).to_u64()
+    let w = le32(b, 16).to_u64()
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { return .None }
+    let four = be32(b, 84)
+    let at = 128u64
+    // 1, 2 and 3 are the old names of the block kinds, and 5 is the one for surface directions.
+    let kind: u32 = match four { 0x44585431 => 1, 0x44585432 | 0x44585433 => 2, 0x44585434 | 0x44585435 => 3, 0x41544932 | 0x42433555 => 5, _ => 0 }
+    if four == 0x44583130 {
+        at = 148
+        kind = match le32(b, 128) { 70 | 71 | 72 => 1, 73 | 74 | 75 => 2, 76 | 77 | 78 => 3, 82 | 83 | 84 => 5, 27 | 28 | 29 => 20, 86 | 87 | 88 | 90 | 91 | 92 | 93 => 21, _ => 0 }
+    }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255)
+    if kind == 0 || kind >= 20 {
+        let bits = if kind >= 20 { 32 } else { le32(b, 88) }
+        if (kind == 0 && four != 0 && le32(b, 80) % 8 >= 4) || (bits != 32 && bits != 24) { return .None }
+        let n = bits.to_u64() / 8
+        let red_first = kind == 20 || (kind == 0 && le32(b, 92) == 0xFF)
+        let clear = kind >= 20 || le32(b, 80) % 2 == 1
+        if at + w * h * n > b.len { return .None }
+        for i in 0..w * h {
+            let s = at + i * n
+            out[i * 4] = b[s + (if red_first { 0u64 } else { 2 })]
+            out[i * 4 + 1] = b[s + 1]
+            out[i * 4 + 2] = b[s + (if red_first { 2u64 } else { 0 })]
+            if clear && n == 4 { out[i * 4 + 3] = b[s + 3] }
+        }
+        return .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out })
+    }
+    let size: u64 = if kind == 1 { 8 } else { 16 }
+    let across = (w + 3) / 4
+    let down = (h + 3) / 4
+    if at + across * down * size > b.len { return .None }
+    for by in 0..down { for bx in 0..across {
+        let s = at + (by * across + bx) * size
+        let c = if kind == 1 { s } else { s + 8 }
+        let pal: Vec<u32> = []
+        if kind != 5 {
+            let p = le16(b, c)
+            let q = le16(b, c + 2)
+            let one = [(p / 2048) * 255 / 31, (p / 32 % 64) * 255 / 63, (p % 32) * 255 / 31]
+            let two = [(q / 2048) * 255 / 31, (q / 32 % 64) * 255 / 63, (q % 32) * 255 / 31]
+            for k in 0..4u32 { for j in 0..3u64 {
+                pal.push(if k == 0 { one[j] } else if k == 1 { two[j] } else if p > q || kind != 1 { if k == 2 { (one[j] * 2 + two[j]) / 3 } else { (one[j] + two[j] * 2) / 3 } } else if k == 2 { (one[j] + two[j]) / 2 } else { 0 })
+            } }
+            let bits = le32(b, c + 4)
+            for i in 0..16u64 {
+                let x = bx * 4 + i % 4
+                let y = by * 4 + i / 4
+                let k = (bits >> (i * 2).to_u32()) % 4
+                if x >= w || y >= h { continue }
+                let o = (y * w + x) * 4
+                for j in 0..3u64 { out[o + j] = pal[k.to_u64() * 3 + j].to_u8() }
+                if kind == 1 && k == 3 && p <= q { out[o + 3] = 0 }
+                if kind == 2 { out[o + 3] = ((le16(b, s + i / 4 * 2) >> (i % 4 * 4).to_u32()) % 16 * 17).to_u8() }
+            }
+            if kind == 3 { ramp(b, s, mut out, w, h, bx, by, 3) }
+        } else {
+            ramp(b, s, mut out, w, h, bx, by, 0)
+            ramp(b, s + 8, mut out, w, h, bx, by, 1)
+        }
+    } }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out })
+}
+
+/// One channel of a 4 by 4 block, kept as two ends and sixteen steps between them.
+fn ramp(b: [u8], s: u64, mut out: Vec<u8>, w: u64, h: u64, bx: u64, by: u64, chan: u64) {
+    let p = b[s].to_u32()
+    let q = b[s + 1].to_u32()
+    for i in 0..16u64 {
+        let bit = i * 3
+        let k = ((b[s + 2 + bit / 8].to_u32() + (if bit / 8 < 5 { b[s + 3 + bit / 8].to_u32() * 256 } else { 0 })) >> (bit % 8).to_u32()) % 8
+        let x = bx * 4 + i % 4
+        let y = by * 4 + i / 4
+        if x >= w || y >= h { continue }
+        out[(y * w + x) * 4 + chan] = (if k == 0 { p } else if k == 1 { q } else if p > q { (p * (8 - k) + q * (k - 1)) / 7 } else if k == 6 { 0 } else if k == 7 { 255 } else { (p * (6 - k) + q * (k - 1)) / 5 }).to_u8()
+    }
+}

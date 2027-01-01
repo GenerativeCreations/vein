@@ -1,0 +1,86 @@
+/// Colours and the small pieces every part of the window is built from.
+namespace vein
+
+@derive(Copy)
+pub struct Paint {
+    pub back: ui.Color, pub card: ui.Color, pub raised: ui.Color, pub line: ui.Color
+    pub text: ui.Color, pub soft: ui.Color, pub faint: ui.Color
+    pub accent: ui.Color, pub hover: ui.Color, pub picked: ui.Color, pub on_accent: ui.Color
+    /// The accent under white words: dark enough to read them on.
+    pub fill: ui.Color
+    pub light: bool
+    /// The panel a person picked, for colors that have to be read on it. Nothing with Vein's own.
+    pub own: u32 = UNOWNED
+}
+pub const UNOWNED: u32 = 0xFFFF_FFFF
+
+pub fn paint_of(light: bool) -> Paint {
+    if light {
+        Paint {
+            back: rgb(0xECEDF0), card: rgb(0xFFFFFF), raised: rgb(0xF5F5F7), line: rgb(0xD9DAE0)
+            text: rgb(0x1B1C20), soft: rgb(0x5C5F6A), faint: rgb(0x666976)
+            accent: rgb(0xC8324A), hover: ui.Color.from_rgb(0x000000, 0.05), picked: ui.Color.from_rgb(0xC8324A, 0.10)
+            on_accent: rgb(0xFFFFFF), fill: rgb(0xC8324A), light
+        }
+    } else {
+        Paint {
+            back: rgb(0x121317), card: rgb(0x1A1B20), raised: rgb(0x25272E), line: rgb(0x2E3038)
+            text: rgb(0xE9EAEE), soft: rgb(0xA3A6B2), faint: rgb(0x9598A5)
+            accent: rgb(0xE5566B), hover: ui.Color.from_rgb(0xFFFFFF, 0.055), picked: ui.Color.from_rgb(0xE5566B, 0.12)
+            on_accent: rgb(0xFFFFFF), fill: rgb(0xC8324A), light
+        }
+    }
+}
+
+pub fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+
+pub fn ink(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+/// One line of text that takes the room left and is cut at the edge.
+pub fn line(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, h: f32, size: f32, face: u8, color: ui.Color) {
+    let s = ink(mut v, size, face, color)
+    v.text_box(key, text, w, fixed(h), s)
+}
+
+/// A square button with a symbol. `lit` shows a switch that is on.
+pub fn tool(mut v: ui.View<Msg>, c: Paint, key: str, symbol: Icon, name: str, lit: bool, able: bool, move msg: Msg) {
+    let tint = if !able { c.faint.with_alpha(0.45) } else if lit { c.accent } else { c.soft }
+    let st = v.style(ui.Style {
+        radius: 7.0, bg: .Some(if lit { c.picked } else { ui.Color.clear() })
+        hover_bg: if able { .Some(c.hover) } else { .None }
+    })
+    v.row(key, ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        glyph(mut v, "i", symbol, 15.0, tint, false)
+    }
+    if able { v.on_click(move msg); v.describe_click_label(name) }
+}
+
+pub fn tone_color(c: Paint, t: syntax.Tone) -> ui.Color {
+    let dark = !c.light
+    match t {
+        .Keyword => tone(c, if dark { 0xE98BA0 } else { 0xB0264A })
+        .StringLit | .Addition => tone(c, if dark { 0xA8CF8E } else { 0x3F7A28 })
+        .Comment => c.faint
+        .Number | .Constant => tone(c, if dark { 0xE0B072 } else { 0x9A5B00 })
+        .Type => tone(c, if dark { 0x7FC8D8 } else { 0x0F7287 })
+        .Function => tone(c, if dark { 0x8FB4F5 } else { 0x2456B8 })
+        .Property | .Parameter => tone(c, if dark { 0xC9B8F0 } else { 0x6B42B8 })
+        .Deletion => c.accent
+        .Operator | .Punctuation => c.soft
+        _ => c.text
+    }
+}
+
+/// A color of code, moved until it is read on a panel of the person's own.
+priv fn tone(c: Paint, x: u32) -> ui.Color { rgb(if c.own == UNOWNED { x } else { readable(x, if c.light { 0x000000 } else { 0xFFFFFF }, [c.own], 4.5) }) }
+
+pub fn kind_color(k: Kind) -> ui.Color {
+    rgb(match k {
+        .Folder => 0xE0A94B, .Image => 0x55B58A, .Text => 0x7E8CA8, .Markdown => 0x6D8BE0, .Table => 0x4BA36B
+        .Audio => 0xC77BD8, .Video => 0xE0705A, .Document => 0xD25353, .App | .Web | .Edit => 0x4F9BD9, .Archive => 0xB98A5A, .Book => 0xC9A13B, .Model => 0x5FB0C9, .Binary => 0x7A7D88
+    })
+}

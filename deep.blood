@@ -1,0 +1,602 @@
+/// The two optional models, which run in helper processes that `native/brain.c` starts.
+///
+/// The seeker (EmbeddingGemma 2) turns text, pictures and sound into vectors that can be compared
+/// with a typed search. The decider (d1) picks from lists: a folder, tags, what a search is after.
+/// It only ever suggests.
+namespace vein
+
+pub const SEEKER: u32 = 0
+pub const DECIDER: u32 = 1
+
+pub const BRAIN_MISSING: i32 = 0
+pub const BRAIN_OFF: i32 = 1
+pub const BRAIN_STARTING: i32 = 2
+pub const BRAIN_READY: i32 = 3
+pub const BRAIN_BROKEN: i32 = 4
+pub const BRAIN_NO_RUNTIME: i32 = 5
+
+pub const FETCH_IDLE: i32 = 0
+pub const FETCH_RUNNING: i32 = 1
+pub const FETCH_DONE: i32 = 2
+pub const FETCH_FAILED: i32 = 3
+pub const FETCH_NO_ROOM: i32 = 4
+
+/// What `Brain.ask` puts between the two halves of a question.
+pub const MEDIA_NONE: u32 = 0
+pub const MEDIA_PICTURE: u32 = 1
+pub const MEDIA_STILL: u32 = 2
+pub const MEDIA_SOUND: u32 = 3
+
+pub extern service Brain {
+    fn state(which: u32) -> i32 = "vein_brain_state"
+    fn wake(which: u32) = "vein_brain_wake"
+    fn rest(which: u32) = "vein_brain_rest"
+    fn ask(which: u32, id: u64, media: u32, path: [u8], head: [u8], file: [u8], tail: [u8]) -> i32 = "vein_brain_ask"
+    fn answer(mut which: u32, mut id: u64, mut len: u64, mut out: [u8]) -> i32 = "vein_brain_answer"
+    fn free_memory() -> u64 = "vein_free_memory"
+    fn fetch(go: u32) = "vein_fetch"
+    fn fetch_state(mut done: u64, mut total: u64) -> i32 = "vein_fetch_state"
+}
+
+/// What the window shows about the models.
+pub struct Brains {
+    pub seeker: i32 = 0
+    pub decider: i32 = 0
+    pub fetch: i32 = 0
+    pub done: u64 = 0
+    pub total: u64 = 0
+    /// Files the seeker has looked at below the folder being searched, and how many there are.
+    pub looked: u64 = 0
+    pub of: u64 = 0
+}
+
+/// Suggestions for one file. Nothing happens until the person presses the button.
+pub struct Advice {
+    pub path: str = ""
+    pub asked: bool = false
+    pub done: bool = false
+    pub failed: bool = false
+    pub folders: Vec<str> = []
+    /// The suggested folder, or "" for none.
+    pub folder: str = ""
+    pub move_it: bool = false
+    pub tags: Vec<str> = []
+    pub on: Set<str> = Set.new()
+}
+
+pub const VEC: u64 = 256
+const WIDE: u64 = 768
+const ID_QUERY: u64 = 1
+const ID_INTENT: u64 = 2
+const ID_ADVICE: u64 = 100
+const ID_FILE: u64 = 1000000
+const MOST_SEEN: u64 = 120000
+const REST_AFTER: u64 = 300000000000
+
+pub struct Deep {
+    /// One row per file ever looked at: its path, size and date, and its vector. A row of zeros
+    /// means the model could not read it.
+    paths: Vec<str> = []
+    stamps: Vec<str> = []
+    cells: Vec<u8> = []
+    at: Map<str, u32> = Map.new()
+    /// Row plus one for each item of the index, or 0.
+    pub rows: Vec<u32> = []
+    root: str = ""
+    next_media: u64 = 0
+    next_text: u64 = 0
+    looked: u64 = 0
+    of: u64 = 0
+    counted: u64 = 0
+    /// Files being asked about: item, path and stamp.
+    waiting: Map<u64, Asked> = Map.new()
+    heavy: u64 = 0
+    next: u64 = 0
+    pub query: str = ""
+    pub vector: Vec<u8> = []
+    sent: str = ""
+    intent_sent: str = ""
+    typed: str = ""
+    typed_at: u64 = 0
+    used: u64 = 0
+    used_decider: u64 = 0
+    unsaved: bool = false
+    saved_at: u64 = 0
+    pub opened: bool = false
+    advice_id: u64 = 0
+    without_picture: bool = false
+}
+
+struct Asked { item: u64, path: str, stamp: str, heavy: bool }
+
+// ---- words to and from the models
+
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// The first vector in an answer, cut to `VEC` numbers, at length one and one byte each.
+pub fn read_vector(b: [u8]) -> Vec<u8> {
+    let key = std.bytes.of_str("\"embedding\":")
+    let .Some(from) = place_of(b, key.view_of()) else { return [] }
+    let nums: Vec<f32> = []
+    let i = from + key.len()
+    while i < b.len() && b[i] == '[' { i += 1 }
+    let start = i
+    while i < b.len() && nums.len() < VEC {
+        if b[i] == ',' || b[i] == ']' {
+            let n = (try std.num.parse_f64(std.text.from_utf8_lossy(b[start..i]).trim())).ok()
+            let .Some(x) = n else { return [] }
+            nums.push(x.to_f32())
+            start = i + 1
+            if b[i] == ']' { break }
+        }
+        i += 1
+    }
+    if nums.len() < VEC { return [] }
+    let sum = 0.0f32
+    for x in nums { sum += x * x }
+    if sum <= 0.0 { return [] }
+    let k = 127.0 / std.f32.sqrt(sum)
+    let out: Vec<u8> = []
+    for x in nums {
+        // Cut vectors have a few large numbers; none can pass 127 because the length is one.
+        let v = (x * k + (if x < 0.0 { -0.5 } else { 0.5 })).to_i32()
+        out.push(if v < 0 { (v + 256).to_u8() } else { v.to_u8() })
+    }
+    out
+}
+
+/// How much a match by the large model adds. Unrelated files land near 0.6 and real matches
+/// between 0.67 and 0.86, measured on photos, recordings and notes.
+pub fn deep_score(v: f32, nearest: f32) -> f32 {
+    if v < 0.645 || v < nearest - 0.12 { return 0.0 }
+    let s = 0.35 + (v - 0.645) * 3.0
+    if s > 0.95 { 0.95 } else { s }
+}
+
+/// A value inside an answer: the choice made for one question, when it is sure enough.
+pub fn choice_of(b: [u8], id: str, sure: f64) -> str {
+    let c = std.json.Cursor.new(b)
+    let r = try choice_in(c, id, sure)
+    r.ok() ?? ""
+}
+
+priv fn choice_in(c: std.json.Cursor, id: str, sure: f64) -> str fails { std.json.Bad } {
+    let q = c.field("answers")?.field(id)?
+    let p = q.f64_or("confidence", 0.0)?
+    if p < sure { return "" }
+    q.str_or("choice", "")?
+}
+
+/// The options picked for a question that allows several.
+pub fn choices_of(b: [u8], id: str) -> Vec<str> { (try choices_in(std.json.Cursor.new(b), id)).ok() ?? [] }
+
+priv fn choices_in(c: std.json.Cursor, id: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let q = c.field("answers")?.field(id)?
+    let got = q.opt_field("choices")?
+    let .Some(list) = got else { return out }
+    while list.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    out
+}
+
+/// A list question. `hints` gives each option a line of explanation, or "".
+pub fn list_question(id: str, text: str, options: Vec<str>, hints: Vec<str>, many: bool) -> str {
+    let q = "${quoted(id)}:{\"type\":\"choice\",\"instructions\":${quoted(text)}"
+    if many { q.push(",\"multiple\":true") }
+    q.push(",\"criteria\":{")
+    for i in 0..options.len() {
+        if i > 0 { q.push(",") }
+        q.push(quoted(options[i]))
+        q.push(":")
+        q.push(if i < hints.len() && hints[i] != "" { quoted(hints[i]) } else { "null" })
+    }
+    q.push("}}")
+    q
+}
+
+pub const NO_FOLDER: str = "none of these"
+
+pub fn intent_question(query: str) -> str {
+    let kind = list_question("kind", "What kind of file is the search asking for?",
+        ["image", "video", "audio", "document", "folder", "any"],
+        ["Photos or pictures", "Videos", "Sound or music", "Documents, text or PDF", "A folder", "No particular kind"], false)
+    let when = list_question("when", "What time does the search name?",
+        ["today", "this week", "this month", "this year", "none"], ["", "", "", "", "No time is named"], false)
+    "{\"state\":${quoted("Search: $query")},\"questions\":{$kind,$when}}"
+}
+
+pub fn wants(want: str, k: Kind) -> bool {
+    match want {
+        "image" => k is .Image, "video" => k is .Video, "audio" => k is .Audio, "folder" => k is .Folder
+        "document" => k is .Document | .Text | .Markdown | .Table
+        _ => false
+    }
+}
+
+pub fn days_of(when: str) -> u64 { match when { "today" => 1, "yesterday" => 2, "last week" => 14, "last month" => 62, "last year" => 731, "this week" => 7, "this month" => 31, "this year" => 366, _ => 0 } }
+
+pub const COLOURS: Vec<str> = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Gray"]
+pub const TAGS: Vec<str> = ["invoice", "receipt", "contract", "recipe", "photo", "screenshot", "drawing", "code", "note", "ticket", "medical", "game", "person", "animal", "food", "travel", "music", "school", "work"]
+
+// ---- the store of vectors
+
+const SEEN_MARK: str = "VEINSEEN1"
+
+pub fn Deep.row_of(d: Deep, path: str, stamp: str) -> Option<u32> {
+    let got = (try d.at.get(path)).ok()
+    let .Some(r) = got else { return .None }
+    if d.stamps[r.to_u64()] == stamp { .Some(r) } else { .None }
+}
+
+/// Keeps a file's vector, in place of an older one. An empty vector is kept as zeros.
+pub fn Deep.keep(mut d: Deep, path: str, stamp: str, vector: Vec<u8>) -> u32 {
+    let v = if vector.len() == VEC { vector.clone() } else { Vec.filled(VEC, 0) }
+    d.unsaved = true
+    if (try d.at.get(path)).ok() is .Some(r) {
+        let from = r.to_u64() * VEC
+        for i in 0..VEC { d.cells[from + i] = v[i] }
+        d.stamps[r.to_u64()] = stamp.clone()
+        return r
+    }
+    let r = d.paths.len().to_u32()
+    d.paths.push(path.clone())
+    d.stamps.push(stamp.clone())
+    for x in v { d.cells.push(x) }
+    let _ = d.at.insert(path.clone(), r)
+    r
+}
+
+pub fn Deep.packed(d: Deep) -> Vec<u8> {
+    let out = std.bytes.of_str("$SEEN_MARK\n")
+    for i in 0..d.paths.len() {
+        for x in std.bytes.of_str("${d.stamps[i]}|${d.paths[i]}\n") { out.push(x) }
+        for x in d.cells[i * VEC..(i + 1) * VEC] { out.push(x) }
+    }
+    out
+}
+
+/// Reads what `packed` wrote, and stops at the first thing that does not fit.
+pub fn Deep.unpack(mut d: Deep, b: [u8]) {
+    let i = SEEN_MARK.len() + 1
+    if b.len() < i || std.text.from_utf8_lossy(b[0..i]) != "$SEEN_MARK\n" { return }
+    while i < b.len() {
+        let to = i
+        while to < b.len() && b[to] != 10 { to += 1 }
+        if to + 1 + VEC > b.len() { return }
+        let line = std.text.from_utf8_lossy(b[i..to])
+        let cut = (try line.find("|")).ok()
+        let .Some(c) = cut else { return }
+        let _ = d.keep(line[c + 1..].clone(), line[0..c].clone(), b[to + 1..to + 1 + VEC].to_vec())
+        i = to + 1 + VEC
+    }
+    d.unsaved = false
+}
+
+/// The large model's opinion of every item in the index: -1 where it has none yet.
+pub fn Deep.scores(d: Deep, query: str, count: u64) -> Vec<f32> {
+    if d.vector.is_empty() || d.query != query { return [] }
+    let out: Vec<f32> = Vec.filled(count, -1.0)
+    let nearest = 0.0f32
+    for i in 0..count {
+        if i >= d.rows.len() || d.rows[i] == 0 { continue }
+        let r = (d.rows[i] - 1).to_u64()
+        out[i] = alike(d.cells[r * VEC..(r + 1) * VEC], d.vector.view_of())
+        if out[i] > nearest { nearest = out[i] }
+    }
+    for i in 0..count { if out[i] >= 0.0 { out[i] = deep_score(out[i], nearest) } }
+    out
+}
+
+priv fn is_media(k: Kind) -> bool { k is .Image | .Video | .Audio }
+priv fn is_text(k: Kind) -> bool { k is .Text | .Markdown | .Table }
+
+/// Sound formats the model reads as they are.
+priv fn media_of(path: str, k: Kind) -> u32 {
+    let e = ext_of(leaf_of(path))
+    match k {
+        .Image => if e == "jpg" || e == "jpeg" || e == "png" || e == "bmp" || e == "gif" { MEDIA_PICTURE } else { MEDIA_STILL }
+        .Video | .Document => MEDIA_STILL
+        .Audio => if e == "mp3" || e == "wav" || e == "flac" { MEDIA_SOUND } else { MEDIA_NONE }
+        _ => MEDIA_NONE
+    }
+}
+
+priv fn send(which: u32, id: u64, media: u32, path: str, head: str, file: str, tail: str) -> bool needs { Brain } {
+    let p = std.bytes.of_str(path)
+    let h = std.bytes.of_str(head)
+    let f = std.bytes.of_str(file)
+    let t = std.bytes.of_str(tail)
+    Brain.ask(which, id, media, p.view_of(), h.view_of(), f.view_of(), t.view_of()) == 1
+}
+
+/// Finds the next item of one sort that has no vector yet and asks about it.
+priv fn Deep.next_file(mut d: Deep, ix: Index, media: bool, until: u64) needs { Brain, Native, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let i = if media { d.next_media } else { d.next_text }
+        if i >= ix.items.len() || std.sys.Clock.now() > until { return }
+        if media { d.next_media += 1 } else { d.next_text += 1 }
+        let k = ix.items[i].kind
+        if !(if media { is_media(k) } else { is_text(k) }) { continue }
+        let path = ix.items[i].path.clone()
+        let st = (try std.sys.Fs.stat(path)).ok()
+        let .Some(s) = st else { d.looked += 1; continue }
+        let stamp = "${s.len},${s.modified.ns}"
+        if d.row_of(path, stamp) is .Some(r) { d.rows[i] = r + 1; d.looked += 1; continue }
+        let raw = std.bytes.of_str(path)
+        if s.len == 0 || d.paths.len() >= MOST_SEEN || Native.is_away(raw.view_of()) == 1 { d.looked += 1; continue }
+        let how = if media { media_of(path, k) } else { MEDIA_NONE }
+        if media && how == MEDIA_NONE { d.looked += 1; continue }
+        let ok = false
+        d.next += 1
+        let id = ID_FILE + d.next
+        if media { ok = send(SEEKER, id, how, "/embedding", "{\"content\":{\"prompt_string\":\"@MARK@\",\"multimodal_data\":[\"", path, "\"]}}") }
+        else {
+            let b = (try read_head(path, 4096)).ok() ?? []
+            if looks_binary(b.view_of()) { d.looked += 1; continue }
+            let text = cut_text(decode_text(b.view_of()), 1500)
+            ok = send(SEEKER, id, MEDIA_NONE, "/embedding", "{\"content\":${quoted("title: ${leaf_of(path)} | text: $text")}}", "", "")
+        }
+        if !ok { if media { d.next_media -= 1 } else { d.next_text -= 1 }; return }
+        if media { d.heavy += 1 }
+        let _ = d.waiting.insert(id, Asked { item: i, path, stamp, heavy: media })
+        return
+    }
+}
+
+/// Takes in every answer that has arrived. True when the window should change.
+priv fn Deep.hear(mut d: Deep, mut a: App, now: u64) -> bool needs { Brain } {
+    let changed = false
+    let raw: buf<u8> = std.buf.filled<u8>(262144, 0)
+    loop {
+        let which = 0u32
+        let id = 0u64
+        let len = 0u64
+        let got = {
+            let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 262144)
+            Brain.answer(mut which, mut id, mut len, mut room)
+        }
+        if got == 0 { return changed }
+        let b = std.buf.slice(raw, 0, len)
+        if which == SEEKER { d.used = now } else { d.used_decider = now }
+        if id == ID_QUERY {
+            d.vector = read_vector(b)
+            d.query = d.sent.clone()
+            if d.vector.is_empty() { d.sent = "" }
+            a.find.dirty = true
+            a.quick.dirty = true
+            changed = true
+        } else if id == ID_INTENT {
+            if d.intent_sent == a.find.query && !a.find.spoken {
+                let kind = choice_of(b, "kind", 0.6)
+                let when = choice_of(b, "when", 0.6)
+                a.find.want = if kind == "any" { "" } else { kind }
+                a.find.when = if when == "none" { "" } else { when }
+                a.find.dirty = true
+                changed = true
+            }
+        } else if id >= ID_FILE {
+            if (try d.waiting.get(id)).ok() is .Some(w) {
+                let _ = d.waiting.remove(id)
+                if w.heavy { d.heavy -= 1 }
+                // Nothing at all came back: the helper stopped, so the file is asked about next time.
+                if len > 0 || Brain.state(SEEKER) == BRAIN_READY {
+                    let r = d.keep(w.path, w.stamp, read_vector(b))
+                    if w.item < d.rows.len() { d.rows[w.item] = r + 1 }
+                    d.looked += 1
+                    if a.find.open && d.vector.len() > 0 && now - d.counted > 700000000 { d.counted = now; a.find.dirty = true }
+                    changed = true
+                }
+            }
+        } else if id == d.advice_id && !a.advice.done {
+            changed = true
+            if len == 0 && !d.without_picture { d.without_picture = true; a.advice.asked = false; continue }
+            a.advice.done = true
+            a.advice.failed = len == 0
+            let pick = choice_of(b, "folder", 0.4)
+            if pick != "" && pick != NO_FOLDER { for f in a.advice.folders { if leaf_of(f) == pick { a.advice.folder = f.clone(); break } } }
+            for t in choices_of(b, "tags") { let _ = a.advice.on.insert(t.clone()) }
+        }
+    }
+    changed
+}
+
+/// Asks what folder and tags fit. A picture goes along when the file has one.
+priv fn Deep.ask_advice(mut d: Deep, mut a: App) needs { Brain, Native, std.sys.Fs } {
+    let path = a.advice.path.clone()
+    let k = kind_of(leaf_of(path), false)
+    let state = "File name: ${leaf_of(path)}\nIn folder: ${leaf_of(parent_of(path))}"
+    let raw = std.bytes.of_str(path)
+    let away = Native.is_away(raw.view_of()) == 1
+    let media = if d.without_picture || away || k is .Audio { MEDIA_NONE } else { media_of(path, k) }
+    if is_text(k) && !away {
+        let b = (try read_head(path, 4096)).ok() ?? []
+        if !looks_binary(b.view_of()) { state = "$state\nContents: ${cut_text(decode_text(b.view_of()), 1500)}" }
+    }
+    let names: Vec<str> = []
+    for f in a.advice.folders { names.push(leaf_of(f)) }
+    let questions = list_question("tags", "Which tags fit this file?", for_model(a.advice.tags), [], true)
+    if !names.is_empty() {
+        names.push(NO_FOLDER.clone())
+        questions = "$questions,${list_question("folder", "Which folder does this file belong in?", names, [], false)}"
+    }
+    let tail = "\"state\":${quoted(state)},\"questions\":{$questions}}"
+    d.next += 1
+    d.advice_id = ID_ADVICE + d.next % 900000
+    let ok = if media == MEDIA_NONE { send(DECIDER, d.advice_id, media, "/v1/systemone", "{", "", tail) }
+        else { send(DECIDER, d.advice_id, media, "/v1/systemone", "{\"images\":[\"data:image/jpeg;base64,", path, "\"],$tail") }
+    if ok { a.advice.asked = true }
+}
+
+/// One turn of the loop: answers in, questions out. True when the window should change.
+pub fn Deep.turn(mut d: Deep, mut a: App, ix: Index) -> bool needs { Brain, Native, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let changed = d.hear(mut a, now)
+    let seeker = Brain.state(SEEKER)
+    let decider = Brain.state(DECIDER)
+    if seeker != a.brains.seeker || decider != a.brains.decider { changed = true }
+    a.brains.seeker = seeker
+    a.brains.decider = decider
+    let done = 0u64
+    let total = 0u64
+    let fetch = Brain.fetch_state(mut done, mut total)
+    if fetch != a.brains.fetch || done / 2000000 != a.brains.done / 2000000 { changed = true }
+    a.brains.fetch = fetch
+    a.brains.done = done
+    a.brains.total = total
+
+    if a.ask is .Suggest && !a.advice.asked {
+        d.used_decider = now
+        if decider == BRAIN_OFF { Brain.wake(DECIDER) }
+        if decider == BRAIN_READY { d.ask_advice(mut a) }
+    }
+    if a.quick.open {
+        // Programs and names need no model. It wakes for words that describe something.
+        let q = a.quick.query.trim()
+        if q != d.typed { d.typed = q.clone(); d.typed_at = now }
+        if q.contains(" ") && now - d.typed_at > 180000000 {
+            if seeker == BRAIN_OFF && !ix.items.is_empty() { Brain.wake(SEEKER); d.used = now }
+            if seeker == BRAIN_READY && d.sent != q {
+                if send(SEEKER, ID_QUERY, MEDIA_NONE, "/embedding", "{\"content\":${quoted("task: search result | query: $q")}}", "", "") { d.sent = q.clone() }
+            }
+        }
+    } else if a.find.open {
+        if !d.opened {
+            d.opened = true
+            d.used = now
+            // Reading what a search asks for is a nicety, so it only runs when memory is plentiful.
+            if decider == BRAIN_OFF && Brain.free_memory() > 6000 { Brain.wake(DECIDER); d.used_decider = now }
+        }
+        if seeker == BRAIN_OFF && !ix.items.is_empty() { Brain.wake(SEEKER); d.used = now }
+        let q = a.find.query.trim()
+        if q != d.typed { d.typed = q.clone(); d.typed_at = now; if !a.find.spoken { a.find.want = ""; a.find.when = "" } }
+        // A short pause in the typing is the moment to ask.
+        if q != "" && now - d.typed_at > 180000000 {
+            if seeker == BRAIN_READY && d.sent != q {
+                if send(SEEKER, ID_QUERY, MEDIA_NONE, "/embedding", "{\"content\":${quoted("task: search result | query: $q")}}", "", "") { d.sent = q.clone() }
+            }
+            if decider == BRAIN_READY && d.intent_sent != a.find.query && q.contains(" ") {
+                if send(DECIDER, ID_INTENT, MEDIA_NONE, "/v1/systemone", intent_question(q), "", "") { d.intent_sent = a.find.query.clone() }
+            }
+        }
+    } else { d.opened = false }
+
+    if ix.root != d.root || ix.items.len() < d.rows.len() {
+        d.root = ix.root.clone()
+        d.rows = []
+        d.next_media = 0
+        d.next_text = 0
+        d.looked = 0
+        d.of = 0
+    }
+    while d.rows.len() < ix.items.len() {
+        let k = ix.items[d.rows.len()].kind
+        if is_media(k) || is_text(k) { d.of += 1 }
+        d.rows.push(0)
+    }
+    if seeker == BRAIN_READY {
+        // Small texts take a hundredth of a second and photos about one, so they go side by side.
+        if d.waiting.len() - d.heavy < 6 { for _ in 0..3u64 { d.next_file(ix, false, now + 3000000) } }
+        if d.heavy < 2 { d.next_file(ix, true, now + 5000000) }
+        if !d.waiting.is_empty() || a.find.open || a.quick.open { d.used = now }
+        if now - d.used > REST_AFTER { Brain.rest(SEEKER) }
+    }
+    if decider == BRAIN_READY && now - d.used_decider > REST_AFTER && !(a.ask is .Suggest) { Brain.rest(DECIDER) }
+    if a.brains.looked != d.looked || a.brains.of != d.of { a.brains.looked = d.looked; a.brains.of = d.of; if a.find.open { changed = true } }
+    changed
+}
+
+/// Whether the loop should look again soon.
+pub fn Deep.busy(d: Deep, a: App) -> bool {
+    !d.waiting.is_empty() || a.brains.fetch == FETCH_RUNNING || a.brains.seeker == BRAIN_STARTING || a.brains.decider == BRAIN_STARTING
+        || (a.ask is .Suggest && !a.advice.done) || (a.quick.open && a.brains.seeker == BRAIN_READY && a.quick.query.contains(" ") && a.quick.query.trim() != d.sent)
+        || (a.find.open && a.brains.seeker == BRAIN_READY && a.find.query.trim() != "" && (a.find.query.trim() != d.sent || d.query != d.sent))
+}
+
+pub fn Deep.save(mut d: Deep, path: str, now: u64, last: bool) needs { std.sys.Fs } {
+    if !d.unsaved || path == "" || (!last && now - d.saved_at < 60000000000) { return }
+    d.saved_at = now
+    d.unsaved = false
+    let b = d.packed()
+    let _ = (try std.sys.Fs.make_dir_all(parent_of(path))).ok()
+    let _ = (try std.sys.Fs.write_atomic(path, b.view_of())).ok()
+}
+
+/// Puts files of the kind and time a search asks for ahead of the rest.
+pub fn prefer(hits: Vec<Hit>, want: str, when: str, now_ns: i64) -> Vec<Hit> needs { std.sys.Fs } {
+    if want == "" && when == "" { return hits.clone() }
+    let out = hits.clone()
+    let span = days_of(when).to_i64() * 86400000000000
+    for i in 0..out.len() {
+        if want != "" && wants(want, out[i].kind) { out[i].score += 0.3 }
+        if span > 0 {
+            let path = out[i].path.clone()
+            if (try std.sys.Fs.stat(path)).ok() is .Some(s) && now_ns - s.modified.ns < span { out[i].score += 0.3 }
+        }
+    }
+    out.sort_by { x, y => if x.score > y.score { .Less } else if x.score < y.score { .Greater } else { .Equal } }
+    out
+}
+
+// ---- tags
+
+pub fn commas(v: Vec<str>) -> str {
+    let out = ""
+    for s in v { if out != "" { out.push(",") }; out.push(s) }
+    out
+}
+
+pub fn tags_text(tags: Map<str, Vec<str>>) -> str {
+    let out = ""
+    for (path, list) in tags.entries() { out.push("${commas(list)}|$path\n") }
+    out
+}
+
+pub fn read_tags(text: str) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for line in text.split("\n") {
+        let cut = (try line.find("|")).ok()
+        let .Some(c) = cut else { continue }
+        let front: str = line[0..c].clone()
+        let list: Vec<str> = front.split(",")
+        if c > 0 { let _ = out.insert(line[c + 1..].clone(), list) }
+    }
+    out
+}
+
+/// Tags follow a file or folder that is moved or renamed inside Vein.
+pub fn carry_tags(mut tags: Map<str, Vec<str>>, from: str, to: str) {
+    let moved: Vec<str> = []
+    for (path, _) in tags.entries() { if path == from || is_within(path, from) { moved.push(path.clone()) } }
+    for path in moved {
+        let list = (try tags.get(path)).ok() ?? []
+        let _ = tags.remove(path)
+        let _ = tags.insert("$to${path[from.len()..]}", list)
+    }
+}
+
+/// Folders a file could go to: beside it, below it, and the pinned ones.
+pub fn folders_near(path: str, pins: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let here = parent_of(path)
+    let out: Vec<str> = []
+    let names: Set<str> = Set.new()
+    let _ = names.insert(leaf_of(here).lower())
+    let places: Vec<str> = []
+    for dir in [here.clone(), parent_of(here)] {
+        if dir == "" { continue }
+        for e in (try list_folder(dir)).ok() ?? [] { if e.folder && !e.hidden && worth_entering(e.name) { places.push(join(dir, e.name)) } }
+    }
+    for p in pins { places.push(p.clone()) }
+    for p in places {
+        if out.len() >= 24 { break }
+        if p == here || !names.insert(leaf_of(p).lower()) { continue }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// A colour says nothing about a file, so the model is not asked about those.
+priv fn for_model(tags: Vec<str>) -> Vec<str> { let out: Vec<str> = []; for t in tags { if !COLOURS.contains(t) { out.push(t.clone()) } }; out }

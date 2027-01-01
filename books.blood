@@ -1,0 +1,241 @@
+/// Ebooks: an EPUB is a zip of web pages with a list that puts them in order. One page of it is shown at a time.
+namespace vein
+
+pub const MOST_BOOK: u64 = 536870912
+/// Blocks on one page. A longer chapter continues on the next.
+const PAGE_BLOCKS: u64 = 500
+
+/// Every page of a book: the file it is in, and the block it starts at.
+pub struct BookPage { pub file: str, pub from: u64 }
+
+/// Reads a book once through to find its pages.
+pub fn book_toc(b: [u8]) -> Vec<BookPage> {
+    let out: Vec<BookPage> = []
+    for name in book_pages(b) {
+        let n = html_blocks(part_of(b, name).view_of()).len()
+        let i = 0u64
+        while i < n { out.push(BookPage { file: name.clone(), from: i }); i += PAGE_BLOCKS }
+    }
+    out
+}
+
+pub fn book_page(b: [u8], p: BookPage) -> Vec<MdBlock> {
+    let all = html_blocks(part_of(b, p.file).view_of())
+    let out: Vec<MdBlock> = []
+    let i = p.from
+    while i < all.len() && i < p.from + PAGE_BLOCKS { out.push(MdBlock { kind: all[i].kind, text: all[i].text.clone(), depth: all[i].depth }); i += 1 }
+    out
+}
+
+/// The words of a book, for previews and search: as many as fit in a few hundred pages.
+pub fn book_words(b: [u8]) -> str {
+    let out = ""
+    for name in book_pages(b) {
+        for x in html_blocks(part_of(b, name).view_of()) { out.push(x.text); out.push("\n") }
+        if out.len() > 2000000 { break }
+    }
+    out
+}
+
+/// Opens a book at the page it was left at.
+pub fn load_book(mut a: App, k: u64, b: [u8]) {
+    let path = a.panes[k].path()
+    a.panes[k].doc = Doc { toc: book_toc(b) }
+    if a.panes[k].doc.toc.is_empty() { a.panes[k].error = "This book is damaged, or protected against copying."; return }
+    let at = a.pages.get(path) ?? 0
+    let last = a.panes[k].doc.toc.len() - 1
+    a.panes[k].doc.page = if at > last { last } else { at }
+    a.panes[k].doc.blocks = book_page(b, a.panes[k].doc.toc[a.panes[k].doc.page])
+}
+
+/// Turns the page of the book in pane `k`.
+pub fn turn_page(mut a: App, k: u64, by: i64) needs { std.sys.Fs } {
+    let to = a.panes[k].doc.page.to_i64() + by
+    if to < 0 || to >= a.panes[k].doc.toc.len().to_i64() { return }
+    let path = a.panes[k].path()
+    let b = (try read_head(path, MOST_BOOK)).ok() ?? []
+    let now = book_page(b.view_of(), a.panes[k].doc.toc[to.to_u64()])
+    a.panes[k].doc.page = to.to_u64()
+    a.panes[k].doc.blocks = now
+    a.panes[k].want_y = .Some(0.0)
+    let _ = a.pages.insert(path, to.to_u64())
+}
+
+/// The files that make up a book, in reading order.
+pub fn book_pages(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let box = std.text.from_utf8_lossy(part_of(b, "META-INF/container.xml").view_of())
+    let root = ""
+    for t in tags_named(box, "rootfile") { root = attr(t, "full-path"); break }
+    if root == "" { return out }
+    let opf = std.text.from_utf8_lossy(part_of(b, root).view_of())
+    let dir = ""
+    let i = root.len()
+    while i > 0 { i -= 1; if root.byte(i) == '/' { dir = root[0..i + 1].clone(); break } }
+    let files: Map<str, str> = Map.new()
+    for t in tags_named(opf, "item") { let _ = files.insert(attr(t, "id"), attr(t, "href")) }
+    for t in tags_named(opf, "itemref") {
+        let href = files.get(attr(t, "idref")) ?? ""
+        if href != "" { out.push(tidy_path("$dir${unescaped(href)}")) }
+    }
+    out
+}
+
+/// `a/b/../c` as `a/c`.
+fn tidy_path(p: str) -> str {
+    if !p.contains("..") { return p.clone() }
+    let kept: Vec<str> = []
+    for s in p.split("/") { if s == ".." { let _ = kept.pop() ?? "" } else if s != "." { kept.push(s.clone()) } }
+    let out = ""
+    for s in kept { if out != "" { out.push("/") }; out.push(s) }
+    out
+}
+
+/// `%20` and its kind turned back into letters.
+fn unescaped(t: str) -> str {
+    if !t.contains("%") { return t.clone() }
+    let b = std.bytes.of_str(t)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex_value(b[i + 1]) < 16 && hex_value(b[i + 2]) < 16 { out.push((hex_value(b[i + 1]) * 16 + hex_value(b[i + 2])).to_u8()); i += 3 }
+        else { out.push(b[i]); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+fn hex_value(c: u8) -> u32 { let l = lower(c); if is_digit(l) { (l - '0').to_u32() } else if l >= 'a' && l <= 'f' { (l - 'a').to_u32() + 10 } else { 99 } }
+
+/// Every `<name …>` in some XML, without its angle brackets. A prefix such as `opf:` does not matter.
+fn tags_named(x: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    loop {
+        let .Some(i) = (try x.find_from("<", at)).ok() else { break }
+        let .Some(j) = (try x.find_from(">", i)).ok() else { break }
+        let t: str = x[i + 1..j].clone()
+        at = j + 1
+        let w = tag_word(t)
+        if w == name || w.ends_with(":$name") { out.push(t) }
+    }
+    out
+}
+
+fn tag_word(t: str) -> str {
+    let i = 0u64
+    while i < t.len() && t.byte(i) != ' ' && t.byte(i) != '\n' && t.byte(i) != '\r' && t.byte(i) != '\t' && !(t.byte(i) == '/' && i > 0) { i += 1 }
+    t[0..i].clone()
+}
+
+fn attr(t: str, name: str) -> str {
+    let at = 0u64
+    loop {
+        let .Some(i) = (try t.find_from(name, at)).ok() else { return "" }
+        at = i + name.len()
+        if i == 0 || !(t.byte(i - 1) == ' ' || t.byte(i - 1) == '\n' || t.byte(i - 1) == '\r' || t.byte(i - 1) == '\t') { continue }
+        let j = at
+        while j < t.len() && (t.byte(j) == ' ' || t.byte(j) == '=') { j += 1 }
+        if j == at || j >= t.len() || !(t.byte(j) == '"' || t.byte(j) == '\'') { continue }
+        let end = j + 1
+        while end < t.len() && t.byte(end) != t.byte(j) { end += 1 }
+        return entities(t[j + 1..end].clone())
+    }
+}
+
+/// `&amp;`, `&#8217;` and the like as letters.
+pub fn entities(t: str) -> str {
+    if !t.contains("&") { return t.clone() }
+    let out = std.text.Builder.with_capacity(t.len())
+    let i = 0u64
+    loop {
+        let .Some(a) = (try t.find_from("&", i)).ok() else { out.push_str(t[i..]); break }
+        out.push_str(t[i..a])
+        let end = (try t.find_from(";", a)).ok() ?? a
+        if end <= a || end > a + 10 { out.push_str("&"); i = a + 1; continue }
+        let w: str = t[a + 1..end].clone()
+        let got = match w {
+            "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => " ", "mdash" => "—", "ndash" => "–", "hellip" => "…"
+            "lsquo" => "‘", "rsquo" => "’", "ldquo" => "“", "rdquo" => "”", "copy" => "©", "reg" => "®", "trade" => "™", "shy" => "", "bull" => "•"
+            "eacute" => "é", "egrave" => "è", "agrave" => "à", "ccedil" => "ç", "uuml" => "ü", "ouml" => "ö", "auml" => "ä", "ntilde" => "ñ", "szlig" => "ß", "times" => "×", "deg" => "°", "middot" => "·"
+            _ => ""
+        }
+        if got != "" || w == "shy" { out.push_str(got) }
+        else if w.starts_with("#") {
+            let n = 0u32
+            let hex = w.len() > 2 && lower(w.byte(1)) == 'x'
+            for k in (if hex { 2u64 } else { 1u64 })..w.len() { let v = hex_value(w.byte(k)); if v < 16 && n < 0x110000 { n = n * (if hex { 16 } else { 10 }) + v } }
+            if n > 0 && n < 0x110000 && !(n >= 0xD800 && n < 0xE000) { let _ = out.push_scalar(n) }
+        } else { out.push_str(t[a..end + 1]) }
+        i = end + 1
+    }
+    (move out).finish()
+}
+
+/// The headings, paragraphs and lists of a web page. Looks and scripts are left out.
+pub fn html_blocks(b: [u8]) -> Vec<MdBlock> {
+    let out: Vec<MdBlock> = []
+    let x = decode_text(b)
+    let text = ""
+    let kind: Block = .Para
+    let depth = 0u64
+    let quote = 0u64
+    let pre = false
+    let skip = ""
+    let i = 0u64
+    while i < x.len() {
+        if x.byte(i) != '<' {
+            let j = (try x.find_from("<", i)).ok() ?? x.len()
+            if skip == "" { let t = entities(x[i..j].clone()); if pre { text.push(t) } else { add_words(mut text, t) } }
+            i = j
+            continue
+        }
+        if x[i..].starts_with("<!--") { i = ((try x.find_from("-->", i)).ok() ?? x.len()) + 3; continue }
+        let .Some(j) = (try x.find_from(">", i)).ok() else { break }
+        let t: str = x[i + 1..j].clone()
+        i = j + 1
+        let w = tag_word(t).lower()
+        if skip != "" { if w == "/$skip" { skip = "" }; continue }
+        if (w == "head" || w == "script" || w == "style" || w == "svg") && !t.ends_with("/") { skip = w; continue }
+        let shut = w.starts_with("/")
+        let name: str = if shut { w[1..].clone() } else { w.clone() }
+        match name {
+            "br" => text.push("\n")
+            "img" | "image" => { let alt = attr(t, "alt"); if alt != "" { add_words(mut text, "[Picture: $alt]") } }
+            "td" | "th" => if shut { text.push("   ") }
+            "hr" => { put_block(mut out, mut text, kind, depth); out.push(MdBlock { kind: .Rule, text: "" }) }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => { put_block(mut out, mut text, kind, depth); kind = if shut { .Para } else { .Heading(name.byte(1) - '0') } }
+            "ul" | "ol" => { put_block(mut out, mut text, kind, depth); if shut { if depth > 0 { depth -= 1 } } else { depth += 1 }; kind = .Para }
+            "li" => { put_block(mut out, mut text, kind, depth); kind = if shut { .Para } else { .Bullet } }
+            "blockquote" => { put_block(mut out, mut text, kind, depth); if shut { if quote > 0 { quote -= 1 } } else { quote += 1 }; kind = if quote > 0 { .Quote } else { .Para } }
+            "pre" => { put_block(mut out, mut text, kind, depth); pre = !shut; kind = if shut { .Para } else { .Code } }
+            // A paragraph inside a list item belongs to it.
+            "p" | "div" | "section" | "article" | "tr" | "table" | "body" | "figure" | "figcaption" | "aside" | "header" | "footer" | "dt" | "dd" => {
+                if !(kind is .Bullet && text == "") { put_block(mut out, mut text, kind, depth); kind = if quote > 0 { .Quote } else { .Para } }
+            }
+            _ => {}
+        }
+    }
+    put_block(mut out, mut text, kind, depth)
+    out
+}
+
+/// Adds words with runs of space and line ends as one space, as a browser would.
+fn add_words(mut text: str, t: str) {
+    let gap = text == "" || text.ends_with(" ") || text.ends_with("\n")
+    let from = 0u64
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            if i > from { text.push(t[from..i]); gap = false }
+            if !gap { text.push(" "); gap = true }
+            from = i + 1
+        }
+    }
+    if from < t.len() { text.push(t[from..]) }
+}
+
+fn put_block(mut out: Vec<MdBlock>, mut text: str, kind: Block, depth: u64) {
+    let t = if kind is .Code { text.trim_end() } else { text.trim() }
+    text = ""
+    if t == "" { return }
+    out.push(MdBlock { kind, text: if kind is .Bullet { "• $t" } else { t }, depth: if kind is .Bullet && depth > 0 { depth - 1 } else { 0 } })
+}

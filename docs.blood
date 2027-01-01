@@ -1,0 +1,225 @@
+/// Turning a file's bytes into something a pane can draw.
+namespace vein
+
+/// Longest line drawn. A longer one is cut, and says so.
+pub const LINE_CAP: u64 = 2000
+/// Most of a text file read into a pane.
+pub const TEXT_CAP: u64 = 6291456
+pub const TABLE_ROWS: u64 = 50000
+pub const TABLE_COLS: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum Block { Heading(u8), Para, Bullet, Quote, Code, Rule, Gap }
+
+pub struct MdBlock { pub kind: Block, pub text: str, pub depth: u64 = 0 }
+
+pub struct Doc {
+    pub lines: Vec<str> = []
+    pub spans: Vec<Vec<syntax.Span>> = []
+    pub rows: Vec<Vec<str>> = []
+    pub blocks: Vec<MdBlock> = []
+    /// Pages of a book, and the one shown.
+    pub toc: Vec<BookPage> = []
+    pub page: u64 = 0
+    pub cut: bool = false
+    pub hex: bool = false
+}
+
+/// True when the first bytes cannot be text. UTF-16 is text even though it is full of zeros.
+pub fn looks_binary(b: [u8]) -> bool {
+    if b.len >= 2 && (b[0] == 255 && b[1] == 254 || b[0] == 254 && b[1] == 255) { return false }
+    let n = if b.len < 4096 { b.len } else { 4096 }
+    for i in 0..n { if b[i] == 0 { return true } }
+    false
+}
+
+/// Text from bytes: UTF-16 by its mark, then UTF-8, then the old Windows code page.
+pub fn decode_text(b: [u8]) -> str {
+    if b.len >= 2 && (b[0] == 255 && b[1] == 254 || b[0] == 254 && b[1] == 255) {
+        let small = b[0] == 255
+        let out = std.text.Builder.with_capacity(b.len)
+        let i = 2u64
+        while i + 1 < b.len {
+            let u = if small { b[i].to_u32() + b[i + 1].to_u32() * 256 } else { b[i + 1].to_u32() + b[i].to_u32() * 256 }
+            i += 2
+            if u >= 0xD800 && u < 0xDC00 && i + 1 < b.len {
+                let l = if small { b[i].to_u32() + b[i + 1].to_u32() * 256 } else { b[i + 1].to_u32() + b[i].to_u32() * 256 }
+                if l >= 0xDC00 && l < 0xE000 { i += 2; u = 0x10000 + (u - 0xD800) * 1024 + (l - 0xDC00) }
+            }
+            if u >= 0xD800 && u < 0xE000 { u = 0xFFFD }
+            let _ = out.push_scalar(u)
+        }
+        return (move out).finish()
+    }
+    let from: u64 = if b.len >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 { 3 } else { 0 }
+    let r = (try std.text.from_utf8_slice(b[from..b.len])).ok()
+    if r is .Some(s) { s.clone() } else { std.text.from_windows_1252(b[from..b.len]) }
+}
+
+/// Splits text into drawable lines: tabs become spaces and very long lines are cut.
+pub fn to_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.split("\n") {
+        let line: str = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.contains("\t") { line = line.replace("\t", "    ") }
+        if line.len() > LINE_CAP {
+            let at = LINE_CAP
+            while at > 0 && !line.is_char_boundary(at) { at -= 1 }
+            line = "${line[0..at]} …"
+        }
+        out.push(move line)
+    }
+    out
+}
+
+pub fn text_doc(b: [u8], name: str, cut: bool) -> Doc {
+    if looks_binary(b) { return hex_doc(b, cut) }
+    let d = Doc { lines: to_lines(decode_text(b)), cut }
+    let lexer = syntax.start(language_of(name))
+    for line in d.lines {
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut spans)
+        d.spans.push(move spans)
+    }
+    d
+}
+
+/// Offset, sixteen bytes, then the letters they spell. The first 256 KB is enough to recognise a file.
+pub fn hex_doc(b: [u8], cut: bool) -> Doc {
+    let d = Doc { hex: true, cut: cut || b.len > 262144 }
+    let end: u64 = if b.len > 262144 { 262144 } else { b.len }
+    let at = 0u64
+    while at < end {
+        let s = std.text.Builder.with_capacity(90)
+        s.push_hex(at, 8, .Lower)
+        s.push_str("  ")
+        for i in 0..16u64 {
+            if at + i < end { s.push_hex(b[at + i].to_u64(), 2, .Lower) } else { s.push_str("  ") }
+            s.push_str(if i == 7 { "  " } else { " " })
+        }
+        s.push_str(" ")
+        for i in 0..16u64 {
+            if at + i < end {
+                let c = b[at + i]
+                s.push_byte(if c >= 32 && c < 127 { c } else { '.' })
+            }
+        }
+        d.lines.push((move s).finish())
+        d.spans.push([])
+        at += 16
+    }
+    d
+}
+
+pub fn table_doc(b: [u8], tabs: bool, cut: bool) -> Doc {
+    if looks_binary(b) { return hex_doc(b, cut) }
+    let text = std.bytes.of_str(decode_text(b))
+    let rows: Vec<Vec<str>> = []
+    let over = false
+    let opts = if tabs { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let r = try csv.for_each_record(text.view_of(), opts) { row, rec =>
+        if rows.len() >= TABLE_ROWS { over = true } else {
+            let cells: Vec<str> = []
+            for i in 0..rec.len() {
+                if i < TABLE_COLS { cells.push(std.text.from_utf8_lossy(rec.field(i)).replace("\n", " ")) }
+            }
+            rows.push(move cells)
+        }
+    }
+    if r is .Err(_) || rows.is_empty() { return text_doc(b, "table.txt", cut) }
+    Doc { rows, cut: cut || over }
+}
+
+/// A reading view of Markdown: enough to read a README, not a full renderer.
+pub fn markdown_doc(b: [u8], name: str, cut: bool) -> Doc {
+    if looks_binary(b) { return hex_doc(b, cut) }
+    let d = text_doc(b, name, cut)
+    let para = ""
+    let code = ""
+    let fenced = false
+    for line in d.lines {
+        let t = line.trim()
+        if t.starts_with("```") || t.starts_with("~~~") {
+            flush(mut d.blocks, mut para)
+            if fenced { d.blocks.push(MdBlock { kind: .Code, text: code.clone() }); code = "" }
+            fenced = !fenced
+            continue
+        }
+        if fenced {
+            if code != "" { code.push("\n") }
+            code.push(line)
+            continue
+        }
+        if t == "" { flush(mut d.blocks, mut para); continue }
+        let hashes = 0u64
+        while hashes < t.len() && hashes < 7 && t.byte(hashes) == '#' { hashes += 1 }
+        if hashes > 0 && hashes < 7 && hashes < t.len() && t.byte(hashes) == ' ' {
+            flush(mut d.blocks, mut para)
+            d.blocks.push(MdBlock { kind: .Heading(hashes.to_u8()), text: plain(t[hashes + 1..].trim()) })
+            continue
+        }
+        if t == "---" || t == "***" || t == "___" {
+            flush(mut d.blocks, mut para)
+            d.blocks.push(MdBlock { kind: .Rule, text: "" })
+            continue
+        }
+        if t.starts_with("> ") {
+            flush(mut d.blocks, mut para)
+            d.blocks.push(MdBlock { kind: .Quote, text: plain(t[2..].clone()) })
+            continue
+        }
+        let mark = bullet_len(t)
+        if mark > 0 {
+            flush(mut d.blocks, mut para)
+            let indent = 0u64
+            while indent < line.len() && line.byte(indent) == ' ' { indent += 1 }
+            let lead: str = if is_digit(t.byte(0)) { t[0..mark].clone() } else { "• " }
+            d.blocks.push(MdBlock { kind: .Bullet, text: "$lead${plain(t[mark..].clone())}", depth: indent / 2 })
+            continue
+        }
+        if t.starts_with("|") {
+            flush(mut d.blocks, mut para)
+            d.blocks.push(MdBlock { kind: .Code, text: t })
+            continue
+        }
+        if para != "" { para.push(" ") }
+        para.push(t)
+    }
+    flush(mut d.blocks, mut para)
+    if code != "" { d.blocks.push(MdBlock { kind: .Code, text: code }) }
+    d
+}
+
+priv fn flush(mut out: Vec<MdBlock>, mut para: str) {
+    if para == "" { return }
+    out.push(MdBlock { kind: .Para, text: plain(para.clone()) })
+    para = ""
+}
+
+/// Length of a list marker such as `- ` or `12. ` at the start of `t`, or 0.
+priv fn bullet_len(t: str) -> u64 {
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") { return 2 }
+    let i = 0u64
+    while i < t.len() && is_digit(t.byte(i)) { i += 1 }
+    if i > 0 && i < 4 && i + 1 < t.len() && (t.byte(i) == '.' || t.byte(i) == ')') && t.byte(i + 1) == ' ' { i + 2 } else { 0 }
+}
+
+/// Drops the marks around bold, code and links and keeps the words.
+pub fn plain(t: str) -> str {
+    let s = t.replace("**", "").replace("`", "").replace("![", "[")
+    let out = ""
+    let rest = s.clone()
+    loop {
+        let open = (try rest.find("[")).ok()
+        let .Some(a) = open else { break }
+        let mid = (try rest.find_from("](", a)).ok()
+        let .Some(m) = mid else { break }
+        let end = (try rest.find_from(")", m)).ok()
+        let .Some(z) = end else { break }
+        out.push(rest[0..a])
+        out.push(rest[a + 1..m])
+        rest = rest[z + 1..].clone()
+    }
+    out.push(rest)
+    out
+}

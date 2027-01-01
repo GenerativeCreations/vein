@@ -1,0 +1,35 @@
+/// Vein: one window for folders, files and apps.
+Package {
+    name: "vein"
+    version: "1.0.0"
+    entry: "vein.main"
+    toolchain: "0.0.28"
+    windows: Windows {
+        product: "Vein"
+        description: "Vein file viewer"
+    }
+    ffi: Ffi {
+        symbols: ["vein_*", "blood_win_hwnd_for_host", "blood_mac_nswindow"]
+        linux: Link { c_sources: ["native/host_none.c", "native/carry.c", "native/room.c", "native/zip.c", "native/brain.c", "native/ear.c", "native/agent.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        macos: Link {
+            c_sources: ["native/host_mac.m", "native/give_mac.m", "native/quick_mac.m", "native/web_mac.m", "native/mkv.c", "native/player.c", "native/ear_mac.m", "native/carry.c", "native/room.c", "native/zip.c", "native/brain.c", "native/ear.c", "native/agent.c"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "AVFoundation", "AudioToolbox", "CoreMedia", "VideoToolbox", "Quartz", "QuickLookThumbnailing", "UniformTypeIdentifiers", "ImageIO", "CoreGraphics", "QuartzCore", "WebKit", "CoreServices", "Security"]
+        }
+        windows: Link {
+            c_sources: ["native/host_win.c", "native/give_win.c", "native/quick_win.c", "native/pdf_win.c", "native/web_win.c", "native/player.c", "native/carry.c", "native/room.c", "native/zip.c", "native/brain.c", "native/ear.c", "native/agent.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra"]
+            libs: ["shell32", "shlwapi", "ole32", "oleaut32", "user32", "gdi32", "advapi32", "uuid", "comctl32", "propsys", "ws2_32", "bcrypt", "winmm"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "csv", source: .Blood }
+    ]
+}

@@ -1,0 +1,25 @@
+namespace vein
+
+test "the words come out of a Word file, and nothing out of a broken one" {
+    provide { std.sys.Host, Arrivals } {
+        let b = read_head("ci/trip.docx", 100000)?
+        let t = text_in_office("docx", b.view_of())
+        assert t.starts_with("A made-up letter\nWe will meet at the lake on Saturday.\n")
+        // Cut short or scrambled anywhere, it must end without a trap.
+        for n in 0..b.len() { let _ = text_in_office("docx", b.view_of()[0..n]) }
+        for n in 0..b.len() {
+            let c = b.clone()
+            c[n] = 255
+            let _ = text_in_office("docx", c.view_of())
+            c[n] = 0
+            let _ = text_in_office("docx", c.view_of())
+        }
+        assert text_in_office("xlsx", b.view_of()) == ""
+        assert text_in_office("pptx", b.view_of()).trim() == ""
+    }
+}
+
+test "long paragraphs are broken at spaces" {
+    let w = wrapped(["one two three four", "", "x"], 9)
+    assert w == ["one two", "three", "four", "", "x"]
+}

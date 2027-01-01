@@ -1,0 +1,425 @@
+/// Search below one folder, by name, by words inside and by meaning.
+///
+/// Meaning comes from a small table of word vectors. A text's vector is the mean of its word
+/// pieces' vectors, and two texts are close when their vectors point the same way.
+namespace vein
+
+pub struct Hit { pub path: str, pub why: str = "", pub score: f32 = 0.0, pub kind: Kind = .Binary, pub typed: bool = false }
+
+pub struct Find {
+    pub open: bool = false
+    pub query: str = ""
+    pub root: str = ""
+    pub hits: Vec<Hit> = []
+    pub at: u64 = 0
+    pub dirty: bool = false
+    /// What is wrong with a path that was pasted.
+    pub said: str = ""
+    /// Files and folders seen so far, and whether more remain.
+    pub seen: u64 = 0
+    pub busy: bool = false
+    /// Files changed since the index was made.
+    pub stale: bool = false
+    pub opening: bool = false
+    /// Shows what was opened lately, until something is typed. `asked` waits for the system.
+    pub recent: bool = false
+    /// With `recent`: what is shared instead.
+    pub shared: bool = false
+    /// The system did not let Vein look for it.
+    pub barred: bool = false
+    pub asked: bool = false
+    /// Whether the word table was found, so meaning counts too.
+    pub meaning: bool = false
+    /// What the decision model thinks the search asks for: `image`, `today` and so on, or "".
+    pub want: str = ""
+    pub when: str = ""
+    /// The person said these two themselves, so nothing else decides them.
+    pub spoken: bool = false
+}
+
+// ---- the word table
+
+/// Rows are one byte per number with one scale each, so the whole table is a few megabytes.
+pub struct Meaning {
+    pub dims: u64 = 0
+    pub words: Map<str, u32> = Map.new()
+    scale: Vec<f32> = []
+    cells: Vec<u8> = []
+}
+
+pub fn Meaning.ready(m: Meaning) -> bool { m.dims > 0 }
+
+priv fn u32_at(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)
+}
+
+pub const MEANING_MARK: str = "VEINVEC1"
+
+/// Finds the table at the end of a program file: table, its length in four bytes, then the mark.
+pub fn read_meaning(b: [u8]) -> Meaning {
+    let none = Meaning {}
+    if b.len() < 28 { return none }
+    let mark = std.bytes.of_str(MEANING_MARK)
+    if b[b.len() - 8..] != mark.view_of() { return none }
+    let len = u32_at(b, b.len() - 12).to_u64()
+    if len + 12 > b.len() || len < 12 { return none }
+    let t = b[b.len() - 12 - len..b.len() - 12]
+    let count = u32_at(t, 0).to_u64()
+    let dims = u32_at(t, 4).to_u64()
+    let names = u32_at(t, 8).to_u64()
+    if 12 + names + count * 4 + count * dims != len { return none }
+    let m = Meaning { dims }
+    let row = 0u32
+    let from = 12u64
+    for i in 12..12 + names {
+        if t[i] != 10 { continue }
+        let _ = m.words.insert(std.text.from_utf8_lossy(t[from..i]), row)
+        row += 1
+        from = i + 1
+    }
+    if row.to_u64() != count { return none }
+    let at = 12 + names
+    m.scale.reserve(count)
+    for i in 0..count { m.scale.push(std.f32.from_bits(u32_at(t, at + i * 4))) }
+    m.cells = t[at + count * 4..].to_vec()
+    m
+}
+
+/// Words as the table spells them: lower case, split where case or kind of character changes.
+/// `myTaxReturn_2024.pdf` reads as `my tax return 2024 pdf`.
+pub fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    let kind = 0u8
+    let n = text.len()
+    for i in 0..n + 1 {
+        let c = if i < n { text.byte(i) } else { ' ' }
+        let k: u8 = if is_digit(c) { 2 } else if c >= 'A' && c <= 'Z' { 3 } else if (c >= 'a' && c <= 'z') || c >= 128 { 1 } else { 0 }
+        // A capital followed by small letters is one word.
+        let joins = k == kind || (kind == 3 && k == 1 && i - from == 1)
+        if kind != 0 && !joins {
+            out.push(text[from..i].lower())
+            from = i
+        }
+        if k == 0 { from = i + 1 }
+        kind = k
+    }
+    out
+}
+
+/// The unit vector of a text, scaled to bytes. Empty when no word is known.
+pub fn Meaning.vector(m: Meaning, text: str) -> Vec<u8> {
+    if m.dims == 0 { return [] }
+    let sum: Vec<f32> = Vec.filled(m.dims, 0.0)
+    let found = 0u64
+    for w in words_of(text) {
+        let from = 0u64
+        let pieces: Vec<u32> = []
+        while from < w.len() {
+            let to = w.len()
+            let hit = false
+            while to > from {
+                let part: str = w[from..to].clone()
+                let got = (try m.words.get(if from == 0 { part } else { "##$part" })).ok()
+                if got is .Some(ix) { pieces.push(ix); hit = true; break }
+                to -= 1
+                while to > from && (w.byte(to) & 0xC0) == 0x80 { to -= 1 }
+            }
+            // A word with an unknown piece is unknown as a whole.
+            if !hit { pieces = []; break }
+            from = to
+        }
+        for p in pieces {
+            let at = p.to_u64() * m.dims
+            let s = m.scale[p.to_u64()]
+            for i in 0..m.dims { sum[i] += signed(m.cells[at + i]).to_f32() * s }
+            found += 1
+        }
+    }
+    if found == 0 { return [] }
+    let len = 0.0f32
+    for x in sum { len += x * x }
+    if len <= 0.0 { return [] }
+    let k = 127.0 / std.f32.sqrt(len)
+    let out: Vec<u8> = []
+    out.reserve(m.dims)
+    for x in sum {
+        let v = (x * k + (if x < 0.0 { -0.5 } else { 0.5 })).to_i32()
+        out.push(if v < 0 { (v + 256).to_u8() } else { v.to_u8() })
+    }
+    out
+}
+
+@inline
+priv fn signed(b: u8) -> i32 { let v = b.to_i32(); if v > 127 { v - 256 } else { v } }
+
+/// How alike two byte vectors are, from -1 to 1.
+pub fn alike(a: [u8], b: [u8]) -> f32 {
+    let sum = 0i32
+    if a.len() != b.len() { return 0.0 }
+    for i in 0..a.len() { sum += signed(a[i]) * signed(b[i]) }
+    sum.to_f32() / 16129.0
+}
+
+// ---- the index
+
+pub struct Known { pub path: str, pub kind: Kind }
+
+pub struct Index {
+    pub root: str = ""
+    pub items: Vec<Known> = []
+    folders: Vec<str> = []
+    next_folder: u64 = 0
+    next_text: u64 = 0
+    /// One vector per item, for its own name and its folder's.
+    names: Vec<u8> = []
+    /// Passages from inside files.
+    owner: Vec<u32> = []
+    texts: Vec<str> = []
+    inside: Vec<u8> = []
+    held: u64 = 0
+}
+
+const MOST_ITEMS: u64 = 200000
+const MOST_TEXT: u64 = 50331648
+const PASSAGE: u64 = 700
+const READ_FROM_EACH: u64 = 12288
+
+pub fn Index.of(root: str) -> Index { Index { root: root.clone(), folders: [root.clone()] } }
+pub fn Index.done(ix: Index) -> bool { ix.next_folder >= ix.folders.len() && ix.next_text >= ix.items.len() }
+
+/// Folders that hold machinery rather than someone's files.
+pub fn worth_entering(name: str) -> bool {
+    let n = name.lower()
+    !(n.starts_with(".") || n.starts_with("$") || n == "node_modules" || n == "appdata" || n == "windows" || n == "__pycache__"
+        || n == "system volume information" || n == "programdata" || n == "target" || n == "library" || n == "winsxs")
+}
+
+/// One small step: a folder's names, or one file's text. Names come first, so they are ready early.
+pub fn Index.step(mut ix: Index, m: Meaning) needs { std.sys.Fs, Native } {
+    if ix.next_folder < ix.folders.len() {
+        let dir = ix.folders[ix.next_folder].clone()
+        ix.next_folder += 1
+        let r = (try std.sys.Fs.list(dir)).ok()
+        let .Some(found) = r else { return }
+        for d in found {
+            if ix.items.len() >= MOST_ITEMS { ix.next_folder = ix.folders.len(); break }
+            if d.name == "." || d.name == ".." || d.hidden || d.name.starts_with(".") { continue }
+            let folder = d.kind is .Dir && !is_bundle(d.name)
+            let full = join(dir, d.name)
+            if folder {
+                if !worth_entering(d.name) { continue }
+                ix.folders.push(full.clone())
+            }
+            ix.add(full, kind_of(d.name, folder), m)
+        }
+        return
+    }
+    if ix.next_text >= ix.items.len() { return }
+    let i = ix.next_text
+    ix.next_text += 1
+    let office = is_office(ext_of(leaf_of(ix.items[i].path)))
+    if !(office || ix.items[i].kind is .Text | .Markdown | .Table) || ix.held > MOST_TEXT { return }
+    let path = ix.items[i].path.clone()
+    // Reading a file that is only in the cloud would download it.
+    let raw = std.bytes.of_str(path)
+    if Native.is_away(raw.view_of()) == 1 { return }
+    if office {
+        let t = cut_text(office_text(path), READ_FROM_EACH)
+        if t.trim() != "" { ix.add_text(i, t, m) }
+        return
+    }
+    let r = (try read_head(path, READ_FROM_EACH)).ok()
+    let .Some(b) = r else { return }
+    if looks_binary(b.view_of()) { return }
+    ix.add_text(i, decode_text(b.view_of()), m)
+}
+
+/// Takes in what appeared in a few folders since the index was made, such as today's downloads.
+pub fn Index.catch_up(mut ix: Index, dirs: Vec<str>, m: Meaning) needs { std.sys.Fs } {
+    // While names are still being read these folders may be yet to come.
+    if ix.next_folder < ix.folders.len() { return }
+    let known: Set<str> = Set.new()
+    for i in ix.items { for d in dirs { if i.path.len() > d.len() + 1 && i.path.starts_with(d) && parent_of(i.path) == d { let _ = known.insert(i.path.clone()) } } }
+    for dir in dirs {
+        for d in (try std.sys.Fs.list(dir)).ok() ?? [] {
+            if d.name == "." || d.name == ".." || d.hidden || d.name.starts_with(".") || ix.items.len() >= MOST_ITEMS { continue }
+            let folder = d.kind is .Dir && !is_bundle(d.name)
+            let full = join(dir, d.name)
+            if known.contains(full) || (folder && !worth_entering(d.name)) { continue }
+            if folder { ix.folders.push(full.clone()) }
+            ix.add(full, kind_of(d.name, folder), m)
+        }
+    }
+}
+
+pub fn Index.add(mut ix: Index, path: str, kind: Kind, m: Meaning) {
+    if m.dims > 0 {
+        let v = m.vector("${leaf_of(path)} ${leaf_of(parent_of(path))}")
+        if v.is_empty() { v = Vec.filled(m.dims, 0) }
+        for x in v { ix.names.push(x) }
+    }
+    ix.items.push(Known { path: path.clone(), kind })
+}
+
+/// Splits a text into passages at line ends and keeps each with its vector.
+pub fn Index.add_text(mut ix: Index, item: u64, text: str, m: Meaning) {
+    let part = ""
+    let kept = 0u64
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t == "" { continue }
+        if part != "" { part.push(" ") }
+        if t.len() > PASSAGE { part.push(cut_text(t, PASSAGE)) } else { part.push(t) }
+        if part.len() >= PASSAGE {
+            ix.keep(item, std.mem.replace(mut part, ""), m)
+            kept += 1
+            if kept >= 12 { return }
+        }
+    }
+    if part != "" { ix.keep(item, move part, m) }
+}
+
+priv fn Index.keep(mut ix: Index, item: u64, move part: str, m: Meaning) {
+    if m.dims > 0 {
+        let v = m.vector(part)
+        if v.is_empty() { v = Vec.filled(m.dims, 0) }
+        for x in v { ix.inside.push(x) }
+    }
+    ix.held += part.len()
+    ix.owner.push(item.to_u32())
+    ix.texts.push(move part)
+}
+
+/// The front of a text, cut between characters.
+pub fn cut_text(t: str, most: u64) -> str {
+    if t.len() <= most { return t.clone() }
+    let to = most
+    while to > 0 && (t.byte(to) & 0xC0) == 0x80 { to -= 1 }
+    t[0..to].clone()
+}
+
+/// Where `small` (already in lower case) first appears in `big`, ignoring case.
+pub fn place_of(big: [u8], small: [u8]) -> Option<u64> {
+    if small.is_empty() || small.len() > big.len() { return .None }
+    let first = small[0]
+    for i in 0..big.len() - small.len() + 1 {
+        if lower(big[i]) != first { continue }
+        let j = 1u64
+        while j < small.len() && lower(big[i + j]) == small[j] { j += 1 }
+        if j == small.len() { return .Some(i) }
+    }
+    .None
+}
+
+/// A few words on either side of a place in a passage.
+pub fn around(t: str, at: u64) -> str {
+    let from = if at > 40 { at - 40 } else { 0 }
+    while from > 0 && t.byte(from) != ' ' { from -= 1 }
+    let s = cut_text(t[from..].trim(), 170)
+    if from > 0 { "…$s" } else { s }
+}
+
+/// Small words say little, so a search does not insist on them.
+priv fn is_small(w: str) -> bool {
+    w == "a" || w == "an" || w == "the" || w == "of" || w == "in" || w == "on" || w == "to" || w == "for" || w == "and" || w == "or"
+        || w == "with" || w == "my" || w == "is" || w == "that" || w == "about" || w == "from" || w == "where" || w == "i"
+}
+
+/// What meaning adds to a score. How close "close" is differs between searches, so each match is
+/// held against the best one: far below it is noise, and a weak best match adds less.
+pub fn closeness(v: f32, nearest: f32) -> f32 {
+    if v < 0.1 || v < nearest * 0.55 { return 0.0 }
+    0.35 + 0.5 * (v / nearest) * (if nearest > 0.3 { 1.0 } else { nearest / 0.3 })
+}
+
+/// The best matches below `root`, which may be a folder inside the index's own.
+///
+/// `deep` holds the large model's opinion of each item from 0 to 1, or is empty. `tags` are the
+/// person's own.
+pub fn Index.search(ix: Index, m: Meaning, query: str, root: str, most: u64, deep: Vec<f32>, tags: Map<str, Vec<str>>) -> Vec<Hit> {
+    let q = query.trim().lower()
+    if q == "" { return [] }
+    let whole = std.bytes.of_str(q)
+    let words: Vec<Vec<u8>> = []
+    for w in q.split(" ") { if w != "" && !is_small(w) { words.push(std.bytes.of_str(w)) } }
+    let qv = m.vector(query)
+    let n = ix.items.len()
+    let score: Vec<f32> = Vec.filled(n, 0.0)
+    let best: Vec<u32> = Vec.filled(n, 0)
+    let best_score: Vec<f32> = Vec.filled(n, 0.0)
+    let near: Vec<f32> = Vec.filled(n, 0.0)
+    let close: Vec<u32> = Vec.filled(n, 0)
+    let nearest = 0.0f32
+    let fz = fuzzy.Matcher.new(.Smart)
+    let single = words.len() == 1 && q.len() >= 3
+    for i in 0..n {
+        let name = leaf_of(ix.items[i].path)
+        let b = std.bytes.of_str(name)
+        let s = 0.0f32
+        if place_of(b.view_of(), whole.view_of()) is .Some(at) {
+            // Whole query in the name. Earlier, and in a shorter name, is better.
+            s = 1.6 + (if at == 0 { 0.3 } else { 0.0 }) + 0.3 * q.len().to_f32() / name.len().to_f32()
+        } else if words.len() > 1 {
+            let got = 0u64
+            for w in words { if place_of(b.view_of(), w.view_of()) is .Some(_) { got += 1 } }
+            s = 1.2 * got.to_f32() / words.len().to_f32()
+            if got < words.len() { s *= 0.5 }
+        } else if single {
+            // Letters in order with gaps, as in `rdme` for `README`.
+            if fz.score_only(whole.view_of(), b.view_of()) is .Some(v) && v > q.len().to_i64() * 14 { s = 0.55 }
+        }
+        if !qv.is_empty() {
+            let v = alike(ix.names[i * m.dims..(i + 1) * m.dims], qv.view_of()) * (if ix.items[i].kind is .Folder { 0.85 } else { 1.0 })
+            near[i] = v
+            if v > nearest { nearest = v }
+        }
+        score[i] = s
+    }
+    for t in 0..ix.owner.len() {
+        let i = ix.owner[t].to_u64()
+        let b = std.bytes.of_str(ix.texts[t])
+        let got = 0u64
+        for w in words { if place_of(b.view_of(), w.view_of()) is .Some(_) { got += 1 } }
+        let s = if words.is_empty() { 0.0 } else { 0.7 * got.to_f32() / words.len().to_f32() }
+        if words.len() > 1 && place_of(b.view_of(), whole.view_of()) is .Some(_) { s += 0.4 }
+        if words.len() > 1 && got < words.len() { s *= 0.5 }
+        if !qv.is_empty() {
+            let v = alike(ix.inside[t * m.dims..(t + 1) * m.dims], qv.view_of())
+            if v > near[i] { near[i] = v; close[i] = t.to_u32() + 1 }
+            if v > nearest { nearest = v }
+        }
+        if s > best_score[i] { best_score[i] = s; best[i] = t.to_u32() + 1 }
+    }
+    let order: Vec<u64> = []
+    let inner = root != ix.root
+    for i in 0..n {
+        // The large model reads better, so where it has an opinion the small one only hints.
+        let small = closeness(near[i], nearest)
+        let total = score[i] + best_score[i] + small
+        if i < deep.len() && deep[i] >= 0.0 { total = score[i] + best_score[i] + (if deep[i] > small * 0.4 { deep[i] } else { small * 0.4 }) }
+        if tags.len() > 0 && tags.get_view(ix.items[i].path) is .Some(own) {
+            for t in own { for w in words { if std.bytes.of_str(t.lower()) == w { total += 0.9 } } }
+        }
+        if total < 0.33 { continue }
+        if inner && !is_within(ix.items[i].path, root) { continue }
+        score[i] = total
+        order.push(i)
+    }
+    order.sort_by { x, y => if score[x] > score[y] { .Less } else if score[x] < score[y] { .Greater } else if x < y { .Less } else { .Greater } }
+    let out: Vec<Hit> = []
+    for i in order {
+        if out.len() >= most { break }
+        let why = ""
+        let from = if best[i] > 0 && best_score[i] > 0.3 { best[i] } else { close[i] }
+        if from > 0 {
+            let t = ix.texts[from.to_u64() - 1]
+            let b = std.bytes.of_str(t)
+            let at = 0u64
+            for w in words { if place_of(b.view_of(), w.view_of()) is .Some(p) { at = p; break } }
+            why = around(t, at)
+        }
+        out.push(Hit { path: ix.items[i].path.clone(), why, score: score[i], kind: ix.items[i].kind })
+    }
+    out
+}

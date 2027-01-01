@@ -1,0 +1,172 @@
+/// Drawing the quick search bar, and the box in Vein's own window about its shortcut.
+namespace vein
+
+pub const BAR_W: f32 = 720.0
+const BAR_TOP: f32 = 60.0
+const BAR_ROW: f32 = 46.0
+const BAR_FOOT: f32 = 30.0
+const PEEK_W: f32 = 236.0
+
+pub fn bar_field() -> ui.Id { ui.key("bar").child("top").child("query") }
+
+/// The bar is as high as what it has to say.
+/// How much of the bar's own color covers what is behind it.
+const GLASS: f32 = 0.7
+
+/// The small text, brighter than elsewhere in Vein: it lies over a blur, and over the chosen row.
+priv fn small_ink(c: Paint) -> ui.Color { if c.light { ui.Color.from_rgb(0x4A4D57, 1.0) } else { ui.Color.from_rgb(0xC6C9D3, 1.0) } }
+
+pub fn bar_h(q: Quick) -> f32 { BAR_TOP + BAR_FOOT + (if q.choices.is_empty() { 0.0 } else { q.choices.len().to_f32() * BAR_ROW + 8.0 }) }
+
+pub fn Choice.entry(c: Choice) -> Entry { Entry { name: if c.what is .File { leaf_of(c.path) } else { c.name.clone() }, folder: c.kind is .Folder, hidden: false, kind: c.kind } }
+
+/// The key of the picture beside the list, or "" when the choice in front has none to show.
+pub fn peek_key(a: App) -> str {
+    if a.quick.at >= a.quick.choices.len() { return "" }
+    let c = a.quick.choices[a.quick.at]
+    if !(c.what is .File) || !(c.kind is .Image | .Video | .Document | .Model) || a.covers(c.path) { return "" }
+    thumb_key(c.path, c.entry())
+}
+
+pub fn draw_bar(a: App, mut v: ui.View<Msg>) {
+    let c = a.paint()
+    let q = a.quick
+    let mac = std.os.target() is .MacOs
+    // Windows rounds the window itself, and shows black where nothing is drawn.
+    // Over the system's blur the bar is see-through. Enough of its own color stays to read by.
+    let glass = q.ground < 1.0
+    let ground = if glass { c.raised.with_alpha(q.ground) } else { c.raised }
+    let st = v.style(ui.Style { bg: .Some(ground), radius: if mac { 14.0 } else { 0.0 }, border_w: 1.0, border: .Some(c.line), clip_children: true })
+    v.col("bar", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: fixed(BAR_TOP), align: .Center, gap: 6.0, pad: sides(20.0) }) { mut v =>
+            glyph(mut v, "i", .Search, 20.0, c.soft, false)
+            let fs = v.style(ui.Style { bg: .Some(if glass { ui.Color.clear() } else { c.raised }), color: .Some(c.text), pad: sides(8.0) })
+            v.field("query", "Search files, programs and the web", q.query, ui.FieldSpec { w: .Fill, h: fixed(40.0), font: .Some(ui.Font.sized(21.0, ui.FACE_REGULAR)), style: fs }) { move s => .Quick(.Ask(s)) }
+        }
+        if !q.choices.is_empty() {
+            let key = peek_key(a)
+            let pic: Option<ui.ImageId> = if key == "" { .None } else { (try q.pics.get(key)).ok() }
+            let beside = (pic is .Some(p) && !p.is_none()) || !q.lines.is_empty()
+            let edge = v.style(ui.Style { bg: .Some(c.line) })
+            v.rect("edge", ui.Box { w: .Fill, h: fixed(1.0), style: edge })
+            v.row("both", ui.Box { w: .Fill, h: fixed(q.choices.len().to_f32() * BAR_ROW + 7.0) }) { mut v =>
+                v.col("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 3.0, specified: true } }) { mut v =>
+                    for i in 0..q.choices.len() { choice_row(a, i, mut v, c) }
+                }
+                if beside { v.col("peek", ui.Box { w: fixed(PEEK_W), h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 4.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true } }) { mut v =>
+                    if pic is .Some(p) && !p.is_none() {
+                        let side = if bar_h(q) > 270.0 { 176.0 } else { ui.nonneg_f32(bar_h(q) - 112.0) }
+                        v.image_styled("pic", ui.Size { w: side, h: side }, p, v.style(ui.Style { radius: 6.0 }))
+                    } else {
+                        let fit = ((bar_h(q) - 118.0) / 16.0).to_u64()
+                        v.col("text", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            for i in 0..q.lines.len() { if i < fit { line(mut v, "l$i", q.lines[i], .Fill, 16.0, 10.5, ui.FACE_MONO, small_ink(c)) } }
+                        }
+                    }
+                } }
+            }
+        }
+        v.space()
+        v.row("foot", ui.Box { w: .Fill, h: fixed(BAR_FOOT), align: .Center, gap: 10.0, pad: sides(20.0) }) { mut v =>
+            line(mut v, "l", if a.voice.on { tail_text(a.voice.words(), 60) } else { bar_says(a) }, .Fill, 16.0, 11.5, ui.FACE_REGULAR, small_ink(c))
+            let s = ink(mut v, 11.5, ui.FACE_REGULAR, small_ink(c))
+            v.text("k", bar_keys(q), s)
+        }
+        let none = ui.Mods {}
+        v.key(.Space, ui.Mods { cmd: true, shift: true }, .Do(.TalkHere))
+        v.key(.Escape, none, .Quick(.Close))
+        v.key(.Up, none, .Quick(.Up))
+        v.key(.Down, none, .Quick(.Down))
+        v.key(.Tab, none, .Quick(.Down))
+        v.key(.Tab, ui.Mods { shift: true }, .Quick(.Up))
+        v.key(.Enter, none, .Quick(.Take { how: 0 }))
+        v.key(.Enter, ui.Mods { cmd: true }, .Quick(.Take { how: 1 }))
+        v.key(.Enter, ui.Mods { opt: true }, .Quick(.Take { how: 2 }))
+    }
+}
+
+priv fn choice_row(a: App, i: u64, mut v: ui.View<Msg>, c: Paint) {
+    let one = a.quick.choices[i]
+    let on = i == a.quick.at
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if on { c.picked } else { ui.Color.clear() }), hover_bg: .Some(if on { c.picked } else { c.hover }) })
+    v.row("c$i", ui.Box { w: .Fill, h: fixed(BAR_ROW), align: .Center, gap: 12.0, style: st, pad: sides(12.0) }) { mut v =>
+        match one.what {
+            .Page | .Web => glyph(mut v, "g", if one.what is .Web { .Search } else { .Globe }, 26.0, kind_color(.Web), false)
+            .Sum => { let s = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c.accent), text_align: .Some(.Center) }); v.text_box("g", "=", fixed(26.0), fixed(28.0), s) }
+            .Word => glyph(mut v, "g", .Folder, 26.0, c.faint, false)
+            _ => mark(a.quick.pics, mut v, c, one.path, one.entry(), 26.0, false)
+        }
+        v.col("w", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            line(mut v, "n", if one.what is .Sum { one.path.clone() } else { one.name.clone() }, .Fill, 19.0, 14.0, ui.FACE_MEDIUM, c.text)
+            let note = if !(one.what is .File) { one.note.clone() } else if one.note == "" || a.covers(one.path) { parent_of(a.said(one.path)) } else { one.note.clone() }
+            if note != "" { line(mut v, "y", note, .Fill, 15.0, 11.5, ui.FACE_REGULAR, small_ink(c)) }
+        }
+    }
+    v.on_click(.Quick(.Click(i)))
+}
+
+fn bar_says(a: App) -> str {
+    let q = a.quick
+    if q.busy { return if q.query == "" { "Getting to know your files, ${q.seen} so far…" } else { "Still reading, ${q.seen} files so far…" } }
+    if q.query == "" { return if q.choices.is_empty() { "Type a name, a few words, or a sum" } else { "Opened lately" } }
+    "${q.seen} files"
+}
+
+fn bar_keys(q: Quick) -> str {
+    if q.at >= q.choices.len() { return "" }
+    let mac = std.os.target() is .MacOs
+    let own = if mac { "Option Enter" } else { "Alt Enter" }
+    match q.choices[q.at].what {
+        .Program => "Enter starts it", .Sum => "Enter copies it", .Page | .Web => "Enter opens your browser"
+        .Word => ""
+        .File => if q.choices[q.at].typed && q.choices[q.at].kind is .Folder { "Enter goes there" } else { "Enter opens   ${if mac { "Cmd" } else { "Ctrl" }} Enter shows its folder   $own its own program" }
+    }
+}
+
+/// The box that turns the bar on or off, and picks its shortcut.
+fn quick_box(a: App, mut v: ui.View<Msg>, c: Paint) {
+    let mac = std.os.target() is .MacOs
+    let q = a.quick
+    let w: f32 = 500.0
+    let h: f32 = 282.0
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.35)) })
+    v.stack("quickveil", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        v.rect("veil", ui.Box { w: .Fill, h: .Fill, style: veil })
+        v.on_click(.Do(.Cancel))
+    }
+    let st = v.style(ui.Style { overlay: true, radius: 12.0, bg: .Some(c.raised), border_w: 1.0, border: .Some(c.line), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
+    v.col("quick", ui.Box { w: .Fill, h: .Fill, pad: at(ui.nonneg_f32((a.w - w) / 2.0), a.h * 0.2) }) { mut v =>
+        v.col("box", ui.Box { w: fixed(w), h: fixed(h), gap: 10.0, style: st, pad: ui.Insets.all(18.0) }) { mut v =>
+            line(mut v, "t", "Quick search", .Fill, 22.0, 15.0, ui.FACE_SEMIBOLD, c.text)
+            let soft = v.style(ui.Style { overlay: true, font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.soft) })
+            v.text_box("y", "A search bar over whatever you are doing. It finds files by name, words and meaning, starts programs, works out sums and searches the web.", .Fill, fixed(36.0), soft)
+            let offered = offered_chords(mac)
+            v.row("keys", ui.Box { w: .Fill, h: fixed(28.0), gap: 6.0 }) { mut v =>
+                for i in 0..offered.len() { chip(mut v, c, "k$i", chord_name(offered[i]), q.key == offered[i] && !q.recording, .Hug, .Quick(.Key(offered[i].clone()))) }
+                let own = q.key != "off" && !offered.contains(q.key)
+                chip(mut v, c, "own", if q.recording { "Press the keys…" } else if own { chord_name(q.key) } else { "Your own…" }, q.recording || own, .Hug, .Quick(.Record))
+                chip(mut v, c, "off", "Off", q.key == "off" && !q.recording, .Hug, .Quick(.Key("off")))
+            }
+            v.text_box("n", quick_says(q, mac), .Fill, fixed(34.0), v.style(ui.Style { overlay: true, font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if q.note != "" { c.accent } else { c.faint }) }))
+            v.row("stay", ui.Box { w: .Fill, h: fixed(34.0), align: .Center, gap: 10.0 }) { mut v =>
+                chip(mut v, c, "s", if q.stay { "Always ready: on" } else { "Always ready: off" }, q.stay, .Hug, .Quick(.Stay))
+                line(mut v, "l", if q.stay { "Goes on when the window closes, and starts with the computer." } else { "The shortcut works while Vein is open." }, .Fill, 18.0, 12.0, ui.FACE_REGULAR, c.faint)
+            }
+            front_keys(mut v)
+            v.row("go", ui.Box { w: .Fill, h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.space()
+                big(mut v, c, "try", "Try it", false, .Do(.QuickBar))
+                big(mut v, c, "yes", "Done", true, .Do(.Cancel))
+            }
+        }
+    }
+}
+
+pub fn quick_says(q: Quick, mac: bool) -> str {
+    if q.recording { return "Hold the keys you want together. Escape leaves it as it is." }
+    if q.note != "" { return q.note.clone() }
+    if q.key == "off" { return "No shortcut. “Try it” still opens the bar." }
+    if mac && q.key == "cmd+space" { return "Takes the place of Spotlight's shortcut while Vein runs. Spotlight has it back when Vein closes or you pick another." }
+    if !mac && q.key == "alt+space" { return "Copilot and PowerToys may use this one too. Where they do, the first to start gets it." }
+    "Works in every program."
+}

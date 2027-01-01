@@ -1,0 +1,101 @@
+namespace vein
+
+priv fn choose(mut a: App, id: u64, name: str, twice: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { assert false; return }
+    for i in 0..a.panes[k].order.len() {
+        if a.panes[k].entries[a.panes[k].order[i]].name != name { continue }
+        let _ = on(mut a, .Pick { pane: id, ix: i, add: false, range: false, twice, x: 0.0, y: 0.0 }, ui.Cmds.new())
+        a.drag = Drag {}
+        return
+    }
+    assert false
+}
+
+/// What the window does every turn, at `now`.
+priv fn turn(mut a: App, now: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    tidy_panels(mut a)
+    for id in pane_ids(a) {
+        let .Some(k) = a.pane_ix(id) else { continue }
+        let wait = false
+        let path = panel_due(mut a, k, now, mut wait)
+        if path != "" { let _ = show_panel(mut a, k, path); still(mut a) }
+    }
+}
+
+priv fn shows(a: App, id: u64) -> str { if a.pane_ix(id) is .Some(k) { a.panes[k].path() } else { "" } }
+
+test "a picked folder opens beside its folder, and a file picked there in a third panel" {
+    provide { std.sys.Host, Arrivals } {
+        let base = "/tmp/vein-panels-test"
+        let _ = (try std.sys.Fs.create_dir(base)).ok()
+        for d in ["one", "one/two", "one/two/three"] { let _ = (try std.sys.Fs.create_dir("$base/$d")).ok() }
+        for f in ["top.txt", "one/a.txt", "one/b.txt", "one/two/c.txt", "one/two/three/d.txt"] { let _ = (try std.sys.Fs.write("$base/$f", std.bytes.of_str("hello"))).ok() }
+        let a = App { sort: LIKE_A_BOOK, w: 1400.0, h: 800.0 }
+        start(mut a, base)
+        begin(mut a)
+        let first = a.focus()
+        let wide = { let r = a.rect_of(first); r.w - (if a.pane_ix(first) is .Some(k) { a.panes[k].strip_w(r) } else { 0.0 }) }
+        // Nothing opens before something is picked, and a file has the preview.
+        turn(mut a, 0); turn(mut a, 1000000000)
+        choose(mut a, first, "top.txt", false)
+        turn(mut a, 2000000000); turn(mut a, 3000000000)
+        assert a.panes.len() == 1
+        let steps = a.past.nodes.len()
+        choose(mut a, first, "one", false)
+        turn(mut a, 4000000000)
+        assert a.panes.len() == 1
+        turn(mut a, 5000000000)
+        assert a.panes.len() == 2 && a.focus() == first
+        let second = a.panes[1].id
+        assert shows(a, second) == "$base/one" && a.panes[1].kind is .Folder
+        let d = a.rect_of(first).w - wide
+        assert d < 4.0 && d > -4.0
+        choose(mut a, second, "a.txt", false)
+        turn(mut a, 6000000000); turn(mut a, 7000000000)
+        assert a.panes.len() == 3
+        let third = a.panes[2].id
+        assert shows(a, third) == "$base/one/a.txt" && a.rect_of(third).x > a.rect_of(second).x
+        choose(mut a, second, "b.txt", false)
+        turn(mut a, 8000000000); turn(mut a, 9000000000)
+        assert shows(a, third) == "$base/one/b.txt" && a.panes.len() == 3
+        assert a.past.nodes.len() == steps
+        // Deeper, the three move along.
+        choose(mut a, second, "two", true)
+        assert shows(a, third) == "$base/one/two" && a.focus() == third
+        choose(mut a, third, "three", true)
+        assert shows(a, first) == "$base/one" && shows(a, second) == "$base/one/two" && shows(a, third) == "$base/one/two/three" && a.panes.len() == 3
+        choose(mut a, third, "d.txt", true)
+        assert shows(a, first) == "$base/one/two" && shows(a, second) == "$base/one/two/three" && shows(a, third) == "$base/one/two/three/d.txt"
+        turn(mut a, 10000000000); turn(mut a, 11000000000)
+        assert shows(a, third) == "$base/one/two/three/d.txt" && a.panes.len() == 3
+        // Another pick in the first shows it in the second, and what came out of the old one goes.
+        choose(mut a, first, "c.txt", false)
+        turn(mut a, 12000000000); turn(mut a, 13000000000)
+        assert shows(a, second) == "$base/one/two/c.txt" && a.panes.len() == 2
+        // A closed panel stays closed until something else is picked.
+        a.tabs[a.tab].focus = second
+        let _ = on(mut a, .Do(.ClosePane), ui.Cmds.new())
+        turn(mut a, 14000000000); turn(mut a, 15000000000)
+        assert a.panes.len() == 1 && a.panes[0].side == 0
+        // An even grid with nothing else in it does not keep the panels away. Another pane does.
+        a.even = true
+        choose(mut a, first, "three", false)
+        turn(mut a, 16000000000); turn(mut a, 17000000000)
+        assert a.panes.len() == 2 && a.panes[0].side == a.panes[1].id && a.rect_of(first).w > a.rect_of(a.panes[1].id).w + 50.0
+        let _ = on(mut a, .Do(.SplitRight), ui.Cmds.new())
+        choose(mut a, first, "c.txt", false)
+        turn(mut a, 18000000000); turn(mut a, 19000000000)
+        assert a.panes.len() == 3 && shows(a, a.panes[1].id) == "$base/one/two/three"
+        for _ in 0..2u64 { a.tabs[a.tab].focus = a.panes[1].id; let _ = on(mut a, .Do(.ClosePane), ui.Cmds.new()) }
+        a.even = false
+        // Without previews a folder opens in place, as before.
+        let _ = on(mut a, .Do(.AsList), ui.Cmds.new())
+        choose(mut a, first, "three", true)
+        assert shows(a, first) == "$base/one/two/three" && a.panes.len() == 1
+    }
+}
+
+test "Vein is as light as the desktop says" {
+    assert light_of("name=x\nlight=true\r\n", false) && !light_of("light=false", true)
+    assert light_of("", true) && !light_of("light=maybe", false)
+}

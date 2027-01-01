@@ -1,0 +1,61 @@
+
+--- a/_mingw.h	2024-04-22 11:10:39.000000000 +0000
++++ a/_mingw.h	2026-12-31 01:59:57.730163355 +0000
+@@ -581,7 +581,7 @@
+ __MINGW_INTRIN_INLINE void __cdecl __debugbreak(void)
+ {
+ #if defined(__i386__) || defined(__x86_64__)
+-  __asm__ __volatile__("int {$}3":);
++  __builtin_debugtrap();
+ #elif defined(__arm__)
+   __asm__ __volatile__("udf #0xfe");
+ #elif defined(__aarch64__)
+@@ -602,7 +602,7 @@
+ __MINGW_INTRIN_INLINE void __cdecl __MINGW_ATTRIB_NORETURN __fastfail(unsigned int code)
+ {
+ #if defined(__i386__) || defined(__x86_64__)
+-  __asm__ __volatile__("int {$}0x29"::"c"(code));
++  (void)code; __builtin_trap();
+ #elif defined(__arm__)
+   register unsigned int r0 __asm__("r0") = code;
+   __asm__ __volatile__("udf #0xfb"::"r"(r0));
+
+--- a/d3d12.h	2024-04-22 11:10:39.000000000 +0000
++++ a/d3d12.h	2026-12-31 02:01:35.932241469 +0000
+@@ -8105,3 +8105,5 @@
+ #endif
+ 
+ #endif /* __d3d12_h__ */
++
++#include <d3d12sdklayers.h>
+
+--- a/psdk_inc/intrin-impl.h	2024-04-22 11:10:39.000000000 +0000
++++ a/psdk_inc/intrin-impl.h	2026-12-31 02:01:35.932241469 +0000
+@@ -439,7 +439,7 @@
+        )
+    )
+ */
+-#define __INTRINSIC_PROLOG(name) (!defined(__INTRINSIC_DEFINED_ ## name)) && ((!defined (__INTRINSIC_ONLYSPECIAL)) || (defined (__INTRINSIC_ONLYSPECIAL) && defined(__INTRINSIC_SPECIAL_ ## name)))
++#define __INTRINSIC_PROLOG(name) 0
+ 
+ #ifdef __INTRINSIC_ONLYSPECIAL
+ #define __INTRINSICS_USEINLINE
+@@ -2292,3 +2292,18 @@
+ #pragma pop_macro("__has_builtin")
+ 
+ #endif /* __MINGW_INTRIN_INLINE */
++#ifndef VEIN_CROSS_INTRIN
++#define VEIN_CROSS_INTRIN
++static __inline__ unsigned long long vein_readgsqword(unsigned long o){return *(unsigned long long __attribute__((address_space(256)))*)(unsigned long long)o;}
++#define __readgsqword vein_readgsqword
++static __inline__ long vein_ilinc(long volatile*p){return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
++static __inline__ long vein_ildec(long volatile*p){return __atomic_sub_fetch(p,1,__ATOMIC_SEQ_CST);}
++static __inline__ long vein_ilxchg(long volatile*p,long v){return __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST);}
++static __inline__ long vein_ilcas(long volatile*p,long v,long c){__atomic_compare_exchange_n(p,&c,v,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return c;}
++static __inline__ long long vein_ilcas64(long long volatile*p,long long v,long long c){__atomic_compare_exchange_n(p,&c,v,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return c;}
++#define _InterlockedCompareExchange64 vein_ilcas64
++#define _InterlockedIncrement vein_ilinc
++#define _InterlockedDecrement vein_ildec
++#define _InterlockedExchange vein_ilxchg
++#define _InterlockedCompareExchange vein_ilcas
++#endif

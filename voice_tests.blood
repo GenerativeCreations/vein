@@ -1,0 +1,88 @@
+namespace vein
+
+test "reads what TinyASR says" {
+    let h = heard_in("[{\"type\":\"partial\",\"open\":[{\"text\":\"Find\",\"start\":0.2},{\"text\":\"my\"}],\"tail\":[]}]\n[{\"type\":\"eou\",\"at\":2.2,\"p\":0.96}]\n[{\"type\":\"eou\",\"at\":2.2,\"p\":0.2}]\n[{\"type\":\"commit\",\"words\":[{\"text\":\"Find\"},{\"text\":\"my\"},{\"text\":\"keys.\"}]},{\"type\":\"partial\",\"open\":[],\"tail\":[]}]\nnot json\n")
+    assert h == [.Live("Find my"), .TurnOver, .Said("Find my keys."), .Live("")]
+}
+
+test "the talk button and the shortcut ask for the microphone, cancel closes it" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, "/")
+        let _ = on(mut a, .Do(.Talk), ui.Cmds.new())
+        assert a.jobs == [.Talk { here: false }]
+        a.jobs = []
+        a.voice.on = true
+        let _ = on(mut a, .Do(.Cancel), ui.Cmds.new())
+        assert a.jobs == [.Hush]
+    }
+}
+
+test "an agent needs a yes for the microphone, but not to turn it off" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, "/")
+        assert risk_of(a, .Talk) == "turn on the microphone"
+        assert risk_of(a, .TalkHere) == "turn on the microphone"
+        a.voice.on = true
+        assert risk_of(a, .Talk) == ""
+        a.voice.last = "Open downloads"
+        assert look_text(a, 0, 0, 10).contains("\"last_heard\":\"Open downloads\"")
+    }
+}
+
+test "unclear words are asked about, and never made into a file" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, "/")
+        a.draft = "blue thing"
+        let _ = on(mut a, .Do(.Heard), ui.Cmds.new())
+        assert a.ask is .Heard
+        assert a.draft == "blue thing"
+        let _ = on(mut a, .Do(.Confirm), ui.Cmds.new())
+        assert a.ask is .None
+        assert a.jobs == [.Obey { text: "blue thing" }]
+        a.draft = "blue thing"
+        a.ask = .Heard
+        let _ = on(mut a, .Do(.SearchWeb), ui.Cmds.new())
+        assert a.panes[a.pane_ix(a.focus()) ?? 0].path() == web_search("blue thing")
+    }
+}
+
+test "a kind and a time said aloud stay until something is typed" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, "/")
+        let _ = on(mut a, .Spoken { query: "tax", want: "document", when: "last month", root: "/" }, ui.Cmds.new())
+        assert a.find.spoken && a.find.want == "document"
+        let _ = on(mut a, .Query("tax 2"), ui.Cmds.new())
+        assert !a.find.spoken && a.find.want == "" && a.find.when == ""
+    }
+    assert with_ending("report", "old.PDF") == "report.PDF"
+    assert with_ending("report", "folder") == "report"
+    assert tail_text("one two three four", 10) == "…three four"
+}
+
+test "a page is asked again before words go in" {
+    let a = App { sort: LIKE_A_BOOK }
+    let talking = Voice { on: true, into: .Page, going: "Two.", ear: Hearing { on: true, said: "Three." }, sure: 7 }
+    a.voice = talking.clone()
+    assert words_for(mut a, cursor_in("{\"edit\":true,\"search\":false,\"before\":\".\",\"secret\":false}")) == " Two."
+    assert a.voice.on && a.voice.sure == 0 && a.voice.last == "Two." && a.voice.ear.said == "Three."
+
+    a.voice = talking.clone()
+    assert words_for(mut a, cursor_in("{\"edit\":false,\"search\":false,\"before\":\"\",\"secret\":true}")) == ""
+    assert !a.voice.on && a.voice.ear.said == "" && a.voice.last == ""
+    assert !a.note.contains("Two")
+
+    a.voice = talking.clone()
+    assert words_for(mut a, cursor_in("{\"edit\":false}")) == ""
+    assert !a.voice.on && a.note.contains("Two. Three.")
+    assert cursor_in("") is .Gone
+    assert cursor_in("{\"edit\":true,\"locked\":true}") is .Locked
+    assert cursor_in("{\"edit\":true,\"line\":true,\"search\":true,\"before\":\"a\"}") == .Box { fit: .Name, before: "a" }
+}
+
+test "a letter before the cursor is a whole one" {
+    assert last_char("") == "" && last_char("ab") == "b" && last_char("caf\u{e9}") == "\u{e9}"
+}

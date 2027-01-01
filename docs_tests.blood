@@ -1,0 +1,42 @@
+namespace vein
+
+test "text decodes from UTF-8, UTF-16 and the old Windows page" {
+    assert decode_text([104, 105]) == "hi"
+    assert decode_text([239, 187, 191, 104]) == "h"
+    assert decode_text([255, 254, 104, 0, 61, 216, 0, 222]) == "h😀"
+    assert decode_text([254, 255, 0, 104]) == "h"
+    assert decode_text([99, 233]) == "cé"
+}
+
+test "bytes that are not text open as hex" {
+    let d = text_doc([77, 90, 0, 1], "x.txt", false)
+    assert d.hex
+    assert d.lines[0].starts_with("00000000  4d 5a 00 01")
+    assert d.lines[0].ends_with("MZ..")
+}
+
+test "long lines are cut on a whole letter" {
+    let long = std.text.repeat("é", 2000)
+    let lines = to_lines("a\r\n\tb\n$long")
+    assert lines[0] == "a"
+    assert lines[1] == "    b"
+    assert lines[2].len() < 2010
+}
+
+test "tables keep quoted commas" {
+    let src = std.bytes.of_str("a,b\n\"1,2\",3\n")
+    let d = table_doc(src.view_of(), false, false)
+    assert d.rows.len() == 2
+    assert d.rows[1][0] == "1,2"
+}
+
+test "markdown reads as blocks" {
+    let src = std.bytes.of_str("# Hi **you**\n\none\ntwo [link](http://x)\n\n- a\n  - b\n1. c\n```\nx = 1\n```\n")
+    let d = markdown_doc(src.view_of(), "a.md", false)
+    assert d.blocks.len() == 6
+    assert d.blocks[0].text == "Hi you"
+    assert d.blocks[1].text == "one two link"
+    assert d.blocks[3].depth == 1
+    assert d.blocks[4].text == "1. c"
+    assert d.blocks[5].text == "x = 1"
+}

@@ -1,0 +1,81 @@
+/// Archives opened as folders. Each is unpacked once into Vein's own folder and forgotten when Vein closes.
+namespace vein
+
+/// The unpacked archive `path` lies in, or "".
+pub fn App.pack_of(a: App, path: str) -> str {
+    let at = path.clone()
+    while a.packs.len() > 0 {
+        if a.packs.get_view(at) is .Some(_) { return at }
+        let up = parent_of(at)
+        if up == "" || up == at { break }
+        at = up
+    }
+    ""
+}
+
+/// Where the person thinks a path is: `C:\Users\me\photos.zip\cat.jpg` for a file inside an archive.
+pub fn App.said(a: App, path: str) -> str {
+    let out = path.clone()
+    loop {
+        let root = a.pack_of(out)
+        if root == "" { return out }
+        let from = a.packs.get(root) ?? ""
+        let rest: str = out[root.len()..].clone()
+        out = "$from$rest"
+    }
+}
+
+/// The file on the disk that `path` came out of, or `path` itself.
+pub fn App.source(a: App, path: str) -> str {
+    let out = path.clone()
+    loop {
+        let root = a.pack_of(out)
+        if root == "" { return out }
+        out = a.packs.get(root) ?? ""
+    }
+}
+
+/// Shows the folder an archive was unpacked to, in place of the archive.
+pub fn enter_pack(mut a: App, id: u64, dir: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { return }
+    let at = a.panes[k].hist.at
+    a.panes[k].hist.items[at] = dir.clone()
+    load(mut a, id)
+}
+
+/// Says how an archive went. `state` is what `Native.unpacked` answered.
+pub fn unpacked(mut a: App, id: u64, state: i32) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { return }
+    let path = a.panes[k].path()
+    let how = state.clone()
+    let dir = a.panes[k].pack_dir.clone()
+    a.panes[k].pack = 0
+    if state == 3 && ext_of(leaf_of(path)) == "gz" && lone_gzip(path, dir) { how = 2 }
+    if how == 2 || how == 10 {
+        let _ = a.packs.insert(dir.clone(), path.clone())
+        let _ = a.opened.insert(stamp_of(path), dir.clone())
+        // A comic is a pile of pages, so it opens as pictures.
+        if ext_of(leaf_of(path)).starts_with("cb") { a.panes[k].grid = true }
+        enter_pack(mut a, id, dir)
+        if how == 10 { a.note = "Part of this archive is damaged or locked. This is what could be read." }
+        return
+    }
+    let first = (try read_head(path, 8)).ok() ?? []
+    let locked = first.len() > 6 && first[0] == 'P' && first[1] == 'K' && first[6] % 2 == 1
+    a.panes[k].error = match how {
+        4 => "This archive holds far more than its size suggests, so Vein stopped opening it."
+        5 => "There is too little free space on this disk to open this archive."
+        _ => if locked { "This archive has a password. Vein cannot open those yet." } else { "This archive is damaged, has a password, or is a kind this computer cannot read." }
+    }
+}
+
+/// A single file under gzip, which is no archive to `tar`.
+fn lone_gzip(path: str, dir: str) -> bool needs { std.sys.Fs } {
+    let b = (try read_head(path, 268435456)).ok() ?? []
+    let got = (try std.compress.gzip.decompress(b.view_of(), 1073741824)).ok()
+    let .Some(out) = got else { return false }
+    let name = leaf_of(path)
+    if name.len() < 4 || !((try std.sys.Fs.make_dir_all(dir)).ok() is .Some(_)) { return false }
+    let bare: str = name[0..name.len() - 3].clone()
+    (try std.sys.Fs.write_atomic(join(dir, bare), out.view_of())).ok() is .Some(_)
+}

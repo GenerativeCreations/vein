@@ -1,0 +1,140 @@
+namespace vein
+
+priv fn press(mut a: App, act: Act) needs { std.sys.Fs, std.sys.Clock, Arrivals } { let _ = on(mut a, .Do(act), ui.Cmds.new()) }
+
+test "a grid has the right number of columns" {
+    assert cols_for(2, 1200.0, 750.0) == 2
+    assert cols_for(4, 1200.0, 750.0) == 2
+    assert cols_for(8, 1200.0, 750.0) == 4
+    assert cols_for(16, 1200.0, 750.0) == 4
+    assert cols_for(32, 1200.0, 750.0) == 8
+    assert cols_for(64, 1200.0, 750.0) == 8
+    assert cols_for(3, 400.0, 1200.0) == 1
+}
+
+test "new panes join an even grid up to 64" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK, w: 1240.0, h: 800.0 }
+        start(mut a, "/")
+        begin(mut a)
+        press(mut a, .Even)
+        for _ in 0..70 { press(mut a, .SplitRight) }
+        let all = a.layout().panes
+        assert all.len() == PANE_CAP
+        for p in all {
+            let w = p.rect.w - all[0].rect.w
+            let h = p.rect.h - all[0].rect.h
+            assert w < 1.0 && w > -1.0 && h < 1.0 && h > -1.0
+        }
+        press(mut a, .Full)
+        assert a.layout().panes.len() == 1
+        press(mut a, .Full)
+        for _ in 0..61 { press(mut a, .ClosePane) }
+        assert a.layout().panes.len() == 3
+        a.past.fresh = 0
+        press(mut a, .Undo)
+        assert a.layout().panes.len() == 4
+    }
+}
+
+test "tabs are picked, grouped, copied and closed together" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        for d in ["a", "b", "c", "d"] { std.sys.Fs.create_dir(join(dir, d))? }
+        std.sys.Fs.write(join(dir, "n.txt"), std.bytes.of_str("hi"))?
+        let a = App { sort: LIKE_A_BOOK, w: 1240.0, h: 800.0 }
+        for d in ["a", "b", "c", "n.txt"] { start(mut a, join(dir, d)) }
+        a.tab = 0
+        begin(mut a)
+        click(mut a, .PickTab { ix: 2, add: true, range: false })
+        assert a.picked_tabs() == [0u64, 2]
+        press(mut a, .TabsGroup)
+        assert a.ask is .Group
+        click(mut a, .Draft("Work"))
+        press(mut a, .Confirm)
+        assert a.groups[0].name == "Work" && a.tabs[0].group == a.tabs[1].group && a.tabs[1].group != 0 && a.tabs[2].group == 0
+        let (files, lines) = a.open_in([0, 1, 2, 3])
+        assert lines == [join(dir, "a"), join(dir, "c"), join(dir, "b"), join(dir, "n.txt")]
+        assert files.len() == 4
+        let gid = a.tabs[0].group
+        click(mut a, .Fold(gid))
+        click(mut a, .Tab(3))
+        assert !a.tab_shown(0) && !a.tab_shown(1) && a.tab_shown(2)
+        click(mut a, .Tab(0))
+        press(mut a, .TabsUngroup)
+        assert a.tabs[0].group == 0 && a.tabs[1].group == 0
+        press(mut a, .Undo)
+        assert a.tabs[0].group == gid && a.tabs[1].group == gid
+        press(mut a, .TabsAll)
+        press(mut a, .TabsJoin)
+        assert a.tabs.len() == 1 && a.layout().panes.len() == 4
+        press(mut a, .TabsApart)
+        assert a.tabs.len() == 4
+        press(mut a, .TabsAll)
+        press(mut a, .TabsShut)
+        assert a.tabs.len() == 1
+        press(mut a, .Undo)
+        assert a.tabs.len() == 4
+    }
+}
+
+test "one pane is large beside the grid, and folders follow it" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK, w: 1240.0, h: 800.0 }
+        let dir = parent_of((try std.sys.Fs.resolve("tabs_tests.blood")).ok() ?? "")
+        start(mut a, dir)
+        begin(mut a)
+        let side = a.focus()
+        press(mut a, .Wing)
+        assert !a.wing_on()
+        for f in ["agent.blood", "books.blood", "agent.blood"] {
+            let .Some(k) = a.pane_ix(side) else { assert false; return }
+            for i in 0..a.panes[k].order.len() {
+                if a.panes[k].entries[a.panes[k].order[i]].name != f { continue }
+                let _ = on(mut a, .Pick { pane: side, ix: i, add: false, range: false, twice: false, x: 0.0, y: 0.0 }, ui.Cmds.new())
+                press(mut a, .Open)
+                break
+            }
+        }
+        // The one opened twice is there once.
+        assert a.file_panes().len() == 2 && a.wing_on()
+        let one = a.main_pane()
+        let .Some(z) = a.pane_ix(one) else { assert false; return }
+        assert leaf_of(a.panes[z].path()) == "agent.blood"
+        let big = a.rect_of(one)
+        assert big.h == a.stage().h && big.x > a.rect_of(side).x
+        assert a.layout().cards.len() == 1
+        let other = 0u64
+        for p in a.file_panes() { if p != one { other = p } }
+        let _ = on(mut a, .Front(other), ui.Cmds.new())
+        assert a.main_pane() == other && a.rect_of(other).w == big.w
+        let .Some(k) = a.pane_ix(side) else { assert false; return }
+        assert a.panes[k].picked.contains("books.blood") && a.panes[k].picked.len() == 1
+        press(mut a, .WingFlip)
+        assert a.rect_of(other).x < a.rect_of(side).x
+        press(mut a, .Full)
+        let _ = on(mut a, .Front(one), ui.Cmds.new())
+        assert a.full == one && a.layout().panes.len() == 1
+        press(mut a, .Full)
+        press(mut a, .ClosePane)
+        assert a.main_pane() == other || a.focus() == side
+        press(mut a, .Wing)
+        assert !a.wing_on() && a.layout().cards.is_empty()
+    }
+}
+
+test "files the system hands over open in tabs of their own, once each" {
+    provide { std.sys.Host, Arrivals } {
+        let here = std.sys.Fs.resolve(".")?
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, here)
+        open_handed(mut a, [join(here, "README.md"), join(here, "LICENSE")])
+        assert a.tabs.len() == 3 && a.tab == 2
+        open_handed(mut a, [join(here, "README.md")])
+        assert a.tabs.len() == 3 && a.tab == 1
+        let .Some(k) = a.pane_ix(a.focus()) else { assert false; return }
+        assert leaf_of(a.panes[k].path()) == "README.md"
+    }
+}

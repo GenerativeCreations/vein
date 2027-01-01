@@ -1,0 +1,111 @@
+/// What a file really is, told from its first bytes, and what could go wrong when it is started.
+namespace vein
+
+/// Names that make the computer run something when the system opens them.
+const STARTS: str = "exe com scr pif bat cmd msi msp mst msix msixbundle appx appxbundle appinstaller application ps1 psm1 vbs vbe js jse ws wsf wsh hta cpl jar jnlp reg inf scf lnk url appref-ms gadget msc chm xll settingcontent-ms search-ms library-ms diagcab img vhd vhdx app pkg mpkg dmg command tool terminal workflow action scpt applescript mobileconfig inetloc fileloc webloc sh appimage desktop run deb rpm py pyw pyz rb pl"
+
+pub fn starts_things(name: str) -> bool { " $STARTS ".contains(" ${ext_of(name)} ") }
+
+pub struct Seen {
+    /// The viewer that fits, or `.Binary` when the bytes say nothing.
+    pub kind: Kind = .Binary
+    /// In words, such as "a PNG picture".
+    pub what: str = ""
+    /// The endings such a file usually has, the first being the best one.
+    pub ends: str = ""
+    pub runs: bool = false
+}
+
+priv fn reads(b: [u8], at: u64, what: str) -> bool {
+    let w = std.bytes.of_str(what)
+    if at + w.len() > b.len { return false }
+    for i in 0..w.len() { if b[at + i] != w[i] { return false } }
+    true
+}
+priv fn marks(b: [u8], w: u8, x: u8, y: u8, z: u8) -> bool { b.len > 3 && b[0] == w && b[1] == x && b[2] == y && b[3] == z }
+
+/// Reads the marks files carry at their front. Knows nothing is safe: it only tells what is claimed.
+pub fn sniff(b: [u8]) -> Seen {
+    if b.len < 4 { return Seen {} }
+    if reads(b, 0, "MZ") && b.len > 63 { return Seen { kind: .App, what: "a Windows program", ends: "exe dll sys scr com cpl ocx drv efi mui xll", runs: true } }
+    if marks(b, 0x7F, 0x45, 0x4C, 0x46) { return Seen { kind: .App, what: "a Linux program", ends: "so o elf bin appimage run", runs: true } }
+    if marks(b, 0xCF, 0xFA, 0xED, 0xFE) || marks(b, 0xCE, 0xFA, 0xED, 0xFE) || (marks(b, 0xCA, 0xFE, 0xBA, 0xBE) && b.len > 7 && b[7] < 20) { return Seen { kind: .App, what: "a Mac program", ends: "dylib o bundle so", runs: true } }
+    if marks(b, 0x4C, 0, 0, 0) && b.len > 7 && b[4] == 1 && b[5] == 0x14 && b[6] == 2 { return Seen { kind: .App, what: "a Windows shortcut", ends: "lnk", runs: true } }
+    if reads(b, 0, "#!AMR") { return Seen { kind: .Audio, what: "an AMR sound", ends: "amr awb" } }
+    if reads(b, 0, "#!") { return Seen { kind: .Text, what: "a script", ends: "sh bash zsh fish command tool py pyw rb pl lua js mjs php tcl awk run", runs: true } }
+    if marks(b, 0x89, 0x50, 0x4E, 0x47) { return Seen { kind: .Image, what: "a PNG picture", ends: "png apng" } }
+    if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return Seen { kind: .Image, what: "a JPEG picture", ends: "jpg jpeg jpe jfif" } }
+    if reads(b, 0, "GIF8") { return Seen { kind: .Image, what: "a GIF picture", ends: "gif" } }
+    if reads(b, 0, "RIFF") && reads(b, 8, "WEBP") { return Seen { kind: .Image, what: "a WebP picture", ends: "webp" } }
+    if reads(b, 0, "RIFF") && reads(b, 8, "WAVE") { return Seen { kind: .Audio, what: "a WAV sound", ends: "wav" } }
+    if reads(b, 0, "RIFF") && reads(b, 8, "AVI ") { return Seen { kind: .Video, what: "an AVI film", ends: "avi divx" } }
+    if reads(b, 0, "8BPS") { return Seen { kind: .Image, what: "a Photoshop picture", ends: "psd psb" } }
+    if reads(b, 0, "%PDF") { return Seen { kind: .Document, what: "a PDF", ends: "pdf ai" } }
+    if reads(b, 0, "PK") && b[2] < 9 && b[3] < 9 { return Seen { kind: .Archive, what: "a zip archive", ends: "zip docx xlsx pptx docm xlsm pptm dotx xltx potx odt ods odp odg epub jar apk ipa cbz vsdx xps kmz 3mf usdz whl nupkg crx xpi pages numbers key sketch fig aar war appx msix msixbundle appxbundle" } }
+    if reads(b, 0, "Rar!") { return Seen { kind: .Archive, what: "a RAR archive", ends: "rar cbr" } }
+    if marks(b, 0x37, 0x7A, 0xBC, 0xAF) { return Seen { kind: .Archive, what: "a 7-Zip archive", ends: "7z cb7" } }
+    if b[0] == 0x1F && b[1] == 0x8B { return Seen { kind: .Archive, what: "a gzip archive", ends: "gz tgz svgz" } }
+    if reads(b, 0, "SQLite format 3") { return Seen { what: "a SQLite database", ends: "sqlite sqlite3 db db3 mbtiles gpkg" } }
+    if marks(b, 0xD0, 0xCF, 0x11, 0xE0) { return Seen { what: "an older Office file or an installer", ends: "doc xls ppt msi msg msp dot xlt pot pps vsd pub" } }
+    if reads(b, 4, "ftyp") {
+        if reads(b, 8, "hei") || reads(b, 8, "mif1") || reads(b, 8, "hev") { return Seen { kind: .Document, what: "a HEIC picture", ends: "heic heif hif avif" } }
+        if reads(b, 8, "avif") { return Seen { kind: .Document, what: "an AVIF picture", ends: "avif" } }
+        if reads(b, 8, "crx ") { return Seen { kind: .Image, what: "a raw photo", ends: "cr3" } }
+        if reads(b, 8, "M4A") { return Seen { kind: .Audio, what: "an MPEG-4 sound", ends: "m4a m4b m4r mp4 aac" } }
+        return Seen { kind: .Video, what: "an MPEG-4 film", ends: "mp4 m4v mov 3gp 3g2 m4a m4b m4r f4v qt" }
+    }
+    if marks(b, 0x1A, 0x45, 0xDF, 0xA3) { return Seen { kind: .Video, what: "a Matroska or WebM film", ends: "mkv webm mka mk3d" } }
+    if reads(b, 0, "ID3") { return Seen { kind: .Audio, what: "an MP3 sound", ends: "mp3 aac flac" } }
+    if reads(b, 0, "fLaC") { return Seen { kind: .Audio, what: "a FLAC sound", ends: "flac" } }
+    if reads(b, 0, "OggS") { return Seen { kind: .Audio, what: "an Ogg sound or film", ends: "ogg oga ogv opus spx" } }
+    if reads(b, 0, "BLENDER") { return Seen { kind: .Model, what: "a Blender scene", ends: "blend blend1 blend2" } }
+    if reads(b, 0, "Kaydara FBX") { return Seen { kind: .Model, what: "an FBX model", ends: "fbx" } }
+    if reads(b, 0, "glTF") { return Seen { kind: .Model, what: "a 3D model", ends: "glb vrm" } }
+    Seen {}
+}
+
+/// Letters that turn a name around on screen, so that "exe.jpg" and "gpj.exe" look alike.
+priv fn turned(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    for i in 0..b.len() {
+        if i + 2 < b.len() && b[i] == 0xE2 && ((b[i + 1] == 0x80 && b[i + 2] >= 0xAA && b[i + 2] <= 0xAE) || (b[i + 1] == 0x81 && b[i + 2] >= 0xA6 && b[i + 2] <= 0xA9)) { return true }
+    }
+    false
+}
+
+/// Why a name looks made to mislead, or "".
+pub fn name_trick(name: str) -> str {
+    if turned(name) { return "Its name holds hidden letters that make it read differently." }
+    if !starts_things(name) { return "" }
+    let e = ext_of(name)
+    let rest = name[0..name.len() - e.len() - 1].clone()
+    if rest.ends_with("     ") { return "Its real ending, .$e, is pushed out of sight with spaces." }
+    let inner = kind_of(rest.trim_end(), false)
+    if inner is .Image | .Audio | .Video | .Document | .Table && ext_of(rest.trim_end()) != "" { return "It is named like a .${ext_of(rest.trim_end())} file, but it is a .$e file, which runs." }
+    ""
+}
+
+/// Set when the bytes are a program and the name says otherwise. Such a file is never handed to a viewer.
+pub fn hides_program(name: str, seen: Seen) -> bool {
+    seen.runs && !(seen.kind is .Text) && !starts_things(name) && ext_of(name) != "" && !" ${seen.ends} ".contains(" ${ext_of(name)} ") && !(kind_of(name, false) is .Binary)
+}
+
+/// What the person is told before something starts.
+pub struct Start {
+    pub path: str = ""
+    pub pane: u64 = 0
+    /// In its own window instead of a pane.
+    pub outside: bool = false
+    pub why: Vec<str> = []
+    /// Enter alone does not answer yes to this one.
+    pub strong: bool = false
+}
+
+/// Asks only about what came from the internet or hides what it is. Everything else starts at once.
+pub fn worry(path: str, web: bool) -> Start {
+    let s = Start { path: path.clone() }
+    let trick = name_trick(leaf_of(path))
+    if trick != "" { s.why.push(trick); s.strong = true }
+    if web { s.why.push("It came from the internet. Start it only if you know who made it.") }
+    s
+}

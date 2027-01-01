@@ -1,0 +1,89 @@
+/// Where a pane has been. Works like a browser: going somewhere new drops the forward entries.
+namespace vein
+
+/// Most places one pane remembers.
+pub const HISTORY_CAP: u64 = 200
+
+pub struct History {
+    pub items: Vec<str> = []
+    pub at: u64 = 0
+}
+
+pub fn History.start(path: str) -> History {
+    let h = History {}
+    h.items.push(path.clone())
+    h
+}
+
+pub fn History.current(h: History) -> str {
+    if h.items.is_empty() { "" } else { h.items[h.at].clone() }
+}
+
+pub fn History.can_back(h: History) -> bool { h.at > 0 }
+
+pub fn History.can_forward(h: History) -> bool { h.at + 1 < h.items.len() }
+
+/// Goes to `path`. Going to the place you are already at changes nothing.
+pub fn History.visit(mut h: History, path: str) {
+    if !h.items.is_empty() {
+        if h.items[h.at] == path { return }
+        while h.items.len() > h.at + 1 {
+            let _ = h.items.pop() ?? ""
+        }
+    }
+    h.items.push(path.clone())
+    if h.items.len() > HISTORY_CAP {
+        let _ = h.items.remove(0) ?? ""
+    }
+    h.at = h.items.len() - 1
+}
+
+/// Keeps up with a web page that moved by itself, by a link or its own back button.
+pub fn History.follow(mut h: History, url: str) {
+    let now = h.current()
+    if now == url { return }
+    // The same place spelled in full, as `https://example.com` becoming `https://example.com/`.
+    if "$now/" == url { h.items[h.at] = url.clone(); return }
+    if h.at > 0 && h.items[h.at - 1] == url { h.at -= 1 }
+    else if h.at + 1 < h.items.len() && h.items[h.at + 1] == url { h.at += 1 }
+    else { h.visit(url) }
+}
+
+/// Goes to a place that may be the one before or after this, and then keeps the rest of the list.
+pub fn History.near(mut h: History, path: str) {
+    if h.at > 0 && h.items[h.at - 1] == path { h.at -= 1 }
+    else if h.at + 1 < h.items.len() && h.items[h.at + 1] == path { h.at += 1 }
+    else { h.visit(path) }
+}
+
+/// Back past every web page, to the last folder or file. False when there is none.
+pub fn History.leave_web(mut h: History) -> bool {
+    let i = h.at
+    while i > 0 { i -= 1; if !is_web(h.items[i]) { h.at = i; return true } }
+    false
+}
+
+/// The nearest earlier folder or file.
+pub fn History.last_path(h: History) -> str {
+    let i = h.at + 1
+    while i > 0 { i -= 1; if !is_web(h.items[i]) { return h.items[i].clone() } }
+    ""
+}
+
+pub fn History.back(mut h: History) -> bool {
+    if !h.can_back() { return false }
+    h.at -= 1
+    true
+}
+
+pub fn History.forward(mut h: History) -> bool {
+    if !h.can_forward() { return false }
+    h.at += 1
+    true
+}
+
+pub fn History.jump(mut h: History, ix: u64) -> bool {
+    if ix >= h.items.len() { return false }
+    h.at = ix
+    true
+}

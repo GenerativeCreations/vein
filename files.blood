@@ -1,0 +1,266 @@
+/// Reading, sorting and changing folders.
+namespace vein
+
+pub struct Entry {
+    pub name: str
+    pub folder: bool
+    pub hidden: bool
+    pub size: u64 = 0
+    pub modified: i64 = 0
+    pub when: str = ""
+    /// When it came into this folder, or the nearest thing the disk knows (`arrival`).
+    pub added: i64 = 0
+    pub added_when: str = ""
+    pub kind: Kind = .Binary
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortBy { Name, Added, Modified, Type, Size }
+
+/// How a folder is ordered. Dates and sizes start with the newest and largest, names and types with A; `back`
+/// turns that around. `then` orders what the first one leaves side by side.
+@derive(Copy, Eq, Show)
+pub struct Sorting {
+    pub by: SortBy = .Added
+    pub back: bool = false
+    pub then: Option<SortBy> = .None
+    pub then_back: bool = false
+    pub folders_first: bool = false
+}
+
+pub const BY_NAME: Sorting = Sorting { by: .Name }
+
+/// No two names are alike, so nothing is left for a second order.
+pub fn Sorting.second(s: Sorting) -> Option<SortBy> { if s.by is .Name || s.then == .Some(s.by) { .None } else { s.then } }
+
+/// The same order with `by` in first place, or turned around when it was there already.
+pub fn Sorting.first_by(s: Sorting, by: SortBy) -> Sorting {
+    if s.by == by { Sorting { back: !s.back, ..s } }
+    else if s.then == .Some(by) { Sorting { by, back: false, then: .None, then_back: false, ..s } }
+    else { Sorting { by, back: false, ..s } }
+}
+pub fn Sorting.then_by(s: Sorting, by: SortBy) -> Sorting { if s.then == .Some(by) { Sorting { then_back: !s.then_back, ..s } } else { Sorting { then: .Some(by), then_back: false, ..s } } }
+
+pub fn SortBy.word(b: SortBy) -> str { match b { .Name => "name", .Added => "added", .Modified => "modified", .Type => "type", .Size => "size" } }
+pub fn sort_of(word: str) -> Option<SortBy> {
+    match word { "name" => .Some(.Name), "added" => .Some(.Added), "modified" => .Some(.Modified), "type" => .Some(.Type), "size" => .Some(.Size), _ => .None }
+}
+/// Which end comes first, in words.
+pub fn SortBy.end_word(b: SortBy, back: bool) -> str {
+    match b {
+        .Name | .Type => if back { "Z to A" } else { "A to Z" }
+        .Added | .Modified => if back { "Oldest first" } else { "Newest first" }
+        .Size => if back { "Smallest first" } else { "Largest first" }
+    }
+}
+
+/// As kept in the settings: `added`, `type,name back,folders first`.
+pub fn sorting_text(s: Sorting) -> str {
+    let out = "${s.by.word()}${if s.back { " back" } else { "" }}"
+    if s.then is .Some(t) { out.push(",${t.word()}${if s.then_back { " back" } else { "" }}") }
+    if s.folders_first { out.push(",folders first") }
+    out
+}
+pub fn read_sorting(text: str) -> Sorting {
+    let out = Sorting {}
+    let n = 0u64
+    for part in text.split(",") {
+        if part == "folders first" { out.folders_first = true; continue }
+        let words = part.split(" ")
+        let .Some(by) = sort_of(words[0]) else { continue }
+        let back = words.len() > 1 && words[1] == "back"
+        if n == 0 { out.by = by; out.back = back } else if n == 1 { out.then = .Some(by); out.then_back = back }
+        n += 1
+    }
+    out
+}
+
+pub fn join(dir: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), dir, name) }
+pub fn parent_of(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+/// Last part of a path. A drive or the root keeps its own spelling.
+pub fn leaf_of(path: str) -> str {
+    let n = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+    if n == "" { path.clone() } else { n }
+}
+
+/// What is at a path. A link to a folder is a folder to look into, as "Macintosh HD" is in /Volumes; any other link is itself.
+pub fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let r = (try std.sys.Fs.stat(path)).ok()
+    if r is .Some(l) && l.kind is .Symlink && !(std.os.target() is .Windows) && (try std.sys.Fs.resolve(path)).ok() is .Some(to) && (try std.sys.Fs.stat(to)).ok() is .Some(t) && t.kind is .Dir { return .Some(t) }
+    r
+}
+
+pub fn list_folder(path: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock, Arrivals } fails { std.sys.IoError } {
+    let out: Vec<Entry> = []
+    for d in std.sys.Fs.list(path)? {
+        if d.name == "." || d.name == ".." { continue }
+        let full = join(path, d.name)
+        let e = Entry { name: d.name.clone(), folder: d.kind is .Dir && !is_bundle(d.name), hidden: d.hidden || d.name.starts_with(".") }
+        let r = stat_of(full)
+        if r is .Some(st) {
+            e.folder = st.kind is .Dir && !is_bundle(d.name)
+            e.size = if e.folder { 0 } else { st.len }
+            e.modified = st.modified.ns
+            e.when = when_text(st.modified)
+            let b = std.bytes.of_str(full)
+            let came = Arrivals.at(b.view_of())
+            e.added = if came > 0 { came } else { e.modified }
+            e.added_when = if came > 0 { when_text(std.time.Timestamp { ns: came }) } else { e.when.clone() }
+        }
+        e.kind = kind_of(e.name, e.folder)
+        out.push(move e)
+    }
+    out
+}
+
+pub fn when_text(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let r = (try std.time.local(t)).ok()
+    if r is .Some(dt) { std.time.format_civil(dt, "%Y-%m-%d %H:%M") } else { "" }
+}
+
+pub fn size_text(n: u64) -> str { size_in(n, if std.os.target() is .MacOs { 1000 } else { 1024 }) }
+
+/// A download, counted in thousands as web pages do.
+pub fn load_text(n: u64) -> str { size_in(n, 1000) }
+
+/// Finder counts a kilobyte as 1000 bytes and Explorer as 1024; Vein says what its neighbour says.
+pub fn size_in(n: u64, step: u64) -> str {
+    if n < step { return "$n B" }
+    let k = step.to_f64()
+    let v = n.to_f64() / k
+    let unit = 0u64
+    while v >= k && unit < 3 { v /= k; unit += 1 }
+    let names: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let tenths = (v * 10.0 + if step == 1000 { 0.5 } else { 0.0 }).to_u64()
+    if tenths >= 100 { "${tenths / 10} ${names[unit]}" } else { "${tenths / 10}.${tenths % 10} ${names[unit]}" }
+}
+
+/// Orders names the way people count: `shot 2` comes before `shot 10`, and case is ignored.
+pub fn natural_order(a: str, b: str) -> i64 {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let i = 0u64
+    let j = 0u64
+    while i < x.len() && j < y.len() {
+        if is_digit(x[i]) && is_digit(y[j]) {
+            while i < x.len() && x[i] == '0' { i += 1 }
+            while j < y.len() && y[j] == '0' { j += 1 }
+            let si = i
+            let sj = j
+            while i < x.len() && is_digit(x[i]) { i += 1 }
+            while j < y.len() && is_digit(y[j]) { j += 1 }
+            if i - si != j - sj { return if i - si < j - sj { -1 } else { 1 } }
+            for k in 0..i - si {
+                if x[si + k] != y[sj + k] { return if x[si + k] < y[sj + k] { -1 } else { 1 } }
+            }
+        } else {
+            let c = lower(x[i])
+            let d = lower(y[j])
+            if c != d { return if c < d { -1 } else { 1 } }
+            i += 1
+            j += 1
+        }
+    }
+    if i < x.len() { 1 } else if j < y.len() { -1 } else { 0 }
+}
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Which entries to show and in what order.
+pub fn arrange(entries: Vec<Entry>, how: Sorting, hidden: bool, filter: str) -> Vec<u64> {
+    let want = filter.lower()
+    let out: Vec<u64> = []
+    for i in 0..entries.len() {
+        if entries[i].hidden && !hidden { continue }
+        if want != "" && !entries[i].name.lower().contains(want) { continue }
+        out.push(i)
+    }
+    let second = how.second()
+    out.sort_by { a, b =>
+        let x = entries[a]
+        let y = entries[b]
+        if how.folders_first && x.folder != y.folder { return if x.folder { Ordering.Less } else { Ordering.Greater } }
+        let c = compare(x, y, how.by, second is .Some(_))
+        if how.back { c = -c }
+        if c == 0 && second is .Some(t) {
+            c = compare(x, y, t, false)
+            if how.then_back { c = -c }
+        }
+        if c == 0 { c = natural_order(x.name, y.name) }
+        if c < 0 { Ordering.Less } else if c > 0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    out
+}
+
+/// Two files never arrive in the same instant, so an exact time would leave a second order nothing to do.
+/// `rough` counts a date by its day, and a size by its unit: KB, MB, GB.
+fn compare(x: Entry, y: Entry, by: SortBy, rough: bool) -> i64 {
+    match by {
+        .Name => natural_order(x.name, y.name)
+        .Added => if rough { -text_order(day_of(x.added_when), day_of(y.added_when)) } else { more(x.added, y.added) }
+        .Modified => if rough { -text_order(day_of(x.when), day_of(y.when)) } else { more(x.modified, y.modified) }
+        .Size => if rough { more(unit_of(x), unit_of(y)) } else { more(x.size.to_i64(), y.size.to_i64()) }
+        // Folders are a type of their own, and one called photos.old is no "old" file.
+        .Type => if x.folder || y.folder { more(if x.folder { 1 } else { 0 }, if y.folder { 1 } else { 0 }) } else { natural_order(ext_of(x.name), ext_of(y.name)) }
+    }
+}
+fn more(a: i64, b: i64) -> i64 { if a == b { 0 } else if a < b { 1 } else { -1 } }
+fn day_of(when: str) -> str { if when.len() >= 10 { when[0..10].clone() } else { "" } }
+fn text_order(a: str, b: str) -> i64 { if a == b { 0 } else if a < b { -1 } else { 1 } }
+fn unit_of(e: Entry) -> i64 {
+    if e.folder { return -1 }
+    let k: u64 = if std.os.target() is .MacOs { 1000 } else { 1024 }
+    let n = e.size
+    let u = 0i64
+    while n >= k && u < 4 { n /= k; u += 1 }
+    u
+}
+
+/// A name that is free in `dir`: `a.txt`, then `a (2).txt`, `a (3).txt`.
+pub fn free_name(dir: str, name: str) -> str needs { std.sys.Fs } {
+    if !taken(join(dir, name)) { return name.clone() }
+    let e = ext_of(name)
+    let cut = if e == "" { name.len() } else { name.len() - e.len() - 1 }
+    let stem: str = name[0..cut].clone()
+    let tail: str = name[cut..].clone()
+    let n = 2u64
+    while n < 10000 {
+        let next = "$stem ($n)$tail"
+        if !taken(join(dir, next)) { return next }
+        n += 1
+    }
+    name.clone()
+}
+
+pub fn taken(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).ok() is .Some(_) }
+
+/// True when `path` is `dir` or sits somewhere inside it.
+pub fn is_within(path: str, dir: str) -> bool {
+    if path == dir { return true }
+    if !path.starts_with(dir) { return false }
+    let c = path.byte(dir.len())
+    let last = dir.byte(dir.len() - 1)
+    c == '/' || c == '\\' || last == '/' || last == '\\'
+}
+
+/// The same place, spelled the one way the disk spells it, so two spellings can be compared.
+pub fn true_path(path: str) -> str needs { std.sys.Fs } {
+    let p = match (try std.sys.Fs.resolve(path)).ok() { .Some(c) => c, .None => path.clone() }
+    if p.contains("\\") { p.lower() } else { p }
+}
+
+pub fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let r = (try std.sys.Fs.lstat(path)).ok()
+    if r is .Some(s) { s.kind is .Symlink } else { false }
+}
+
+pub fn lines_of(v: Vec<str>) -> str {
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0 { out.push("\n") }
+        out.push(v[i])
+    }
+    out
+}

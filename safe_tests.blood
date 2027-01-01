@@ -1,0 +1,27 @@
+namespace vein
+
+test "names made to mislead are told apart from plain ones" {
+    assert name_trick("holiday.jpg") == "" && name_trick("setup.exe") == "" && name_trick("my.app.exe") == ""
+    assert name_trick("invoice.pdf.exe") != "" && name_trick("photo.jpg          .scr") != ""
+    assert name_trick("photo\u{202E}gpj.exe") != ""
+    assert name_trick("report.final.docx") == ""
+}
+
+test "only what came from the web or misleads is asked about" {
+    assert worry("C:\\tools\\mine.bat", false).why.is_empty()
+    assert worry("C:\\Users\\me\\Downloads\\setup.exe", true).why.len() == 1
+    assert !worry("C:\\Users\\me\\Downloads\\setup.exe", true).strong
+    assert worry("/tmp/cat.png.command", false).strong
+}
+
+test "the bytes tell a program from a picture" {
+    let exe: Vec<u8> = Vec.filled(100, 0)
+    exe[0] = 'M'
+    exe[1] = 'Z'
+    let s = sniff(exe.view_of())
+    assert s.runs && hides_program("cat.jpg", s) && !hides_program("cat.exe", s) && !hides_program("driver.sys", s) && !hides_program("thing", s)
+    assert sniff([0x89, 0x50, 0x4E, 0x47, 0, 0]).kind is .Image
+    let amr = std.bytes.of_str("#!AMR\n<<<<")
+    assert sniff(amr.view_of()).kind is .Audio && !sniff(amr.view_of()).runs
+    assert sniff([]).what == "" && sniff([1, 2, 3, 4]).what == ""
+}

@@ -1,0 +1,73 @@
+namespace vein
+
+test "every box of the picture is inside it, as large as its share, and none overlap" {
+    let seed = 5u64
+    for turn in 0..300u64 {
+        let sizes: Vec<u64> = []
+        for _ in 0..1 + turn % 40 { seed = (seed * 48271) % 2147483647; sizes.push(if seed % 9 == 0 { 0 } else if seed % 5 == 0 { seed * 4000 } else { seed % 100000 }) }
+        sizes.sort()
+        sizes.reverse()
+        let w = 50.0 + (seed % 900).to_f32()
+        let h = 40.0 + (seed / 1000 % 700).to_f32()
+        let sum = 0.0f32
+        for s in sizes { sum += s.to_f32() }
+        let all = tiles(sizes, ui.Rect { x: 10.0, y: 20.0, w, h })
+        assert all.len() == sizes.len()
+        if sum == 0.0 { continue }
+        for i in 0..all.len() {
+            let r = all[i]
+            assert r.x >= 9.9 && r.y >= 19.9 && r.x + r.w <= 10.1 + w && r.y + r.h <= 20.1 + h
+            let want = w * h * sizes[i].to_f32() / sum
+            let off = if r.w * r.h > want { r.w * r.h - want } else { want - r.w * r.h }
+            assert off < 1.0 + w * h * 0.001
+            for j in 0..i { let q = all[j]; assert r.w < 0.1 || r.h < 0.1 || q.w < 0.1 || q.h < 0.1 || r.x + r.w <= q.x + 0.1 || q.x + q.w <= r.x + 0.1 || r.y + r.h <= q.y + 0.1 || q.y + q.h <= r.y + 0.1 }
+        }
+    }
+}
+
+test "what the looker says is read, strange names too" {
+    let b = read_bits("d/4/900/12/Photos | 2026/f/0/800/1/a\nb.mov/m/0/30/7//", 10)
+    assert b.len() == 3 && b[0].kind == .Folder && b[0].id == 4 && b[0].bytes == 900 && b[0].name == "Photos | 2026"
+    assert b[1].kind == .File && b[1].name == "a\nb.mov" && b[2].kind == .Rest && b[2].count == 7 && b[2].bytes == 30
+    assert read_bits("", 10).is_empty() && read_bits("d/4/9", 10).is_empty() && read_bits("d/4/900/12/x/", 0).is_empty()
+}
+
+test "walking in and out of folders in the picture" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        std.sys.Fs.make_dir_all(join(join(dir, "a"), "b"))?
+        std.sys.Fs.write(join(join(join(dir, "a"), "b"), "big.bin"), [1, 2, 3])?
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, dir)
+        a.ask = .Room
+        a.space = Space { root: dir.clone(), on: true, stale: false, trail: [Crumb { id: 0, name: "top" }] }
+        click(mut a, .Room(.Into { id: 1, name: "a" }))
+        // The rows are still the old ones, so this is not a click on them.
+        click(mut a, .Room(.Into { id: 1, name: "a" }))
+        assert a.space.here() == join(dir, "a")
+        a.space.stale = false
+        click(mut a, .Room(.Into { id: 2, name: "b" }))
+        a.space.stale = false
+        click(mut a, .Room(.Up(1)))
+        assert a.space.here() == join(dir, "a") && a.ask is .Room
+        a.space.stale = false
+        click(mut a, .Room(.Into { id: 2, name: "b" }))
+        a.space.stale = false
+        click(mut a, .Room(.Show("big.bin")))
+        assert a.ask is .None && a.panes[0].path() == join(join(dir, "a"), "b") && a.panes[0].picked.contains("big.bin")
+    }
+}
+
+test "words on every box can be read, in every theme" {
+    for h in themes() { for t in [h.dark, h.light] {
+        let c = paint_from(t)
+        let (far, near) = room_tints(c)
+        for (ink_of, x) in [(c.fill, far), (c.soft, near)] {
+            let g = glow(c.card) + (glow(ink_of) - glow(c.card)) * x + 0.05
+            let w = glow(c.text) + 0.05
+            assert (if g > w { g / w } else { w / g }) >= 4.5
+        }
+    } }
+}

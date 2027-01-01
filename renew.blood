@@ -1,0 +1,89 @@
+namespace vein
+
+// Vein keeps itself up to date.
+//
+// Once a day it reads a small file that says which version is newest. The file is signed; nothing in
+// it is believed before the signature fits. The download is then checked against the sum in that file,
+// and takes the old version's place when Vein closes. Vein sends nothing about you or your files.
+
+pub const VERSION: str = "1.0.0"
+pub const RENEW_FROM: str = "https://updates.generative-creations.com/vein/"
+/// The public half of the signing key, as base64. A copy with none here never looks for updates.
+pub const RENEW_KEY: str = "X60idNU9c8Jwby4pWsNczuqgQW0/vFWUuFoAoTGyjOc="
+
+@derive(Copy, Eq, Show)
+pub enum Renewing { Idle, Asking, Proving, Getting, Ready }
+
+pub struct Renew {
+    pub stage: Renewing = .Idle
+    pub found: Found = Found {}
+    /// Close, put the new version in place, and open again.
+    pub again: bool = false
+    pub next: u64 = 0
+}
+
+pub struct Found { pub version: str = "", pub url: str = "", pub size: u64 = 0, pub sum: str = "" }
+
+/// Three plain numbers, or nothing.
+priv fn version_parts(v: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in v.split(".") {
+        if p == "" || p.len() > 6 { return [] }
+        let .Some(n) = (try std.text.parse_u64(p)).ok() else { return [] }
+        out.push(n)
+    }
+    if out.len() == 3 { out } else { [] }
+}
+
+pub fn is_newer(new: str, old: str) -> bool {
+    let a = version_parts(new)
+    let b = version_parts(old)
+    if a.is_empty() || b.is_empty() { return false }
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+priv fn unbase(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s.trim())
+    (try std.enc.base64_decode_vec(raw.view_of(), .Standard)).ok() ?? []
+}
+
+/// A bare file name that sits beside the release file: no folders, no other address.
+priv fn plain_name(s: str) -> bool {
+    if s == "" || s.len() > 120 || s.starts_with(".") || s.contains("..") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// What the signed release file offers this copy; nothing when the signature does not fit, when it is
+/// for another program or system, or when it is not newer.
+pub fn offered(file: [u8], signature: str, key: str, system: str, have: str) -> Option<Found> {
+    let k = unbase(key)
+    let s = unbase(signature)
+    if k.len() != 32 || s.len() != 64 { return .None }
+    let k32: [u8; 32] = [0; 32]
+    for i in 0..32u64 { k32[i] = k[i] }
+    if !(std.crypto.ed25519_verify_bytes(k32, file, s.view_of()) is .Valid) { return .None }
+    let .Some(v) = (try std.json.Value.parse(std.text.from_utf8_lossy(file))).ok() else { return .None }
+    let version = text_at(v, "version")
+    if text_at(v, "app") != "vein" || !is_newer(version, have) { return .None }
+    let .Some(all) = v.get_view("systems") else { return .None }
+    let .Some(mine) = all.get_view(system) else { return .None }
+    let size = number_at(mine, "size") ?? 0.0
+    let url = text_at(mine, "url")
+    let sum = text_at(mine, "sha512")
+    if !plain_name(url) || size < 1.0 || size > 1000000000.0 || unbase(sum).len() != 64 { return .None }
+    .Some(Found { version, url, size: size.to_u64(), sum })
+}
+
+pub fn is_whole(file: [u8], want: Found) -> bool {
+    if file.len() != want.size { return false }
+    let have = std.crypto.sha512(file)
+    let sum = unbase(want.sum)
+    if sum.len() != 64 { return false }
+    for i in 0..64u64 { if have[i] != sum[i] { return false } }
+    true
+}

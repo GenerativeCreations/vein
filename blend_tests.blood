@@ -1,0 +1,137 @@
+namespace vein
+
+/// Least and greatest of each direction, before the model is scaled to fit.
+fn bounds_of(m: Model) -> [f32; 6] {
+    let o: [f32; 6] = [1.0e9, 1.0e9, 1.0e9, -1.0e9, -1.0e9, -1.0e9]
+    for v in m.face { for k in 0..3u64 { let q = m.at[v.to_u64() * 3 + k]; if q < o[k] { o[k] = q }; if q > o[3 + k] { o[3 + k] = q } } }
+    o
+}
+fn close_to(a: [f32; 6], b: [f32; 6], by: f32) -> bool { for i in 0..6u64 { let d = a[i] - b[i]; if d > by || d < 0.0 - by { return false } }; true }
+fn sample(name: str) -> Vec<u8> needs { std.sys.Fs } { (try std.sys.Fs.read("ci/models/$name")).ok() ?? [] }
+
+// What Blender itself shows of ci/models/bench_*.blend, as printed by ci/make_models.py: a parent and its child,
+// two colors, a mirrored and rounded half, a row of copies, a bent arm, a collection placed once more, and two
+// boxes that are switched off.
+const BENCH_FACES: u64 = 474
+const BENCH: [f32; 6] = [-4.25, -3.425, -1.0, 4.92, 4.4, 4.752]
+
+test "a Blender file shows what Blender shows, from before and after version 5" {
+    provide { std.sys.Host, Arrivals } {
+        for name in ["bench_42.blend", "bench_53.blend"] {
+            let b = sample(name)
+            let .Some(whole) = blend_bytes(b.view_of()) else { assert false; return }
+            let m = Model {}
+            read_blend(whole.view_of(), mut m)
+            assert m.tint.len() == BENCH_FACES
+            assert close_to(bounds_of(m), BENCH, 0.002)
+            let red = 0u64
+            let blue = 0u64
+            for t in m.tint { if t == 0xFF0000 { red += 1 }; if t == 0x0000FF { blue += 1 } }
+            assert red == 8 && blue == 4
+            // Blender's up is up here too.
+            let .Some(fit) = read_model(b.view_of(), "blend", "/") else { assert false; return }
+            let s = bounds_of(fit)
+            assert s[4] - s[1] > 0.85 && s[4] - s[1] < 0.87
+        }
+    }
+}
+
+test "the things in a Blender file keep their names, their parents and their paint" {
+    provide { std.sys.Host, Arrivals } {
+        let .Some(g) = blend_stage(sample("bench_53.blend").view_of()) else { assert false; return }
+        let box = 99u64
+        let cone = 99u64
+        let sun = 99u64
+        for i in 0..g.things.len() { match g.things[i].name { "Box" => box = i, "Cone" => cone = i, "Sun" => sun = i, _ => {} } }
+        assert box < 99 && cone < 99 && sun < 99
+        assert g.things[cone].above == .Some(box) && g.things[box].above is .None
+        assert g.things[sun].light is .Some(l) && l.kind == 1 && l.power == 3.0
+        let p = g.paints[g.things[box].paint[0].to_u64()]
+        assert p.name == "Blue" && p.blue == 1.0 && p.metal == 0.75 && p.rough == 0.25
+    }
+}
+
+test "an FBX of the same things shows the same" {
+    provide { std.sys.Host, Arrivals } {
+        let m = Model {}
+        let tall = read_fbx(sample("bench.fbx").view_of(), mut m)
+        // It counts in centimeters, and its second number is the height.
+        assert !tall && m.tint.len() == BENCH_FACES
+        assert close_to(bounds_of(m), [-425.0, -100.0, -440.0, 492.0, 475.2, 342.5], 0.2)
+    }
+}
+
+test "an FBX written as text is read, old and new" {
+    provide { std.sys.Host, Arrivals } {
+        let new = "; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n\tFBXVersion: 7400\n}\nGlobalSettings:  {\n\tProperties70:  {\n\t\tP: \"UpAxis\", \"int\", \"Integer\", \"\",2\n\t}\n}\nObjects:  {\n\tGeometry: 11, \"Geometry::\", \"Mesh\" {\n\t\tVertices: *12 {\n\t\t\ta: \n0,0,0,1,0,0,\n1,1,0,0,1,0\n\t\t}\n\t\tPolygonVertexIndex: *4 {\n\t\t\ta: 0,1,2,-4\n\t\t}\n\t}\n\tModel: 12, \"Model::Tile\", \"Mesh\" {\n\t\tProperties70:  {\n\t\t\tP: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",5,0,0\n\t\t\tP: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",0,0,90\n\t\t}\n\t}\n}\nConnections:  {\n\tC: \"OO\",11,12\n\tC: \"OO\",12,0\n}\n"
+        let m = Model {}
+        assert read_fbx(std.bytes.of_str(new).view_of(), mut m)
+        assert m.tint.len() == 2 && close_to(bounds_of(m), [4.0, 0.0, 0.0, 5.0, 1.0, 0.0], 0.001)
+        let old = "FBXHeaderExtension:  {\n\tFBXVersion: 6100\n}\nObjects:  {\n\tModel: \"Model::Tile\", \"Mesh\" {\n\t\tProperties60:  {\n\t\t\tProperty: \"Lcl Scaling\", \"Lcl Scaling\", \"A+\",2,2,2\n\t\t}\n\t\tVertices: 0,0,0,1,0,0\n\t\t,1,1,0\n\t\tPolygonVertexIndex: 0,1,-3\n\t}\n}\nConnections:  {\n\tConnect: \"OO\", \"Model::Tile\", \"Model::Scene\"\n}\n"
+        let n = Model {}
+        let _ = read_fbx(std.bytes.of_str(old).view_of(), mut n)
+        assert n.tint.len() == 1 && close_to(bounds_of(n), [0.0, 0.0, 0.0, 2.0, 2.0, 0.0], 0.001)
+    }
+}
+
+test "damaged Blender and FBX files never bring Vein down" {
+    provide { std.sys.Host, Arrivals } {
+        let whole = blend_bytes(sample("bench_53.blend").view_of()) ?? []
+        let fbx = sample("bench.fbx")
+        assert whole.len() > 100000 && fbx.len() > 10000
+        for i in 0..60u64 {
+            let b = whole.clone()
+            let f = fbx.clone()
+            for k in 0..24u64 { b[(i * 7919 + k * 104729) % b.len()] = (i * 37 + k * 91).to_u8(); f[(i * 7919 + k * 15485863) % f.len()] = (i * 53 + k * 17).to_u8() }
+            let _ = read_model(b.view_of(), "blend", "/")
+            let _ = read_model(f.view_of(), "fbx", "/")
+            let _ = read_model(whole[0..whole.len() * i / 60], "blend", "/")
+        }
+    }
+}
+
+test "a large model gets its small picture, and is read beside the window when opened" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        // 30 MB: more than the 20 MB where previews once gave up.
+        let n = 600000u64
+        let b: Vec<u8> = Vec.filled(84 + n * 50, 0)
+        for i in 0..4u64 { b[80 + i] = (n / (if i == 0 { 1 } else if i == 1 { 256 } else if i == 2 { 65536 } else { 16777216 }) % 256).to_u8() }
+        for i in 0..n { for k in 0..3u64 {
+            let x = std.f32.to_bits((i % 1000).to_f32() + (if k == 1 { 1.0 } else { 0.0 }))
+            let y = std.f32.to_bits((i / 1000).to_f32() + (if k == 2 { 1.0 } else { 0.0 }))
+            let at = 84 + i * 50 + 12 + k * 12
+            for j in 0..4u32 { b[at + j.to_u64()] = (x >> (j * 8) & 255).to_u8(); b[at + 4 + j.to_u64()] = (y >> (j * 8) & 255).to_u8() }
+        } }
+        let f = join(dir, "big.stl")
+        let _ = (try std.sys.Fs.write(f, b)).ok()
+        for side in [176u32, 512] { assert decode_small(f, side).len() == side.to_u64() * side.to_u64() * 4 }
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, f)
+        assert a.trips.len() == 1 && a.panes[0].model is .None && a.panes[0].error == ""
+        let .Some(one) = next_trip(mut a) else { assert false; return }
+        land_model(mut a, run_trip(move one))
+        assert a.panes[0].model is .Some(m) && m.tint.len() == n
+        assert a.panes[0].rough is .Some(r) && r.tint.len() > 1000 && r.tint.len() < n / 2
+        // A pane that went on to something else is left alone.
+        a.trips.push(Trip { pane: a.panes[0].id, path: join(dir, "other.stl") })
+        assert next_trip(mut a) is .None
+    }
+}
+
+test "a Blender file becomes a scene for the editor, beside the window" {
+    provide { std.sys.Host } {
+        for name in ["bench_42.blend", "bench_53.blend"] {
+            let raw = sample(name)
+            let g = blend_glb(raw.view_of())
+            let m = read_model(g.view_of(), "glb", "/")
+            let was = read_model(raw.view_of(), "blend", "/")
+            assert m is .Some(x) && was is .Some(y) && x.tint.len() == y.tint.len()
+        }
+        assert blend_glb(std.bytes.of_str("BLENDER").view_of()).is_empty()
+        let e = run_trip(Trip { path: "ci/models/bench_53.blend", desk: 7 })
+        assert e.scene.len() > 1000 && e.scene[0] == 'g'
+    }
+}

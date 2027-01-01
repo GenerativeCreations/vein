@@ -1,0 +1,195 @@
+/// The operating system pieces Blood has no word for. `native/host_win.c` does the work on
+/// Windows; `native/host_none.c` answers "not here" everywhere else.
+namespace vein
+
+/// Media (`1`) plays sound and video, preview (`2`) borrows the Explorer preview of a file type,
+/// app (`3`) starts a program and moves its window into the pane.
+pub const SESSION_MEDIA: u32 = 1
+pub const SESSION_PREVIEW: u32 = 2
+pub const SESSION_APP: u32 = 3
+
+/// A web page.
+pub const SESSION_WEB: u32 = 4
+
+pub const STATE_NONE: i32 = 0
+pub const STATE_LOADING: i32 = 1
+pub const STATE_READY: i32 = 2
+pub const STATE_PAUSED: i32 = 3
+pub const STATE_FAILED: i32 = 4
+/// The program is running, but in its own window.
+pub const STATE_OUTSIDE: i32 = 5
+pub const STATE_ENDED: i32 = 6
+/// A web page on a PC that has no browser engine yet.
+pub const STATE_NO_ENGINE: i32 = 7
+
+pub const CMD_PLAY: u32 = 1
+pub const CMD_PAUSE: u32 = 2
+pub const CMD_SEEK: u32 = 3
+pub const CMD_VOLUME: u32 = 4
+pub const CMD_FOCUS: u32 = 5
+pub const CMD_POP_OUT: u32 = 6
+pub const CMD_WEB_BACK: u32 = 10
+pub const CMD_WEB_FORWARD: u32 = 11
+pub const CMD_WEB_RELOAD: u32 = 12
+pub const CMD_WEB_LARGER: u32 = 14
+pub const CMD_WEB_SMALLER: u32 = 15
+pub const CMD_WEB_NORMAL: u32 = 16
+
+/// Rounds the bar's corners; remembers which window was in front, and puts it there again.
+pub const QUICK_ROUND: u32 = 1
+pub const QUICK_FRONT: u32 = 2
+pub const QUICK_BACK: u32 = 3
+/// Vein starts with the computer, or no longer does.
+pub const QUICK_START: u32 = 4
+pub const QUICK_NO_START: u32 = 5
+/// Turns Spotlight's own shortcut off (2 when it was off already), and on again.
+pub const QUICK_SPOTLIGHT_OFF: u32 = 6
+pub const QUICK_SPOTLIGHT_ON: u32 = 7
+/// Vein goes on without a window, or has one again. Meanwhile a second start of Vein is a wish to see this one:
+/// `CALL` asks the hidden one to show itself, `CALLED` says whether that happened.
+pub const QUICK_HIDDEN: u32 = 8
+pub const QUICK_SEEN: u32 = 9
+pub const QUICK_CALL: u32 = 10
+pub const QUICK_CALLED: u32 = 11
+
+/// When a file came into the folder it is in, in nanoseconds since 1970, or 0 when the disk does not say.
+/// A Mac keeps exactly that. Windows and Linux do not: there it is when this copy of the file was made, which
+/// is the same for a download, a copy or a new file, but not for one moved here from elsewhere on the same disk.
+pub extern service Arrivals {
+    fn at(path: [u8]) -> i64 = "vein_added"
+}
+
+pub extern service Native {
+    /// 1 when sessions work on this system.
+    fn ready(host: u64) -> i32 = "vein_ready"
+    /// Lines of `kind|name|path|look|out`: home folders, then drives. See `Place`.
+    fn places(mut out: [u8]) -> u64 = "vein_places"
+    /// A number that changes when a disk comes or goes. It never waits for a disk.
+    fn disks() -> u64 = "vein_disks"
+    /// Lets go of a disk so it can be unplugged, beside the window. `ejected`: 0 nothing going on, 1 still trying,
+    /// 2 done, 3 refused. 2 and 3 are said once.
+    fn eject(path: [u8]) = "vein_eject"
+    fn ejected() -> i32 = "vein_ejected"
+    /// Puts a file in the trash and says where it lies there; Windows keeps that to itself.
+    /// 2 when that place has no trash: the file is still where it was.
+    fn trash(path: [u8], mut out: [u8], mut len: u64) -> i32 = "vein_trash"
+    /// Brings back what was last thrown away from this path. Only Windows needs it.
+    fn untrash(path: [u8]) -> i32 = "vein_untrash"
+    /// Copies one file or folder on its own thread; `gone` removes the original once all of it arrived.
+    fn carry(from: [u8], to: [u8], gone: u32) -> i32 = "vein_carry"
+    /// 0 idle, 1 running, 2 done, 3 partly done, 4 stopped.
+    fn carried(mut bytes: u64, mut total: u64) -> i32 = "vein_carry_state"
+    fn carry_stop() = "vein_carry_stop"
+    /// Packs files, one path a line, into a new ZIP. Asked about and stopped like a copy.
+    fn pack(from: [u8], to: [u8]) -> i32 = "vein_pack"
+    /// Adds up a folder on a thread; an empty path ends that. 1 once it is done.
+    fn weigh(path: [u8]) = "vein_weigh"
+    fn weighed(mut bytes: u64, mut count: u64) -> i32 = "vein_weighed"
+    /// Looks through a folder for what fills it, on a thread; an empty path ends that and forgets it.
+    fn room_ask(path: [u8]) = "vein_room_ask"
+    /// 1 while it is looking, 2 when done, 3 when there was too much to remember.
+    fn room_state(mut bytes: u64, mut files: u64, mut unread: u64) -> i32 = "vein_room_state"
+    fn room_list(id: u32, mut out: [u8]) -> u64 = "vein_room_list"
+    fn room_disk(path: [u8], mut total: u64, mut left: u64) -> i32 = "vein_room_disk"
+    /// The top of the disk a folder is on.
+    fn room_top(path: [u8], mut out: [u8]) -> u64 = "vein_room_top"
+    /// Lines of `label|value` about a file.
+    fn info(path: [u8], mut out: [u8]) -> u64 = "vein_info"
+    /// Files opened lately in any program, one a line, newest first. 1 while it is still looking.
+    fn recents_ask() = "vein_recents_ask"
+    fn recents(mut out: [u8], mut len: u64) -> i32 = "vein_recents"
+    /// The same for what is shared through iCloud. 2 when macOS does not let Vein look.
+    fn shared_ask() = "vein_shared_ask"
+    fn shared(mut out: [u8], mut len: u64) -> i32 = "vein_shared"
+    /// Finder's tags, one a line. Other systems have none.
+    fn tags_get(path: [u8], mut out: [u8]) -> u64 = "vein_tags_get"
+    fn tags_put(path: [u8], tags: [u8]) -> i32 = "vein_tags_put"
+    fn airdrop(paths: [u8]) -> i32 = "vein_airdrop"
+    fn open_with_system(path: [u8]) -> i32 = "vein_open"
+    /// Programs for a file other than Vein: `id`, name and icon with tabs between, one a line, the usual one first.
+    fn openers(path: [u8], mut out: [u8]) -> u64 = "vein_openers"
+    fn open_in(path: [u8], app: [u8]) -> i32 = "vein_open_in"
+    /// Lets the person point at any program. On a Mac `opener_asked` then says which, once: the file, and the program below it.
+    fn opener_ask(path: [u8]) = "vein_opener_ask"
+    fn opener_asked(mut out: [u8]) -> u64 = "vein_opener_asked"
+    /// 1 when a file's contents are in the cloud and opening it would download them.
+    fn is_away(path: [u8]) -> i32 = "vein_is_away"
+    /// Adds the programs, films and pages inside the panes to a PNG of the window.
+    fn picture(at: [u8]) -> i32 = "vein_picture"
+    fn reveal(path: [u8]) -> i32 = "vein_reveal"
+    fn properties(path: [u8]) -> i32 = "vein_properties"
+    fn clip_put(paths: [u8], cut: u32) -> i32 = "vein_clip_put"
+    /// Files on the clipboard, with a text for programs that take no files.
+    fn clip_open(paths: [u8], text: [u8]) -> i32 = "vein_clip_open"
+    /// Line-separated paths on the clipboard. `cut` is 1 when they should move.
+    fn clip_get(mut out: [u8], mut cut: u32) -> u64 = "vein_clip_get"
+    fn open(id: u64, kind: u32, path: [u8]) -> i32 = "vein_session_open"
+    fn place(id: u64, x: f32, y: f32, w: f32, h: f32, shown: u32) = "vein_session_place"
+    fn state(id: u64, mut at_ms: u64, mut length_ms: u64) -> i32 = "vein_session_state"
+    fn command(id: u64, what: u32, value: u64) = "vein_session_command"
+    fn close(id: u64) = "vein_session_close"
+    /// Address, title and two flags for back and forward, one per line.
+    fn web_info(id: u64, mut out: [u8]) -> u64 = "vein_web_info"
+    fn web_go(id: u64, url: [u8]) = "vein_web_go"
+    /// What pages ask of Vein, a line at a time: `kind pane text`. 0 when there is nothing.
+    fn web_next(mut out: [u8], mut len: u64) -> i32 = "vein_web_next"
+    /// A question for a page's developer tools. The answer comes back through `web_next`.
+    fn web_ask(id: u64, json: [u8]) = "vein_web_ask"
+    /// Files for a page that asked: paths, one a line. None means no.
+    fn web_give(id: u64, paths: [u8]) = "vein_web_give"
+    /// Another program's Open (1), Save (2) or folder (3) window, as "window|program".
+    fn ask_find(main: u64, mut out: [u8], mut len: u64) -> i32 = "vein_ask_find"
+    fn ask_beside() = "vein_ask_beside"
+    fn ask_fill(paths: [u8]) -> i32 = "vein_ask_fill"
+    /// Files from outside: 1 copy them, 2 move them, 3 open them, 0 none.
+    fn drop_take(mut out: [u8], mut len: u64, mut x: f32, mut y: f32) -> i32 = "vein_drop_take"
+    fn drag_out(paths: [u8]) -> i32 = "vein_drag_out"
+    fn folders(what: u32) -> i32 = "vein_folders"
+    /// 1 when a file carries the mark of having come from the internet.
+    fn from_web(path: [u8]) -> i32 = "vein_from_web"
+    /// One small download at a time, for updates: 0 idle, 1 running, 2 arrived, 3 did not.
+    fn one(url: [u8], path: [u8], most: u64) -> i32 = "vein_one"
+    fn one_state() -> i32 = "vein_one_state"
+    fn one_end() = "vein_one_end"
+    /// Puts a checked new version in this one's place, opens it, and clears what an update left.
+    fn renew_put(path: [u8]) -> i32 = "vein_renew_put"
+    fn renew_open() = "vein_renew_open"
+    fn renew_tidy() = "vein_renew_tidy"
+    /// Gives a copy the internet mark its original has.
+    fn carry_mark(from: [u8], to: [u8]) = "vein_carry_mark"
+    /// A fresh folder below `base` for this run, and the end of it.
+    fn den(base: [u8], mut out: [u8]) -> u64 = "vein_den"
+    fn den_end() = "vein_den_end"
+    /// The name of the person this machine is signed in as.
+    fn who(mut out: [u8]) -> u64 = "vein_who"
+    /// Takes an archive apart. The number it answers is what the other two ask about.
+    fn unpack(from: [u8], dir: [u8]) -> u32 = "vein_unpack"
+    fn unpacked(which: u32, mut bytes: u64, mut files: u64) -> i32 = "vein_unpacked"
+    fn unpack_stop(which: u32) = "vein_unpack_stop"
+    /// Lets the browser save its cookies before Vein closes.
+    fn web_end() = "vein_web_end"
+    /// 1 fetches Chromium, 0 pauses that.
+    fn web_fetch(go: u32) = "vein_web_fetch"
+    fn web_fetch_state(mut done: u64, mut total: u64) -> i32 = "vein_web_fetch_state"
+    /// Asks for a square picture of a file; `small_take` hands over finished ones.
+    fn small_ask(path: [u8], side: u32, icon: u32) = "vein_small_ask"
+    fn small_take(mut path: [u8], mut path_len: u64, mut side: u32, mut out: [u8]) -> i32 = "vein_small_take"
+    /// Lines of `name|path` for everything in the Start menu. 0 where Vein looks itself, 1 while it is looking.
+    fn programs(mut out: [u8], mut len: u64) -> i32 = "vein_programs"
+    /// One of the `QUICK_` things below. 1 when it was done.
+    fn quick(what: u32, host: u64) -> i32 = "vein_quick"
+}
+
+/// A place in the sidebar. `look` names its icon, and `out` says it can be ejected.
+@derive(Eq)
+pub struct Place { pub kind: str, pub name: str, pub path: str, pub look: str = "", pub out: bool = false }
+
+pub fn read_places(text: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for line in text.split("\n") {
+        let parts: Vec<str> = line.split("|")
+        if parts.len() < 3 || parts.len() > 5 { continue }
+        out.push(Place { kind: parts[0].clone(), name: parts[1].clone(), path: parts[2].clone(), look: if parts.len() > 3 { parts[3].clone() } else { "" }, out: parts.len() == 5 && parts[4] == "out" })
+    }
+    out
+}

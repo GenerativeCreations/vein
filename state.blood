@@ -1,0 +1,613 @@
+/// Everything the window knows. Drawing reads it; `update.blood` changes it.
+namespace vein
+
+pub const ROW_H: f32 = 28.0
+pub const LINE_H: f32 = 19.0
+pub const TILE_W: f32 = 132.0
+pub const TILE_H: f32 = 142.0
+pub const TOP_H: f32 = 48.0
+pub const SIDE_W: f32 = 208.0
+/// Rows drawn beyond each edge, so a scroll never shows a gap before the next frame.
+pub const OVERSCAN: f32 = 500.0
+
+pub struct Pane {
+    pub id: u64
+    pub hist: History
+    pub kind: Kind = .Folder
+    pub entries: Vec<Entry> = []
+    pub order: Vec<u64> = []
+    pub picked: Set<str> = Set.new()
+    /// Position in `order` the keyboard is on, and where a Shift selection began.
+    pub cursor: u64 = 0
+    pub anchor: u64 = 0
+    pub grid: bool = false
+    /// The previews beside the list; and the folders above as columns, the nearest one last.
+    pub strip: bool = true
+    /// The share of the width the previews get. 0 until someone moves the line between them and the list.
+    pub strip_at: f32 = 0.0
+    pub in_cols: bool = false
+    pub cols: Vec<Col> = []
+    /// How wide a column is. Once someone moved a line between them, as many stay as there were then.
+    pub col_w: f32 = COL_W
+    pub cols_held: u64 = 0
+    pub cols_drag: bool = false
+    /// Whether the system was asked for the tags of what is listed.
+    pub tagged: bool = false
+    /// The order, and the one inside an archive: there "recently added" says nothing, and the pages of a comic
+    /// have to stay in order. `sorting` is the one in use.
+    pub sort: Sorting = Sorting {}
+    pub pack_sort: Sorting = BY_NAME
+    pub packed: bool = false
+    /// How far what is shown moved down because files came in above it.
+    pub nudge: f32 = 0.0
+    pub filter: str = ""
+    pub doc: Doc = Doc {}
+    /// What the bytes say it is, when the name says something else or nothing.
+    pub what: str = ""
+    /// An archive being unpacked: its number, where to, and how much is out so far.
+    pub pack: u32 = 0
+    pub pack_dir: str = ""
+    pub pack_size: u64 = 0
+    /// The person asked for the raw bytes of a file Vein has no viewer for.
+    pub raw: bool = false
+    pub size: u64 = 0
+    pub error: str = ""
+    /// A picture waiting for the graphics card, then the picture on it.
+    pub pixels: Option<image.Image> = .None
+    pub picture: ui.ImageId = ui.ImageId.none()
+    /// A 3D model, drawn again each time it is turned.
+    pub model: Option<Model> = .None
+    pub held: Pose = Pose {}
+    /// A lighter copy of a large model, shown while it turns. `turned` is when it last did, or 0 once it is drawn in full.
+    pub rough: Option<Model> = .None
+    pub turned: u64 = 0
+    pub pic_w: f32 = 0.0
+    pub pic_h: f32 = 0.0
+    pub zoom: f32 = 0.0
+    /// The file being edited here, and the desk it is on (`edit.blood`).
+    pub editing: str = ""
+    pub desk: u64 = 0
+    /// The editor's page would show this file, but there is no Chromium to draw it. The system was asked instead.
+    pub no_page: bool = false
+    pub session: bool = false
+    pub state: i32 = 0
+    pub at_ms: u64 = 0
+    pub len_ms: u64 = 0
+    pub volume: f32 = 0.8
+    pub y: f32 = 0.0
+    /// Where the next frame should scroll to.
+    pub want_y: Option<f32> = .None
+    /// When the file was last changed, so its small picture is found.
+    pub stamp: i64 = 0
+    /// What the browser says about its page.
+    pub web_title: str = ""
+    pub web_url: str = ""
+    pub web_back: bool = false
+    pub web_forward: bool = false
+    /// The larger preview beside a list: whose it is, and a picture or the first lines.
+    pub big_path: str = ""
+    /// What to preview next, and when: a moment after the last arrow press, so holding one stays smooth.
+    pub big_next: str = ""
+    pub big_due: u64 = 0
+    /// How much is in the folder previewed.
+    pub big_note: str = ""
+    pub big: ui.ImageId = ui.ImageId.none()
+    pub big_text: Vec<str> = []
+    /// What the picked folder holds, for the preview.
+    pub big_rows: Vec<Entry> = []
+    /// The panel this folder leads (`panels.blood`), the split between them, what it was last told to show
+    /// and what comes next; and whether this pane is itself the second or third panel.
+    pub side: u64 = 0
+    pub cut: u64 = 0
+    pub sent: str = ""
+    pub sent_next: str = ""
+    pub sent_due: u64 = 0
+    pub rank: u64 = 0
+    /// Folder file to land on after going up or back.
+    pub land_on: str = ""
+}
+
+/// A folder above the one a pane shows. `on` is the way down from it.
+pub struct Col { pub dir: str, pub on: str, pub rows: Vec<Row>, pub fresh: bool = true }
+pub struct Row { pub name: str, pub kind: Kind, pub folder: bool, pub modified: i64 = 0 }
+pub fn Row.entry(r: Row) -> Entry { Entry { name: r.name.clone(), folder: r.folder, hidden: false, kind: r.kind, modified: r.modified } }
+
+pub struct Tab { pub tree: Tree, pub focus: u64, pub group: u64 = 0, pub picked: bool = false, pub main: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Ask { None, Rename, NewFolder, NewFile, Path, Filter, Delete, Suggest, Start, Travel, Info, Heard, Ear, Group, Erase, Quick, Colors, Many, Room }
+
+/// What Get Info shows about one file.
+pub struct Facts { pub path: str = "", pub rows: Vec<(str, str)> = [], pub folder: bool = false, pub size: u64 = 0, pub count: u64 = 0, pub done: bool = true }
+
+pub struct Menu { pub open: bool = false, pub pane: u64 = 0, pub on_item: bool = false, pub about: About = .Files, pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub struct Drag {
+    pub armed: bool = false
+    pub live: bool = false
+    pub pane: u64 = 0
+    pub ix: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub struct App {
+    /// The order folders open in.
+    pub sort: Sorting = Sorting {}
+    pub panes: Vec<Pane> = []
+    pub tabs: Vec<Tab> = []
+    pub tab: u64 = 0
+    pub next: u64 = 1
+    pub groups: Vec<Group> = []
+    /// The group being named, and the tab a range of picked ones starts from.
+    pub naming: u64 = 0
+    pub tab_at: u64 = 0
+    /// New panes join an even grid. `full` is a pane that has the whole tab for now.
+    pub even: bool = false
+    /// One pane large beside all the others: on, on which side, how much of the width the others get.
+    pub wing: bool = false
+    pub wing_left: bool = false
+    pub wing_at: f32 = 0.5
+    /// The pane and file the folders beside it last followed.
+    pub led: str = ""
+    pub full: u64 = 0
+    pub places: Vec<Place> = []
+    /// iCloud Drive is here, so there can be something shared.
+    pub shares: bool = false
+    /// The disk being ejected.
+    pub leaving: str = ""
+    pub pins: Vec<str> = []
+    pub light: bool = false
+    /// The colors of the dark look and of the light one (`colors.blood`), and the box where they are picked.
+    pub dark_tints: Tints = PLAIN_DARK
+    pub light_tints: Tints = PLAIN_LIGHT
+    pub palette: Palette = Palette {}
+    pub many: Many = Many {}
+    pub space: Space = Space {}
+    /// How the next folder opens: the way the last one was looked at.
+    pub grid: bool = false
+    pub sidebar: bool = true
+    /// The widths someone gave the sidebar and the columns.
+    pub side_at: f32 = SIDE_W
+    pub col_w: f32 = COL_W
+    pub hidden: bool = false
+    /// Files open in the neighbouring split, so the folder stays on screen.
+    pub beside: bool = true
+    /// The rest of how the next folder opens: with previews beside the list, or as columns.
+    pub strip: bool = true
+    /// The share of the width the previews get. 0 until someone moves the line between them and the list.
+    pub strip_at: f32 = 0.0
+    pub in_cols: bool = false
+    /// Previews are covered until someone asks to see one. `shown` holds those.
+    pub blur: bool = false
+    pub shown: Set<str> = Set.new()
+    pub ask: Ask = .None
+    pub draft: str = ""
+    /// What the box had when it opened.
+    pub drafted: str = ""
+    /// The program waiting for a yes.
+    pub start: Start = Start {}
+    /// Programs already said yes to, each with its size and time, so another one under the same name asks again.
+    pub allowed: Set<str> = Set.new()
+    pub menu: Menu = Menu {}
+    pub drag: Drag = Drag {}
+    pub trail: bool = false
+    pub note: str = ""
+    pub native: bool = false
+    /// Other programs for each kind of file, and the one the person picked for it.
+    pub openers: Map<str, Vec<Opener>> = Map.new()
+    pub likes: Map<str, str> = Map.new()
+    /// The file last pressed on, when it was open in this tab already.
+    pub showing: str = ""
+    pub w: f32 = 1240.0
+    pub h: f32 = 800.0
+    /// Work only the main loop can do.
+    pub jobs: Vec<Job> = []
+    /// Work that runs beside the window.
+    pub trips: Vec<Trip> = []
+    pub thumbs: Map<str, ui.ImageId> = Map.new()
+    pub thumb_order: Vec<str> = []
+    pub find: Find = Find {}
+    pub brains: Brains = Brains {}
+    pub agent: AgentView = AgentView {}
+    /// Chromium's download: the same numbers the models' download uses.
+    pub web_fetch: i32 = 0
+    pub web_done: u64 = 0
+    pub web_total: u64 = 0
+    /// What pages answered to an agent's questions, by number.
+    pub answers: Map<u64, str> = Map.new()
+    /// Vein's own folder, for a picture of the window on its way to an agent.
+    pub own: str = ""
+    pub give: Give = Give {}
+    pub voice: Voice = Voice {}
+    /// Whether this copy came with the part that hears. Without it there is no microphone to press.
+    pub hears: bool = true
+    /// Keeping Vein up to date; `renews` is `update=` in the settings file.
+    pub renew: Renew = Renew {}
+    pub renews: bool = true
+    /// Comes up beside other programs' Open and Save windows.
+    pub helper: bool = true
+    /// Windows opens folders in Vein.
+    pub folders: bool = false
+    /// The search bar that comes up over any program (`quick.blood`).
+    pub quick: Quick = Quick {}
+    pub facts: Facts = Facts {}
+    /// Where earlier versions of edited files are kept.
+    pub kept: str = ""
+    pub past: Past = Past {}
+    /// The step a jump through the history goes to once the person agrees.
+    pub trip: u64 = NOWHERE
+    /// Files on their way, one group after the other.
+    pub hauls: Vec<Haul> = []
+    pub bench: Bench = Bench {}
+    /// Letters typed one after the other, and when the last one came.
+    pub typed: str = ""
+    /// Files on a disk without a trash, until the person says they may go for good.
+    pub doomed: Vec<str> = []
+    pub typed_at: u64 = 0
+    pub advice: Advice = Advice {}
+    /// The page each book was left at.
+    pub pages: Map<str, u64> = Map.new()
+    /// Where archives are unpacked, which folder there came from which archive, and the archives unpacked so far.
+    pub den: str = ""
+    pub packs: Map<str, str> = Map.new()
+    pub opened: Map<str, str> = Map.new()
+    /// The person's own tags, by path.
+    /// Finder has had every tag set in Vein, so what it says counts.
+    pub linked: bool = false
+    pub tags: Map<str, Vec<str>> = Map.new()
+}
+
+/// Requests that need the window or the operating system.
+@derive(Eq)
+pub enum Job {
+    OpenSession { pane: u64, kind: u32, path: str }
+    CloseSession { pane: u64 }
+    Command { pane: u64, what: u32, value: u64 }
+    DropPicture { image: ui.ImageId }
+    Trash { pane: u64, paths: Vec<str> }
+    Erase { paths: Vec<str> }
+    /// Undo or redo of a step that put files in the trash or takes them out.
+    TakeBack { step: u64, forward: bool }
+    System { path: str }
+    /// Opens files in the program with this id or name, or each in its usual one.
+    OpenIn { paths: Vec<str>, app: str, keep: bool }
+    OpenOther { path: str }
+    /// Looks where a program came from, then starts it or asks first.
+    Start { pane: u64, path: str, outside: bool }
+    Unpack { pane: u64, path: str }
+    RenewNow
+    StopUnpack { which: u32 }
+    Reveal { path: str }
+    Properties { path: str }
+    ClipPut { paths: Vec<str>, cut: bool }
+    Paste { pane: u64 }
+    CopyText { text: str }
+    /// Files to paste in a folder, and with them the words for a text.
+    CopyOpen { files: Vec<str>, text: str }
+    WebGo { pane: u64, url: str }
+    AgentAnswer { id: u64, yes: bool }
+    AgentOut
+    /// Starts or stops the download of the models.
+    Fetch { go: bool }
+    FetchWeb { go: bool }
+    /// Opens or closes the microphone; `here` types where the cursor is.
+    Talk { here: bool }
+    Hush
+    /// Does what the box with unclear words says now.
+    Obey { text: str }
+    FetchEar { go: bool }
+    GiveWeb { pane: u64, paths: Vec<str> }
+    GiveWindow { paths: Vec<str> }
+    DragOut { paths: Vec<str> }
+    AirDrop { paths: Vec<str> }
+    Info { path: str }
+    Room { path: str, disk: bool }
+    /// Gives a file the tags it has in Vein where the system keeps tags too.
+    Tag { path: str }
+    Recents
+    Shared
+    Eject { path: str }
+    Folders { on: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Back, Forward, Up, Refresh, Open, OpenSplit, SplitRight, SplitDown, ClosePane, NextPane
+    NewTab, CloseTab, NextTab, Grid, AsList, AsGrid, AsBoth, AsCols, Hidden, Sidebar, Light, Beside, Trail
+    Copy, Cut, Paste, Delete, Confirm, Cancel, Rename, NewFolder, NewFile, NewDoc, NewSheet, NewSlides, NewPicture, NewScene, Path, Filter, Find
+    SelectAll, CursorUp, CursorDown, CursorLeft, CursorRight, PageUp, PageDown, Home, End
+    ExtendUp, ExtendDown, Pin, CopyPath, Reveal, Properties, External
+    /// The menu with other programs for a file, and the system's own way to pick one.
+    OpenWith, OpenOther
+    Wing, WingFlip, Suggest, RenewNow, RenewSwitch, Fetch, StopFetch, FetchWeb, StopFetchWeb, Strip, Blur, Uncover, Web, AsPage
+    PlayPause, PopOut, ZoomIn, ZoomOut, ZoomFit
+    /// Hands the selection to whoever asks for files, or says no; and the two switches about other programs.
+    UseFile, SkipFile, Helper, FoldersHere
+    /// Shows the raw bytes of a file Vein has no viewer for.
+    Bytes
+    /// Starts or ends editing a file, saves it, or ends without saving.
+    Edit, Save, Revert
+    Undo, Redo, StopCopy, Duplicate, Forget, Compress, AirDrop, Recents, Shared, Bin
+    /// The microphone: for an order, or for the text box with the cursor. `Heard` asks what unclear words were for.
+    Talk, TalkHere, Heard, SearchWeb, FetchEar, StopFetchEar
+    /// The quick search bar, and the box about its shortcut.
+    QuickBar, QuickKey
+    /// The box where Vein's colors are picked.
+    Colors
+    /// The menu about the order of a folder.
+    SortMenu
+    /// The picture of what fills the picked folder, the one on show, or its whole disk.
+    Room, RoomHere, RoomDisk
+    /// Panes: an even grid, one at full size, more at once, and going from one to the next.
+    Even, Full, Fill4, Fill8, Fill16, Fill32, Fill64, PaneLeft, PaneRight, PaneUp, PaneDown
+    /// The picked tabs, or the one in front. `TabsEvery` copies what is open in all of them, `TabsLinks` where it all is.
+    TabsAll, TabsCopy, TabsPaths, TabsEvery, TabsLinks, TabsGroup, TabsName, TabsUngroup, TabsJoin, TabsApart, TabsShut, TabsOthers
+}
+
+@derive(Eq)
+pub enum Msg {
+    Do(Act)
+    /// Same, after making `pane` the focused one.
+    On { pane: u64, act: Act }
+    Focus(u64)
+    Go { pane: u64, path: str }
+    Jump { pane: u64, ix: u64 }
+    /// Goes to a step in the history, over everything between.
+    Travel(u64)
+    /// A row in one of the columns above.
+    Column { pane: u64, dir: str, name: str, folder: bool }
+    /// A letter typed with a folder in front: jumps to the file that starts with it.
+    Letter(u32)
+    Pick { pane: u64, ix: u64, add: bool, range: bool, twice: bool, x: f32, y: f32 }
+    Context { pane: u64, ix: u64, item: bool, x: f32, y: f32 }
+    DragTo { x: f32, y: f32 }
+    Drop { x: f32, y: f32, copy: bool }
+    DragOff
+    /// A click on a heading. With Shift it becomes the second order.
+    Sort { pane: u64, by: SortBy, then: bool }
+    Order { pane: u64, to: Sorting }
+    /// Makes the order of this pane the usual one: in every folder open now, and in every one opened later.
+    OrderAll(u64)
+    Ratio { split: u64, to: f32 }
+    /// The line between a list and its previews: the share the previews get, 0 for the usual one.
+    StripAt(f32)
+    /// The edge of the sidebar, from the left of the window.
+    SideAt(f32)
+    /// The line after the `n`th column, `to` from the left of the pane. Below 0 it stays. `done` when the button is let go.
+    ColAt { pane: u64, n: u64, to: f32, done: bool }
+    Tab(u64)
+    ShutTab(u64)
+    PickTab { ix: u64, add: bool, range: bool }
+    /// A menu from the top bar: about a tab, the grid, or the list of all tabs.
+    OpenIn { pane: u64, app: str, keep: bool }
+    TopMenu { about: About, ix: u64, x: f32, y: f32 }
+    /// Folds a group's tabs away, or out again.
+    Fold(u64)
+    GroupMenu { group: u64, x: f32, y: f32 }
+    Draft(str)
+    Seek { pane: u64, to: f32 }
+    Volume { pane: u64, to: f32 }
+    /// Turns a 3D model as far as the mouse has moved since it was pressed.
+    Spin { pane: u64, x: f32, y: f32, first: bool }
+    Unpin(str)
+    Eject(str)
+    Query(str)
+    /// A file search put into words, with the kind and time it named.
+    Spoken { query: str, want: str, when: str, root: str }
+    Hit(u64)
+    /// Turns a suggested tag, or the suggested move, on or off.
+    ToggleTag(str)
+    ToggleMove
+    Uncover(str)
+    /// The person's side of agent access. No agent can send these.
+    AgentPanel
+    AgentAnswer { id: u64, yes: bool }
+    AgentCareful
+    AgentCovered
+    AgentOut
+    Shut
+    /// A pane becomes the one in front, and the large one where there is one.
+    Front(u64)
+    /// In the box about colors.
+    Tint(Dab)
+    /// In the box that renames a group of files.
+    Many(Fix)
+    /// In the picture of what fills a folder.
+    Room(Stroll)
+    /// In the quick search bar, or in the box about it.
+    Quick(Press)
+}
+
+pub fn App.pane_ix(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.panes.len() { if a.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn App.focus(a: App) -> u64 { if a.tabs.is_empty() { 0 } else { a.tabs[a.tab].focus } }
+
+/// How wide the sidebar is: never more than half of the window.
+pub fn App.side_w(a: App) -> f32 { let most = a.w * 0.5; if a.side_at < 120.0 { 120.0 } else if a.side_at > most && most > 120.0 { most } else if a.side_at > 480.0 { 480.0 } else { a.side_at } }
+
+/// The part of the window the panes share.
+pub fn App.stage(a: App) -> ui.Rect {
+    let x: f32 = if a.sidebar { a.side_w() } else { 0.0 }
+    ui.Rect { x: x + GUTTER, y: TOP_H, w: ui.nonneg_f32(a.w - x - GUTTER * 2.0), h: ui.nonneg_f32(a.h - TOP_H - GUTTER) }
+}
+
+/// The panes of this tab that show a file or a page, in the order they stand.
+pub fn App.file_panes(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if a.tabs.is_empty() { return out }
+    let all: Vec<u64> = []
+    Tree.leaves(a.tabs[a.tab].tree, mut all)
+    for id in all { if a.pane_ix(id) is .Some(k) && !(a.panes[k].kind is .Folder) { out.push(id) } }
+    out
+}
+
+/// The files open in this tab.
+pub fn App.opened(a: App) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for id in a.file_panes() { if a.pane_ix(id) is .Some(k) { let _ = out.insert(a.panes[k].path()) } }
+    out
+}
+
+/// The file in a pane, the way a folder would list it.
+pub fn Pane.entry(p: Pane) -> Entry { let name = leaf_of(p.path()); let kind = kind_of(name, false); Entry { name, folder: false, hidden: false, size: 1, modified: p.stamp, kind } }
+
+pub fn App.layout(a: App) -> Layout {
+    let out = Layout {}
+    if !a.tabs.is_empty() && a.full != 0 && a.full == a.focus() { out.panes.push(Placed { pane: a.full, rect: a.stage() }); return out }
+    if a.tabs.is_empty() { return out }
+    if !a.wing_on() { Tree.place(a.tabs[a.tab].tree, a.stage(), mut out); return out }
+    let all = a.tiles()
+    let main = a.main_pane()
+    for t in all.panes {
+        let live = if a.pane_ix(t.pane) is .Some(k) { t.pane != main && !a.panes[k].hosted() } else { false }
+        if live { out.panes.push(t) } else { out.cards.push(t) }
+    }
+    let s = a.stage()
+    let y = a.yard()
+    let w = ui.nonneg_f32(s.w - y.w - GUTTER)
+    let x = if a.wing_left { s.x } else { y.x + y.w + GUTTER }
+    out.panes.push(Placed { pane: main, rect: ui.Rect { x, y: s.y, w, h: s.h } })
+    out.dividers = all.dividers.clone()
+    out.dividers.push(Divider { id: 0, across: true, area: s, rect: ui.Rect { x: if a.wing_left { x + w } else { y.x + y.w }, y: s.y, w: GUTTER, h: s.h } })
+    out
+}
+
+/// Whether one pane stands large beside the others. Two are needed for that, and room for both sides.
+pub fn App.wing_on(a: App) -> bool { a.wing && !a.tabs.is_empty() && !(a.tabs[a.tab].tree is .Leaf { .. }) && a.stage().w >= 420.0 }
+
+/// The part of the window the grid gets: all of it, or its side beside the large pane.
+pub fn App.yard(a: App) -> ui.Rect {
+    let s = a.stage()
+    if !a.wing_on() { return s }
+    let w = ui.nonneg_f32(s.w - GUTTER) * a.wing_at
+    ui.Rect { x: if a.wing_left { s.x + s.w - w } else { s.x }, y: s.y, w, h: s.h }
+}
+
+/// Every pane's place in the grid, the large one's too.
+pub fn App.tiles(a: App) -> Layout {
+    let out = Layout {}
+    if !a.tabs.is_empty() { Tree.place(a.tabs[a.tab].tree, a.yard(), mut out) }
+    out
+}
+
+/// The pane that is large: the one chosen last, else the first file.
+pub fn App.main_pane(a: App) -> u64 {
+    if a.tabs.is_empty() { return 0 }
+    let t = a.tabs[a.tab]
+    if t.main != 0 && t.tree.holds(t.main) { return t.main }
+    let files = a.file_panes()
+    if !files.is_empty() { files[0] } else { t.focus }
+}
+
+/// Shown by a program or page of its own, which can only be in one place and needs its room.
+pub fn Pane.hosted(p: Pane) -> bool { p.kind is .Audio | .Video | .Document | .App | .Web | .Edit }
+
+pub fn App.rect_of(a: App, pane: u64) -> ui.Rect {
+    for p in a.layout().panes { if p.pane == pane { return p.rect } }
+    ui.Rect.zero()
+}
+
+/// True when a file's preview should stay covered.
+pub fn App.covers(a: App, path: str) -> bool { a.blur && !a.shown.contains(path) }
+
+pub fn Pane.title(p: Pane) -> str { if !(p.kind is .Web) { leaf_of(p.path()) } else if p.web_title != "" { p.web_title.clone() } else { host_of(p.path()) } }
+
+pub const COL_W: f32 = 190.0
+
+/// How many of the folders above are shown as columns: as many as leave room for the last one.
+pub fn Pane.cols_n(p: Pane, r: ui.Rect) -> u64 {
+    if !p.in_cols || !(p.kind is .Folder) { return 0 }
+    let spare = ui.nonneg_f32(r.w - (if r.w > 830.0 { 640.0 } else { 240.0 }))
+    let n = (spare / p.col_w).to_u64()
+    let fit = (ui.nonneg_f32(r.w - 240.0) / p.col_w).to_u64()
+    let held = if p.cols_held > fit { fit } else { p.cols_held }
+    let show = if p.cols_drag || held > n { held } else { n }
+    if show > p.cols.len() { p.cols.len() } else { show }
+}
+pub fn Pane.cols_w(p: Pane, r: ui.Rect) -> f32 { p.cols_n(r).to_f32() * p.col_w }
+pub fn col_width(to: f32) -> f32 { if !(to >= 110.0) { 110.0 } else if to > 600.0 { 600.0 } else { to } }
+
+/// What a share of the width for the previews may be.
+pub fn strip_share(to: f32) -> f32 { if !(to > 0.0) { 0.0 } else if to < 0.1 { 0.1 } else if to > 0.85 { 0.85 } else { to } }
+
+/// Width of the preview panel beside a list, or 0 when it is off or there is no room.
+pub fn Pane.strip_w(p: Pane, r: ui.Rect) -> f32 {
+    let room = r.w - p.cols_w(r)
+    if !p.strip || p.grid || p.side != 0 || p.rank == 1 || !(p.kind is .Folder) || room < 440.0 { return 0.0 }
+    if p.strip_at > 0.0 { let w = room * p.strip_at; return if w < 150.0 { 150.0 } else if w > room - 220.0 { room - 220.0 } else { w } }
+    let w = room * 0.36
+    if w < 190.0 { 190.0 } else if w > 460.0 { 460.0 } else { w }
+}
+
+/// The file the preview panel is about: the last one touched, and the first one in a folder just opened.
+pub fn Pane.big_ix(p: Pane) -> Option<u64> {
+    if p.cursor < p.order.len() { .Some(p.cursor) } else { .None }
+}
+
+/// Thumbnails are kept by path and date, so a changed file gets a new one.
+pub fn thumb_key(path: str, e: Entry) -> str { "$path|${e.modified}" }
+/// An icon the system gives a file, small for lists or large for tiles.
+pub fn icon_key(path: str, e: Entry, large: bool) -> str { "$path|${e.modified}|${if large { "I" } else { "i" }}" }
+/// What has an icon of its own: programs, and folders like Applications or ones someone gave a picture.
+pub fn Entry.iconic(e: Entry) -> bool { e.folder || e.kind is .App }
+
+pub const HEAD_H: f32 = 40.0
+pub const FOOT_H: f32 = 26.0
+pub const COLS_H: f32 = 26.0
+
+/// A pane of a full grid is so low that only its name and its files fit.
+pub fn low(r: ui.Rect) -> bool { r.h < 170.0 }
+pub fn head_h(r: ui.Rect) -> f32 { if low(r) { 30.0 } else { HEAD_H } }
+pub fn foot_h(r: ui.Rect) -> f32 { if low(r) { 0.0 } else { FOOT_H } }
+pub fn cols_h(r: ui.Rect) -> f32 { if low(r) { 0.0 } else { COLS_H } }
+
+pub fn Pane.path(p: Pane) -> str { p.hist.current() }
+
+/// Height of the scrolling part of a pane.
+pub fn Pane.view_h(p: Pane, r: ui.Rect) -> f32 {
+    let top: f32 = if p.kind is .Folder && !p.grid { cols_h(r) } else { 0.0 }
+    ui.nonneg_f32(r.h - head_h(r) - foot_h(r) - top - 2.0)
+}
+
+pub fn Pane.columns(p: Pane, r: ui.Rect) -> u64 {
+    let n = ((r.w - 18.0) / TILE_W).to_u64()
+    if n == 0 { 1 } else { n }
+}
+
+/// Tiles stretch a little so a row fills the pane.
+pub fn Pane.tile_w(p: Pane, r: ui.Rect) -> f32 { (r.w - 18.0) / p.columns(r).to_f32() }
+
+/// Full path of the entry at `ix` in the shown order.
+pub fn Pane.sorting(p: Pane) -> Sorting { if p.packed { p.pack_sort } else { p.sort } }
+pub fn Pane.path_at(p: Pane, ix: u64) -> str { join(p.path(), p.entries[p.order[ix]].name) }
+
+/// The selected files, in the order shown.
+pub fn Pane.chosen(p: Pane) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in p.order { if p.picked.contains(p.entries[i].name) { out.push(join(p.path(), p.entries[i].name)) } }
+    out
+}
+
+/// The list of a pane. Columns and the preview panel each put boxes around it, which are part of its name.
+pub fn scroll_id(a: App, pane: u64) -> ui.Id {
+    let at = ui.key("root").child("p$pane").child("card")
+    if a.pane_ix(pane) is .Some(k) && a.panes[k].kind is .Folder {
+        let r = a.rect_of(pane)
+        let p = a.panes[k]
+        if p.cols_n(r) > 0 { at = at.child("three").child("last") }
+        if p.strip_w(r) > 0.0 && !p.order.is_empty() { at = at.child("both").child("left") }
+    }
+    at.child("scroll")
+}
+pub fn col_id(pane: u64, dir: str) -> ui.Id { ui.key("root").child("p$pane").child("card").child("three").child("c$dir") }
+
+/// The text box an `Ask` types into. Filter and path edit in the pane's own header.
+pub fn ask_id(what: Ask, pane: u64) -> ui.Id {
+    if what is .Filter | .Path { ui.key("root").child("p$pane").child("card").child("head").child("draft") }
+    else if what is .Many { ui.key("root").child("askbox").child("box").child("pair").child("draft") }
+    else { ui.key("root").child("askbox").child("box").child("draft") }
+}

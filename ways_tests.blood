@@ -1,0 +1,96 @@
+namespace vein
+
+priv fn mac(t: str) -> Way { way_of(t, "/Users/me", false) }
+priv fn pc(t: str) -> Way { way_of(t, "C:\\Users\\me", true) }
+priv fn at_path(p: str) -> Way { .Here(p.clone()) }
+
+test "a Mac path is read with whatever stood around it" {
+    for t in ["/Users/me/My notes", " /Users/me/My notes/ ", "\"/Users/me/My notes\"", "'/Users/me/My notes'", "`/Users/me/My notes`.", "“/Users/me/My notes”", "~/My notes", "$$HOME/My notes", "file:///Users/me/My%20notes", "file://localhost/Users/me/My%20notes", "/Users/me/My notes\nand more"] { assert mac(t) == at_path("/Users/me/My notes") }
+    assert mac("~") == at_path("/Users/me") && mac("/") == at_path("/")
+}
+
+test "a Windows path is read with whatever stood around it" {
+    for t in ["C:\\Users\\me\\My notes", "C:/Users/me/My notes/", "\"C:\\Users\\me\\My notes\"", "`C:\\Users\\me\\My notes`", "~\\My notes", "~/My notes", "%USERPROFILE%\\My notes", "$$env:USERPROFILE\\My notes", "file:///C:/Users/me/My%20notes", "\\\\?\\C:\\Users\\me\\My notes"] { assert pc(t) == at_path("C:\\Users\\me\\My notes") }
+    assert pc("d:") == at_path("d:\\") && pc("D:\\") == at_path("D:\\")
+}
+
+test "a path of the other computer is known as one" {
+    for t in ["C:\\Users\\ann\\work\\data\\dev.log", "`C:\\Users\\ann`", "file:///C:/Users", "%USERPROFILE%\\x", "\\\\server\\share"] { assert mac(t) == .Other { windows: true } }
+    for t in ["/Users/ann/code", "/Applications/Vein.app", "file:///Users/ann"] { assert pc(t) == .Other { windows: false } }
+}
+
+test "shared folders wait to be asked for" {
+    assert pc("\\\\server\\share\\a") == .Shared("\\\\server\\share\\a") && pc("file://server/share/a") == .Shared("\\\\server\\share\\a")
+}
+
+test "words stay words" {
+    for t in ["", "and/or", "report.pdf", "note: buy milk", "github.com/a/b", "https://a.com/x", "20/5", "//comment", "\"two words\"", "a:b", "~ about", "$$homework", "\\\\.\\COM1"] { assert mac(t) == .None && pc(t) == .None }
+    assert pc("/help") == .None
+}
+
+test "line numbers, full stops and a terminal's backslashes come off" {
+    assert readings("/a/b.rs:12:5", false) == ["/a/b.rs:12:5", "/a/b.rs:12", "/a/b.rs"]
+    assert readings("/a/My\\ Folder", false)[1] == "/a/My Folder"
+    assert readings("/a/b.txt.", false)[1] == "/a/b.txt"
+    assert readings("C:\\a", true) == ["C:\\a"]
+}
+
+test "a pasted path is the only thing the bar offers" {
+    let c = landing_choices(Landing { hits: [Hit { path: "/a/b", kind: .Folder, typed: true }] })
+    assert c.len() == 1 && c[0].typed && c[0].name == "b"
+    let w = landing_choices(Landing { said: "This path is on a Windows PC, not on this Mac." })
+    assert w.len() == 1 && w[0].what is .Word && w[0].path == ""
+}
+
+test "a pasted path leads to its folder, with the file open beside it" {
+    provide { std.sys.Host, Arrivals } {
+        let file = (try std.sys.Fs.resolve("tabs_tests.blood")).ok() ?? ""
+        let dir = parent_of(file)
+        let .Some(l) = landing_of("`$file:12`", "") else { assert false; return }
+        assert l.said == "" && l.hits.len() == 1 && l.hits[0].path == file && l.hits[0].why == ""
+        let .Some(gone) = landing_of(join(join(dir, "not here"), "nor this.txt"), "") else { assert false; return }
+        assert gone.hits[0].path == dir && gone.hits[0].kind is .Folder && gone.hits[0].why != ""
+        assert landing_of("two words", "") is .None && landing_of("/nothing-like-this", "") is .None
+        let a = App { sort: LIKE_A_BOOK, w: 1240.0, h: 800.0 }
+        start(mut a, parent_of(dir))
+        arrive_in_tab(mut a, dir)
+        assert a.tabs.len() == 2 && a.tab == 1
+        let side = a.focus()
+        arrive_in_tab(mut a, file)
+        let .Some(k) = a.pane_ix(side) else { assert false; return }
+        let .Some(f) = a.pane_ix(a.focus()) else { assert false; return }
+        assert a.tabs.len() == 2 && a.focus() != side && a.panes[f].path() == file && a.panes[k].path() == dir && a.panes[k].picked.contains("tabs_tests.blood")
+        // Going on from the file moves the folder beside it, not the file's pane.
+        let here = a.focus()
+        land_at(mut a, here, join(dir, "find.blood"))
+        assert a.focus() == here && a.panes[a.pane_ix(here) ?? 0].path() == join(dir, "find.blood") && a.panes[a.pane_ix(side) ?? 0].path() == dir
+        // What was wrong with a path is not said over the files opened lately.
+        a.find.said = "Nothing is at that path."
+        let c = on(mut a, .Do(.Recents), ui.Cmds.new())
+        assert a.find.recent && a.find.said == ""
+    }
+}
+
+test "a pasted path finds a folder whose name ends with a space" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let odd = join(t.path(), "Arm assets ")
+        let deep = join(odd, "one.txt")
+        std.sys.Fs.make_dir_all(odd)?
+        std.sys.Fs.write(deep, std.bytes.of_str("hi"))?
+        // With its space, without it, between quotes, and on the way to a file.
+        for s in [odd.clone(), odd.trim(), "\"$odd\"", "$odd/"] {
+            let .Some(l) = landing_of(s, "") else { assert false; return }
+            assert l.hits[0].path == odd && l.hits[0].why == "" && l.hits[0].kind is .Folder
+        }
+        let .Some(f) = landing_of("${odd.trim()}/one.txt", "") else { assert false; return }
+        assert f.hits[0].path == deep
+        // With both there, each is found by its own name.
+        std.sys.Fs.make_dir_all(odd.trim())?
+        let .Some(x) = landing_of(odd, "") else { assert false; return }
+        let .Some(y) = landing_of(odd.trim(), "") else { assert false; return }
+        assert x.hits[0].path == odd && y.hits[0].path == odd.trim()
+    }
+}

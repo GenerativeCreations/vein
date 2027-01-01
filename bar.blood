@@ -1,0 +1,404 @@
+/// The window of the quick search bar: a second one in the same program, hidden until its shortcut is pressed.
+/// The shortcut belongs to this window, so it works no matter what Vein's large window is doing.
+namespace vein
+
+const HOTKEY: u32 = 1
+/// A list of programs this old is made again when the bar opens, and so is an index of the files.
+const PROGRAMS_AGE: u64 = 30000000000
+const INDEX_AGE: u64 = 3600000000000
+
+struct Bar {
+    sh: ui.Window
+    w: ui.Scene<Msg>
+    ev: buf<ui.engine.HostEvent>
+    h: f32 = 0.0
+    shown_at: u64 = 0
+    /// Whether anything outside Vein may change: not in a test run.
+    real: bool = false
+    programs_at: u64 = 0
+    searched: u64 = 0
+    asked: bool = false
+    light: bool = false
+}
+
+fn events() -> buf<ui.engine.HostEvent> { std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }) }
+
+/// Whether an event came in at the last look, and the first one's modifiers. `ev` is emptied before each look.
+fn came(ev: buf<ui.engine.HostEvent>, kind: u32) -> Option<ui.engine.HostEvent> {
+    for e in std.buf.slice(ev, 0, 32) { if e.kind == kind { return .Some(e) } }
+    .None
+}
+fn forget(mut ev: buf<ui.engine.HostEvent>) {
+    let all: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
+    for i in 0..32u64 { all[i].kind = 0 }
+}
+
+fn open_bar(mut a: App, quiet: bool) -> Bar needs { ui.WindowHost, Native, WinHandle } {
+    // Windows gives a window that never comes to the front no keys. A Mac does, as with Spotlight.
+    let focus = if std.os.target() is .Windows { ui.PanelFocus.Activating } else { ui.PanelFocus.NonActivating }
+    let mode = if quiet { ui.SurfaceMode.Headless {} } else { ui.SurfaceMode.FloatingPanel { start_hidden: true, focus } }
+    let h = bar_h(a.quick)
+    let sh = ui.Window.open(BAR_W, h, "Vein quick search", if a.paint().light { .Light } else { .Dark }, mode)
+    if sh.is_open() && !quiet { let _ = Native.quick(QUICK_ROUND, bar_handle(sh)); a.quick.ground = bar_glass(mut sh, a.paint().light) }
+    Bar { sh, w: ui.Scene.open<Msg>(128, BAR_W, h), ev: events(), h, light: a.paint().light }
+}
+
+/// Frosted glass on a Mac, Acrylic on Windows 11. Gives how much color to lay over it: all where the system has neither.
+fn bar_glass(mut sh: ui.Window, light: bool) -> f32 needs { ui.WindowHost } {
+    if !(std.os.target() is .MacOs | .Windows) { return 1.0 }
+    let ok = sh.set_glass(ui.GlassKnobs { glass_opacity: 0.0, frost_opacity: 1.0, tint_alpha: 0.0, corner_radius: 14.0, tint_rgb: 0, style: .Regular, appearance: if light { .Light } else { .Dark } })
+    if ok { GLASS } else { 1.0 }
+}
+
+fn bar_handle(sh: ui.Window) -> u64 needs { WinHandle } { if std.os.target() is .Windows { WinHandle.hwnd_of(sh.host_handle()) } else { sh.host_handle() } }
+
+/// Takes what was typed and pressed in the bar, and its shortcut.
+fn bar_listen(mut a: App, mut bar: Bar, text: ui.OutlineText) needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost } {
+    if !bar.sh.is_open() { return }
+    forget(mut bar.ev)
+    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut bar.ev, 0, 32)
+    // Closing it only hides it. A new scene hears what comes next.
+    if !bar.sh.poll_inputs_with(0, mut into, mut bar.w, mut a, text, draw_bar, on) { bar.w = ui.Scene.open<Msg>(128, BAR_W, bar.h); a.quick.todo.push(.Hide) }
+    if came(bar.ev, ui.engine.EV_HOTKEY) is .Some(_) { a.quick.todo.push(if a.quick.open { .Hide } else { .Show }) }
+    // Another window came to the front. Right after opening that can still be about how things were before.
+    else if a.quick.open && came(bar.ev, ui.engine.EV_BLUR) is .Some(_) && std.sys.Clock.now() - bar.shown_at > 250000000 { a.quick.todo.push(.Hide) }
+    if came(bar.ev, ui.EV_REOPEN) is .Some(_) { a.quick.todo.push(.Front) }
+}
+
+/// Everything the bar needs done. True when there is more to do straight away.
+fn bar_turn(mut a: App, mut bar: Bar, mut sh: ui.Window, mut turn: Turn, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost, Native, WinHandle } {
+    if !bar.sh.is_open() { a.quick.todo = []; return false }
+    let more = false
+    // Something else comes to the front, so the window from before must not. The bar goes last: Windows
+    // lets only the program in front bring another window there.
+    let onward = false
+    let leaves = false
+    for e in std.mem.replace(mut a.quick.todo, []) {
+        if e is .Open { .. } | .There { .. } | .Launch { .. } | .Hand { .. } | .Front { onward = true }
+        match e {
+            .Show => show_bar(mut a, mut bar, mut turn, now)
+            .Hide => { leaves = true }
+            .Front => show_vein(mut a, mut sh)
+            .Copy { text } => { let _ = bar.sh.clipboard_write(text) }
+            .Launch { path } => {
+                let b = std.bytes.of_str(path)
+                if Native.open_with_system(b.view_of()) != 1 { a.note = "Nothing on this computer opens ${if is_web(path) { host_of(path) } else { leaf_of(path) }}."; show_vein(mut a, mut sh) }
+            }
+            .Hand { path } => {
+                a.note = ""
+                open_in(mut a, [path.clone()], "", false)
+                if a.note != "" && !a.note.starts_with("Opened in ") { show_vein(mut a, mut sh) }
+            }
+            .Open { path, around } => {
+                if !taken(path) { a.note = "${leaf_of(path)} is no longer there." }
+                else if around { let dir = parent_of(path); open_handed(mut a, [dir]); show_in_folder(mut a, leaf_of(path)) }
+                else { open_handed(mut a, [path.clone()]) }
+                lead(mut a)
+                note_view(mut a)
+                show_vein(mut a, mut sh)
+            }
+            .There { path } => {
+                arrive_in_tab(mut a, path)
+                lead(mut a)
+                note_view(mut a)
+                show_vein(mut a, mut sh)
+            }
+            .Bind => bind(mut a, mut bar, mut turn, false)
+        }
+        more = true
+    }
+    if leaves { hide_bar(mut a, mut bar, !onward) }
+    if Native.quick(QUICK_CALLED, 0) == 1 { show_vein(mut a, mut sh); more = true }
+    let light = a.paint().light
+    if bar.light != light { bar.light = light; let _ = bar.sh.set_theme(if light { .Light } else { .Dark }); a.quick.ground = bar_glass(mut bar.sh, light); bar.w.invalidate() }
+    if !a.quick.open {
+        // Asked for early, so they are known by the first time the bar opens.
+        if bar.programs_at == 0 && turn.home != "" { bar.programs_at = now; find_programs(mut a, turn) }
+        // The first look through the files goes on quietly, so the next time they are all there.
+        if turn.index.root != "" && turn.index.root == turn.home && !turn.index.done() && !a.find.open { let _ = step_index(mut turn, 4000000) }
+        return more
+    }
+    if bar_search(mut a, mut bar, mut turn, now) { more = true }
+    if bar_peek(mut a) { more = true }
+    ask_bar(mut a, mut turn)
+    if a.quick.busy || more { bar.w.invalidate() }
+    let h = bar_h(a.quick)
+    if h != bar.h { bar_size(mut a, mut bar, h); more = true }
+    more || a.quick.busy
+}
+
+/// Makes the bar as high as its list. Windows tells a window nothing about a size the program itself gave it.
+fn bar_size(mut a: App, mut bar: Bar, h: f32) needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost } {
+    bar.h = h
+    bar.sh.set_logical_size(BAR_W.to_u32(), h.to_u32())
+    bar.w.input_with(mut a, .Resize { width: BAR_W, height: h }, draw_bar, on)
+    bar.w.invalidate()
+}
+
+/// Puts what changed on the screen.
+fn bar_show(a: App, mut bar: Bar) needs { ui.WindowHost } {
+    if !bar.sh.is_open() || !(a.quick.open) { return }
+    let kind = bar.w.step_host_with(a, mut bar.sh, draw_bar)
+    if !(kind is .Idle) { let _ = bar.sh.present(mut bar.w, kind, bar.w.wants_frame()) }
+}
+
+fn show_bar(mut a: App, mut bar: Bar, mut turn: Turn, now: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost, Native, WinHandle } {
+    if bar.programs_at == 0 || now - bar.programs_at > PROGRAMS_AGE { bar.programs_at = now; find_programs(mut a, turn) }
+    let _ = Native.quick(QUICK_FRONT, bar_handle(bar.sh))
+    if turn.home != "" {
+        use_index(mut turn, turn.home)
+        let dirs: Vec<str> = [turn.home.clone()]
+        for p in a.places { if p.kind == "folder" && parent_of(p.path) == turn.home { dirs.push(p.path.clone()) } }
+        turn.index.catch_up(dirs, turn.meaning)
+    }
+    Native.recents_ask()
+    bar.asked = true
+    a.quick.open = true
+    bar.shown_at = now
+    ui.dispatch_with(mut bar.w, mut a, .Quick(.Shown), draw_bar, on)
+    let h = bar_h(a.quick)
+    bar_size(mut a, mut bar, h)
+    if bar.sh.display_at_pointer() is .Some(d) {
+        let r = d.visible.to_array()
+        let x = r[0] + (r[2] - BAR_W) / 2.0
+        let down = r[3] * 0.2
+        let _ = bar.sh.set_panel_origin(x, if d.top_left_origin() { r[1] + down } else { r[1] + r[3] - down - bar.h })
+    }
+    bar.w.invalidate()
+    bar.sh.set_visible(true)
+}
+
+fn hide_bar(mut a: App, mut bar: Bar, back: bool) needs { ui.WindowHost, Native, WinHandle } {
+    if !a.quick.open { return }
+    a.quick.open = false
+    a.quick.busy = false
+    bar.sh.set_visible(false)
+    if back { let _ = Native.quick(QUICK_BACK, bar_handle(bar.sh)) }
+    if a.quick.pics.len() > 200 {
+        for p in a.quick.pics.keys_view() { if a.quick.pics.get_view(p) is .Some(t) && !t.is_none() { bar.sh.release_image(t) } }
+        a.quick.pics = Map.new()
+    }
+    a.quick.want = Set.new()
+}
+
+/// Vein's own window comes to the front, also when it was put away.
+fn show_vein(mut a: App, mut sh: ui.Window) needs { ui.WindowHost, Native } {
+    if a.quick.away { a.quick.away = false; let _ = Native.quick(QUICK_SEEN, 0) }
+    sh.set_visible(true)
+}
+
+/// The window closes, but Vein stays for its shortcut. What was open ends, as it does when Vein closes.
+fn put_away(mut a: App, mut sh: ui.Window, mut turn: Turn) needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost, Native, Ear } {
+    if a.voice.on { hush(mut a) }
+    clear_panes(mut a)
+    start(mut a, if turn.home != "" { turn.home } else { "/" })
+    begin(mut a)
+    a.quick.away = true
+    let _ = Native.quick(QUICK_HIDDEN, 0)
+    sh.set_visible(false)
+    save_settings(a, mut turn)
+    save_past(mut a, turn)
+}
+
+/// Asks the system for the shortcut, gives back what is no longer needed, and says what stands in the way.
+/// At the start of Vein nothing is touched that was not asked for before.
+fn bind(mut a: App, mut bar: Bar, mut turn: Turn, first: bool) needs { std.sys.Fs, ui.WindowHost, Native } {
+    let mac = std.os.target() is .MacOs
+    if a.quick.key == "" { a.quick.key = first_chord(mac) }
+    a.quick.note = ""
+    a.quick.live = false
+    let _ = bar.sh.unregister_hotkey(HOTKEY)
+    let for_spotlight = mac && a.quick.key == "cmd+space"
+    if a.quick.owes && !for_spotlight && bar.real { if Native.quick(QUICK_SPOTLIGHT_ON, 0) == 1 { a.quick.owes = false } }
+    if a.quick.key != "off" {
+        let named = chord_name(a.quick.key)
+        let .Some(c) = read_chord(a.quick.key, mac) else { a.quick.note = "$named is no shortcut Vein knows."; return }
+        a.quick.note = bad_chord(c, mac)
+        if a.quick.note == "" {
+            a.quick.live = bar.sh.register_hotkey(HOTKEY, key_code(c.key, mac) ?? 0, c.mods)
+            if !a.quick.live { a.quick.note = if std.os.target() is .Windows | .MacOs { "$named belongs to another program, or to another Vein that is open. Pick a different one." } else { "This system lets no program have a shortcut of its own." } }
+            else if for_spotlight && bar.real {
+                let did = Native.quick(QUICK_SPOTLIGHT_OFF, 0)
+                if did == 1 { a.quick.owes = true }
+                if did == 0 { a.quick.note = "macOS kept this shortcut for Spotlight. Turn it off there: System Settings, Keyboard, Keyboard Shortcuts, Spotlight." }
+            }
+        }
+    }
+    if bar.real {
+        let stay = a.quick.stay && a.quick.live
+        if stay || !first { start_with_computer(mut a, turn, stay) }
+        // Written at once: should Vein end badly, the next start still knows what it owes.
+        save_settings(a, mut turn)
+    }
+}
+
+/// On a Mac a small file tells the system to open Vein at sign-in; Windows has a list for that.
+fn start_with_computer(mut a: App, turn: Turn, yes: bool) needs { std.sys.Fs, Native } {
+    if !(std.os.target() is .MacOs) {
+        if Native.quick(if yes { QUICK_START } else { QUICK_NO_START }, 0) != 1 && yes { a.quick.note = "Vein could not add itself to what starts with the computer." }
+        return
+    }
+    if turn.home == "" { return }
+    let dir = join(join(turn.home, "Library"), "LaunchAgents")
+    let file = join(dir, "app.vein.viewer.plist")
+    if !yes { if taken(file) { let _ = (try std.sys.Fs.remove(file)).ok() }; return }
+    let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+    let b = std.bytes.of_str(sign_in_file(turn.me))
+    if (try std.sys.Fs.write_atomic(file, b.view_of())).ok() is .None { a.quick.note = "Vein could not add itself to what starts with the computer." }
+}
+
+pub fn sign_in_file(program: str) -> str {
+    let app = parent_of(parent_of(parent_of(program)))
+    let words: Vec<str> = if app.ends_with(".app") { ["/usr/bin/open", "-g", "-j", app, "--args", "--quiet"] } else { [program.clone(), "--quiet"] }
+    let list = ""
+    for w in words { list.push("<string>${w.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</string>") }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>app.vein.viewer</string><key>RunAtLoad</key><true/><key>ProgramArguments</key><array>$list</array></dict></plist>\n"
+}
+
+// ---- programs, files and what is in front
+
+fn find_programs(mut a: App, turn: Turn) needs { std.sys.Fs, Native } {
+    if take_programs(mut a) { return }
+    let out: Vec<Program> = []
+    let had: Set<str> = Set.new()
+    if std.os.target() is .Windows {
+        for p in a.places { if p.name == "Apps" { programs_in(p.path, "lnk", 3, mut out, mut had) } }
+        programs_in(join(turn.home, "AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"), "lnk", 3, mut out, mut had)
+    }
+    else {
+        for d in ["/Applications", join(turn.home, "Applications"), "/System/Applications"] { programs_in(d, "app", 1, mut out, mut had) }
+        let finder = "/System/Library/CoreServices/Finder.app"
+        if taken(finder) { out.push(Program { name: "Finder", path: finder }) }
+    }
+    a.quick.programs = out
+}
+
+/// What Windows says is in the Start menu. False where nothing says so, and Vein looks itself.
+fn take_programs(mut a: App) -> bool needs { Native } {
+    let raw: buf<u8> = std.buf.filled<u8>(524288, 0)
+    let len = 0u64
+    let st = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 524288); Native.programs(mut room, mut len) }
+    if len > 0 { a.quick.programs = read_programs(std.text.from_utf8_lossy(std.buf.slice(raw, 0, len))) }
+    st != 0
+}
+
+/// One index is in use at a time. The one of Home is put aside, not lost, while a search is somewhere else.
+fn use_index(mut turn: Turn, root: str) needs { std.sys.Clock } {
+    if turn.index.root != "" && is_within(root, turn.index.root) { return }
+    let was = std.mem.replace(mut turn.index, std.mem.replace(mut turn.spare, Index {}))
+    if was.root == turn.home { turn.spare = move was }
+    if turn.index.root == "" || !is_within(root, turn.index.root) {
+        if turn.index.root == turn.home { turn.spare = std.mem.replace(mut turn.index, Index {}) }
+        turn.index = Index.of(root)
+        turn.index_at = std.sys.Clock.now()
+    }
+}
+
+fn step_index(mut turn: Turn, room: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    ready_meaning(mut turn)
+    let from = std.sys.Clock.now()
+    while !turn.index.done() && std.sys.Clock.now() - from < room { turn.index.step(turn.meaning) }
+    !turn.index.done()
+}
+
+/// Answers what stands in the bar with what is known so far.
+fn bar_search(mut a: App, mut bar: Bar, mut turn: Turn, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    if turn.home == "" { return false }
+    use_index(mut turn, turn.home)
+    let was_busy = a.quick.busy
+    if turn.index.done() && now - turn.index_at > INDEX_AGE {
+        // The old index answers until the new one is whole.
+        if turn.fresh.root == "" { turn.fresh = Index.of(turn.home) }
+        let from = std.sys.Clock.now()
+        while !turn.fresh.done() && std.sys.Clock.now() - from < 5000000 { turn.fresh.step(turn.meaning) }
+        if turn.fresh.done() { turn.index = std.mem.replace(mut turn.fresh, Index {}); turn.index_at = now; turn.deep.root = ""; a.quick.dirty = true }
+    }
+    a.quick.busy = step_index(mut turn, 8000000)
+    a.quick.seen = turn.index.items.len()
+    if a.quick.dirty && !take_programs(mut a) && a.quick.programs.is_empty() { find_programs(mut a, turn) }
+    if a.quick.query.trim() == "" {
+        if !a.quick.dirty && !bar.asked { return was_busy != a.quick.busy }
+        let hits = late_hits(a, mut bar.asked, QUICK_MOST - 1)
+        let out: Vec<Choice> = []
+        for h in hits { out.push(Choice { what: .File, name: leaf_of(h.path), path: h.path.clone(), kind: h.kind }) }
+        a.quick.choices = out
+        if a.quick.at >= a.quick.choices.len() { a.quick.at = 0 }
+        a.quick.dirty = false
+        return true
+    }
+    if !(a.quick.dirty || (was_busy && (!a.quick.busy || now - bar.searched > 400000000))) { return was_busy != a.quick.busy }
+    if landing_of(a.quick.query, turn.home) is .Some(l) {
+        a.quick.choices = landing_choices(l)
+        if a.quick.at >= a.quick.choices.len() { a.quick.at = 0 }
+        a.quick.dirty = false
+        bar.searched = now
+        return true
+    }
+    let names: Vec<str> = []
+    for p in a.places { names.push(p.name.clone()) }
+    let wish = wish_of(a.quick.query, names)
+    let root = turn.home.clone()
+    for p in a.places { if p.name == wish.place && is_within(p.path, turn.home) { root = p.path.clone() } }
+    let all = turn.index.search(turn.meaning, wish.query, root, 40, turn.deep.scores(a.quick.query.trim(), turn.index.items.len()), a.tags)
+    all = prefer(all, wish.want, wish.when, std.sys.Clock.wall().ns)
+    // What was thrown away since the index was made is left out.
+    let hits: Vec<Hit> = []
+    for h in all { if hits.len() < QUICK_MOST && taken(h.path) { hits.push(h.clone()) } }
+    let front = if a.quick.at > 0 && a.quick.at < a.quick.choices.len() && !a.quick.dirty { a.quick.choices[a.quick.at].path.clone() } else { "" }
+    a.quick.choices = offer_choices(a.quick, a.quick.query, hits, wish.web)
+    // More files coming in must not move the choice someone is on.
+    if front != "" { for i in 0..a.quick.choices.len() { if a.quick.choices[i].path == front { a.quick.at = i } } }
+    if a.quick.at >= a.quick.choices.len() { a.quick.at = 0 }
+    a.quick.dirty = false
+    bar.searched = now
+    true
+}
+
+/// Reads the first lines of the file in front, unless its preview is to stay covered.
+fn bar_peek(mut a: App) -> bool needs { std.sys.Fs, Native } {
+    let c: Option<Choice> = if a.quick.at < a.quick.choices.len() { .Some(a.quick.choices[a.quick.at].clone()) } else { .None }
+    let path = if c is .Some(x) && x.what is .File { x.path.clone() } else { "" }
+    if path == a.quick.peek { return false }
+    a.quick.peek = path.clone()
+    a.quick.lines = []
+    let .Some(x) = c else { return true }
+    // Another computer is asked for nothing before the person goes there.
+    if path == "" || is_shared(path) || a.covers(path) || Native.is_away(std.bytes.of_str(path).view_of()) == 1 { return true }
+    let text = ""
+    if is_office(ext_of(x.name)) { text = office_text(path) }
+    else if x.kind is .Text | .Markdown | .Table {
+        let head = (try read_head(path, 3000)).ok() ?? []
+        if !looks_binary(head.view_of()) { text = decode_text(head.view_of()) }
+    }
+    a.quick.lines = broken_lines(cut_text(text, 4000), 34, 24)
+    true
+}
+
+/// Asks for the icons in the list, and for the picture beside it.
+fn ask_bar(mut a: App, mut turn: Turn) needs { Native } {
+    for i in 0..a.quick.choices.len() {
+        let c = a.quick.choices[i].clone()
+        if !(c.what is .Program | .File) { continue }
+        let e = c.entry()
+        if e.iconic() { want_picture(mut a, c.path, icon_key(c.path, e, false), ICON, if e.folder { 3 } else { 1 }, mut turn) }
+        if i == a.quick.at && !(c.kind is .App) { let key = peek_key(a); if key != "" { want_picture(mut a, c.path, key, SMALL, if c.kind is .Model { 2 } else { 0 }, mut turn) } }
+    }
+}
+
+priv fn want_picture(mut a: App, path: str, key: str, side: u32, how: u32, mut turn: Turn) needs { Native } {
+    let order = "$side|$path"
+    if a.quick.pics.contains(key) || turn.asked.contains(order) { return }
+    let b = std.bytes.of_str(path)
+    if Native.is_away(b.view_of()) == 1 { return }
+    let _ = a.quick.want.insert(key.clone())
+    Native.small_ask(b.view_of(), side, how)
+    let _ = turn.asked.insert(order, key.clone())
+}
+
+/// A finished picture the bar asked for. False when it is not the bar's.
+fn bar_picture(mut a: App, mut bar: Bar, key: str, pic: Vec<u8>, side: u32) -> bool needs { ui.WindowHost } {
+    if !a.quick.want.remove(key) { return false }
+    let _ = a.quick.pics.insert(key.clone(), put_small(pic, side, false, mut bar.sh))
+    bar.w.invalidate()
+    true
+}

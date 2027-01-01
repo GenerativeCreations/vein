@@ -1,0 +1,173 @@
+/// Hearing: the microphone in, words out. It knows nothing of Vein's window, so another program can use it as it is:
+/// this file, `native/ear.c`, on a Mac `native/ear_mac.m`, and the TinyASR library that `tools/ear.sh` builds.
+///
+///     let trouble = hear_start(mut h, "", true, now)   // "" when it listens, else what is wrong
+///     if hear_turn(mut h, now) { ... }                 // about every 30 ms while `h.on`
+///     let words = hear_take(mut h)                     // what is settled; `h.live` is what may still change
+///     hear_finish(mut h)                               // or `hear_forget`
+///
+/// Sound and words stay on this computer. Only the speech model is downloaded once, when `Ear.fetch(1)` is called.
+namespace vein
+
+pub extern service Ear {
+    fn state() -> i32 = "vein_ear_state"
+    /// `words` are names to expect.
+    fn start(words: [u8]) -> i32 = "vein_ear_start"
+    /// 1 keeps what was said, 0 throws it away.
+    fn stop(keep: u32) = "vein_ear_stop"
+    /// What TinyASR heard since the last call, a JSON list on each line.
+    fn next(mut out: [u8]) -> u64 = "vein_ear_next"
+    fn level() -> f32 = "vein_ear_level"
+    /// 1 while the shortcut is held down. Always 0 on Linux.
+    fn key() -> i32 = "vein_ear_key"
+    fn fetch(go: u32) = "vein_ear_fetch"
+    fn fetch_state(mut done: u64, mut total: u64) -> i32 = "vein_ear_fetch_state"
+}
+
+pub const EAR_NO_LIBRARY: i32 = 0
+pub const EAR_NO_MODEL: i32 = 1
+pub const EAR_OFF: i32 = 2
+pub const EAR_WAKING: i32 = 3
+pub const EAR_NO_MIC: i32 = 6
+pub const EAR_BROKEN: i32 = 7
+pub const EAR_NOT_ALLOWED: i32 = 8
+
+pub struct Hearing {
+    pub on: bool = false
+    /// Said and settled, and what the last words sound like so far.
+    pub said: str = ""
+    pub live: str = ""
+    pub level: f32 = 0.0
+    /// What went wrong, in words.
+    pub trouble: str = ""
+    /// Goes on from sentence to sentence until ten quiet seconds. Otherwise the end of a sentence is the end.
+    pub long: bool = true
+    /// The shortcut is still down since the last press. Letting go of it ends the listening.
+    pub held: bool = false
+    pub ending: bool = false
+    pub began: u64 = 0
+    pub heard_at: u64 = 0
+    pub turn_over: bool = false
+}
+
+/// Opens the microphone. `names` are words to expect. The answer is "" or what is wrong, in words.
+pub fn hear_start(mut h: Hearing, names: str, held: bool, now: u64) -> str needs { Ear } {
+    let st = Ear.state()
+    let b = std.bytes.of_str(names)
+    let why = if st == EAR_NO_LIBRARY || st == EAR_NO_MODEL { ear_trouble(st) } else if Ear.start(b.view_of()) != 1 { ear_trouble(EAR_BROKEN) } else { "" }
+    h = Hearing { on: why == "", held, began: now, heard_at: now, trouble: why.clone() }
+    why
+}
+
+/// Closes the microphone and keeps the last words. `hear_turn` still brings them.
+pub fn hear_finish(mut h: Hearing) needs { Ear } { if h.on && !h.ending { h.ending = true; Ear.stop(1) } }
+
+/// Closes the microphone and drops every word.
+pub fn hear_forget(mut h: Hearing) needs { Ear } {
+    Ear.stop(0)
+    h.on = false
+    h.held = false
+    h.level = 0.0
+    h.said = ""
+    h.live = ""
+}
+
+/// The settled words, once.
+pub fn hear_take(mut h: Hearing) -> str { std.mem.replace(mut h.said, "") }
+
+/// Follows the microphone. True when something changed. Once `h.on` is false everything heard is in `h.said`.
+pub fn hear_turn(mut h: Hearing, now: u64) -> bool needs { Ear } {
+    if !h.on { return false }
+    let st = Ear.state()
+    let changed = false
+    if h.held && Ear.key() == 0 {
+        h.held = false
+        // A tap. Held longer, it was for as long as it was down.
+        if now - h.began > 400000000 { hear_finish(mut h) }
+    }
+    let raw: buf<u8> = std.buf.filled<u8>(65536, 0)
+    let n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 65536); Ear.next(mut room) }
+    for e in heard_in(std.text.from_utf8_lossy(std.buf.slice(raw, 0, n))) {
+        match e {
+            .Said(s) => { h.said = "${h.said} $s".trim(); h.live = ""; h.heard_at = now; changed = true }
+            .Live(s) => { if s != "" { h.heard_at = now; h.turn_over = false }; if s != h.live { h.live = s.clone(); changed = true } }
+            .TurnOver => h.turn_over = true
+        }
+    }
+    let level = Ear.level()
+    if (level * 40.0).to_i32() != (h.level * 40.0).to_i32() { changed = true }
+    h.level = level
+    if st > EAR_OFF && st < EAR_NO_MIC {
+        // The model may still be waking, or the system asking whether it may listen.
+        if st == EAR_WAKING { h.heard_at = now }
+        let quiet = now - h.heard_at
+        if !h.held && (if h.long { quiet > 10000000000 } else { h.turn_over && quiet > 250000000 || quiet > 6000000000 }) { hear_finish(mut h) }
+        return changed
+    }
+    h.on = false
+    h.held = false
+    h.level = 0.0
+    h.said = "${h.said} ${h.live}".trim()
+    h.live = ""
+    h.trouble = ear_trouble(st)
+    true
+}
+
+/// What a number from `Ear.state` means when it is trouble, else "".
+pub fn ear_trouble(st: i32) -> str {
+    let mac = std.os.target() is .MacOs
+    match st {
+        EAR_NO_LIBRARY => "This copy of Vein came without the part that hears."
+        EAR_NO_MODEL => "The speech model is not here yet."
+        EAR_NO_MIC => "Vein found no microphone."
+        EAR_NOT_ALLOWED => if mac { "Vein may not use the microphone. Allow it in System Settings, under Privacy & Security." } else { "Vein may not use the microphone. Allow it in Settings, under Privacy." }
+        EAR_BROKEN => "Vein could not listen. Try again."
+        _ => ""
+    }
+}
+
+/// One event from TinyASR, reduced to what matters here.
+@derive(Eq, Show)
+pub enum Heard { Said(str), Live(str), TurnOver }
+
+priv fn joined(v: std.json.Value, key: str) -> str {
+    let out = ""
+    if v.get_view(key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(w) { let t = word_at(w, "text"); if t != "" { if out != "" { out.push(" ") }; out.push(t) } } } }
+    out
+}
+
+pub fn heard_in(lines: str) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    for l in lines.split("\n") {
+        let .Some(v) = (try std.json.Value.parse(l)).ok() else { continue }
+        for i in 0..v.len() {
+            let .Some(e) = v.at_view(i) else { continue }
+            match word_at(e, "type") {
+                "commit" => { let s = joined(e, "words"); if s != "" { out.push(.Said(s)) } }
+                "partial" => out.push(.Live("${joined(e, "open")} ${joined(e, "tail")}".trim()))
+                "eou" => if (sure_of(e)) > 0.5 { out.push(.TurnOver) }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn word_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn sure_of(v: std.json.Value) -> f64 { if v.get_view("p") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+
+/// What the box takes: several lines, one line, or a name or a search, which is not a sentence.
+@derive(Copy, Eq, Show)
+pub enum Fit { Text, Line, Name }
+
+/// Dictated words as they should be typed after `before`, the character to the left of the cursor.
+pub fn as_typed(said: str, before: str, fit: Fit) -> str {
+    let s = said.trim().clone()
+    if fit is .Text { for (a, b) in [(" new paragraph. ", "\n\n"), (" new paragraph ", "\n\n"), (" new line. ", "\n"), (" new line ", "\n"), (" New line. ", "\n"), (" New paragraph. ", "\n\n")] { s = unpadded(" $s ".replace(a, b)) } }
+    // Nor is a number or a few words in a cell or a form.
+    let few: Vec<str> = s.split(" ")
+    if fit is .Name || (fit is .Line && before == "" && few.len() < 5) { while s.ends_with(".") { s = s[0..s.len() - 1].clone() } }
+    if before == "" || before == " " || before == "\n" || before == "(" || s == "" || s.starts_with("\n") { s } else { " $s" }
+}
+
+priv fn unpadded(s: str) -> str { let from = if s.starts_with(" ") { 1u64 } else { 0 }; let to = if s.len() > from && s.ends_with(" ") { s.len() - 1 } else { s.len() }; s[from..to].clone() }

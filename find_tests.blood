@@ -1,0 +1,85 @@
+namespace vein
+
+priv fn four(mut out: Vec<u8>, n: u32) { for s in 0..4u32 { out.push(((n >> (s * 8)) & 0xFF).to_u8()) } }
+
+/// A table of three words, two numbers wide: `cat` and `kitten` point one way, `tax` another.
+priv fn tiny() -> Vec<u8> {
+    let names = std.bytes.of_str("cat\nkit\n##ten\ntax\n")
+    let t: Vec<u8> = []
+    four(mut t, 4)
+    four(mut t, 2)
+    four(mut t, names.len().to_u32())
+    for b in names { t.push(b) }
+    for _ in 0..4u64 { four(mut t, 0x3F800000) }
+    for b in [100u8, 0, 90, 10, 90, 10, 0, 156] { t.push(b) }
+    let n = t.len().to_u32()
+    let file: Vec<u8> = [77, 90, 0, 1]
+    for b in t { file.push(b) }
+    four(mut file, n)
+    for b in std.bytes.of_str(MEANING_MARK) { file.push(b) }
+    file
+}
+
+test "the word table is found at the end of a program file" {
+    let f = tiny()
+    let m = read_meaning(f.view_of())
+    assert m.ready()
+    assert m.dims == 2
+    assert !read_meaning(f.view_of()[0..f.len() - 1]).ready()
+    assert !read_meaning([]).ready()
+}
+
+test "words split where people would split them" {
+    let w = words_of("myTaxReturn_2024.PDF")
+    assert w.len() == 5
+    assert w[0] == "my" && w[1] == "tax" && w[2] == "return" && w[3] == "2024" && w[4] == "pdf"
+    assert words_of("  ").is_empty()
+    assert words_of("NASA")[0] == "nasa"
+}
+
+test "vectors of related words point the same way" {
+    let f = tiny()
+    let m = read_meaning(f.view_of())
+    let cat = m.vector("Cat")
+    let kitten = m.vector("kitten")
+    let tax = m.vector("TAX")
+    assert alike(cat.view_of(), kitten.view_of()) > 0.95
+    let far = alike(cat.view_of(), tax.view_of())
+    assert far < 0.05 && far > -0.05
+    assert m.vector("zebra").is_empty()
+}
+
+test "a search finds names, words inside and meaning" {
+    let f = tiny()
+    let m = read_meaning(f.view_of())
+    let ix = Index.of("/r")
+    ix.add("/r/kitten.txt", .Text, m)
+    ix.add("/r/a/notes.txt", .Text, m)
+    ix.add("/r/a/tax.pdf", .Document, m)
+    ix.add_text(1, "Numbers first.\nThen the tax letter.", m)
+    let by_meaning = ix.search(m, "cat", "/r", 10, [], Map.new())
+    assert by_meaning[0].path == "/r/kitten.txt"
+    let by_word = ix.search(m, "letter", "/r", 10, [], Map.new())
+    assert by_word.len() == 1 && by_word[0].path == "/r/a/notes.txt"
+    assert by_word[0].why.contains("tax letter")
+    let inner = ix.search(m, "tax", "/r/a", 10, [], Map.new())
+    assert inner[0].path == "/r/a/tax.pdf" && inner.len() == 2
+    assert ix.search(m, "  ", "/r", 10, [], Map.new()).is_empty()
+}
+
+test "without a word table names and words still work" {
+    let m = Meaning {}
+    let ix = Index.of("/r")
+    ix.add("/r/Holiday plan.txt", .Text, m)
+    ix.add_text(0, "Bring sunscreen", m)
+    assert ix.search(m, "holiday", "/r", 5, [], Map.new()).len() == 1
+    assert ix.search(m, "sunscreen", "/r", 5, [], Map.new()).len() == 1
+    assert ix.search(m, "invoice", "/r", 5, [], Map.new()).is_empty()
+}
+
+test "meaning is judged against the best match" {
+    assert closeness(0.05, 0.05) == 0.0
+    assert closeness(0.2, 0.6) == 0.0
+    assert closeness(0.15, 0.15) > 0.33
+    assert closeness(0.4, 0.4) > closeness(0.3, 0.4)
+}

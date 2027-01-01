@@ -1,0 +1,17 @@
+namespace vein
+
+test "a page of a book becomes headings, paragraphs and lists" {
+    let x = std.bytes.of_str("<html><head><title>no</title><style>p{}</style></head><body><h1>One &amp; two</h1><p>It&#8217;s  a\n long <b>day</b>.</p><ul><li><p>first</p></li><li>second</li></ul><blockquote><p>said</p></blockquote></body></html>")
+    let b = html_blocks(x.view_of())
+    assert b.len() == 5
+    assert b[0].kind is .Heading(_) && b[0].text == "One & two"
+    assert b[1].text == "It’s a long day."
+    assert b[2].text == "• first" && b[3].text == "• second"
+    assert b[4].kind is .Quote && b[4].text == "said"
+}
+
+test "a broken page or book gives nothing and does not stop Vein" {
+    assert html_blocks(std.bytes.of_str("<p>one <b").view_of()).len() == 1
+    assert book_pages(std.bytes.of_str("PK nothing here").view_of()).is_empty()
+    assert entities("a & b &bogus; &#xZZ; &#99999999;").starts_with("a & b &bogus;")
+}

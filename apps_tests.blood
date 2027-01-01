@@ -1,0 +1,67 @@
+namespace vein
+
+priv fn two_apps() -> Vec<Opener> { read_openers("/A/Preview.app\tPreview\t/A/Preview.app\n/A/Pixelmator Pro.app\tPixelmator Pro\t/A/Pixelmator Pro.app\nbroken line\n") }
+
+test "a file goes to its usual program, or to the one last picked for its kind" {
+    let a = App { sort: LIKE_A_BOOK }
+    assert a.usual("/x/one.png") is .None
+    assert a.opens_in("/x/one.png") == "Open in its own program"
+    let _ = a.openers.insert("png", two_apps())
+    assert a.opens_in("/x/one.PNG") == "Open in Preview"
+    let _ = a.likes.insert("png", "/A/Pixelmator Pro.app")
+    assert a.opens_in("/x/two.png") == "Open in Pixelmator Pro"
+    // An agent writes the name; a program that has gone is passed over.
+    assert a.opener("/x/one.png", "preview") is .Some(_)
+    assert a.opener("/x/one.png", "Word") is .None
+    let _ = a.likes.insert("png", "/A/Gone.app")
+    assert a.opens_in("/x/two.png") == "Open in Preview"
+    // The choice is kept, names with spaces included.
+    let _ = a.likes.insert("png", "/A/Pixelmator Pro.app")
+    let b = App { sort: LIKE_A_BOOK }
+    read_settings(mut b, settings_text(a))
+    assert (b.likes.get("png") ?? "") == "/A/Pixelmator Pro.app"
+    // So is a file saved with the line ends of Windows.
+    let w = App { sort: LIKE_A_BOOK }
+    read_settings(mut w, "helper=false\r\nopens=png /A/Two Words\r\n")
+    assert !w.helper && (w.likes.get("png") ?? "") == "/A/Two Words"
+}
+
+priv fn press_twice(mut a: App, id: u64, name: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    // A double-click arrives as a press and then a press that counts two.
+    for twice in [false, true] {
+        let .Some(k) = a.pane_ix(id) else { assert false; return }
+        for i in 0..a.panes[k].order.len() {
+            if a.panes[k].entries[a.panes[k].order[i]].name == name { let _ = on(mut a, .Pick { pane: id, ix: i, add: false, range: false, twice, x: 5.0, y: 5.0 }, ui.Cmds.new()); break }
+        }
+        a.drag = Drag {}
+    }
+}
+priv fn handed(mut a: App) -> str { let out = ""; for j in a.jobs { if j is .OpenIn { paths, .. } { out = leaf_of(paths[0]) } }; a.jobs = []; out }
+
+test "a double-click opens a file in Vein, and another one in its own program" {
+    provide { std.sys.Host, Arrivals } {
+        let base = "/tmp/vein-apps-test"
+        let _ = (try std.sys.Fs.create_dir(base)).ok()
+        for f in ["a.txt", "b.txt", "run.sh"] { let _ = (try std.sys.Fs.write("$base/$f", std.bytes.of_str("hello"))).ok() }
+        let a = App { sort: LIKE_A_BOOK, w: 1400.0, h: 800.0, native: true, beside: true }
+        start(mut a, base)
+        begin(mut a)
+        let id = a.focus()
+        press_twice(mut a, id, "a.txt")
+        assert handed(mut a) == "" && a.opened().contains("$base/a.txt")
+        press_twice(mut a, id, "a.txt")
+        assert handed(mut a) == "a.txt"
+        // Another file opens here first, even where a panel follows the selection between the two presses.
+        press_twice(mut a, id, "b.txt")
+        assert handed(mut a) == ""
+        // Saved by that program, it shows again.
+        let _ = (try std.sys.Fs.write("$base/b.txt", std.bytes.of_str("one\ntwo\nthree"))).ok()
+        for p in pane_ids(a) { if a.pane_ix(p) is .Some(k) && a.panes[k].path() == "$base/b.txt" { reread(mut a, p) } }
+        let lines = 0u64
+        for p in a.panes { if p.path() == "$base/b.txt" { lines = p.doc.lines.len() } }
+        assert lines == 3
+        // A script would run, so it takes the button.
+        press_twice(mut a, id, "run.sh"); press_twice(mut a, id, "run.sh")
+        assert handed(mut a) == ""
+    }
+}

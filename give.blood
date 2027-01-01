@@ -1,0 +1,107 @@
+/// Handing files to someone who asks for them: a web page with an upload button, or another
+/// program's Open or Save window. A folder pane becomes the place to pick from until that is done.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Want { File, Files, Folder, Save }
+
+pub struct Give {
+    pub on: bool = false
+    pub want: Want = .File
+    /// The page's pane, or 0 for another program's window.
+    pub web: u64 = 0
+    /// The folder pane to pick in, and whether it was opened just for this.
+    pub pane: u64 = 0
+    pub made: bool = false
+    pub who: str = ""
+    pub kinds: str = ""
+    /// Something was filled in already, and the other window still waits for its own button.
+    pub filled: bool = false
+}
+
+/// Starts picking. A question that was still open gets "no".
+pub fn begin_give(mut a: App, move g: Give) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    end_give(mut a)
+    let all: Vec<u64> = []
+    Tree.leaves(a.tabs[a.tab].tree, mut all)
+    let pane = 0u64
+    for id in all { if a.pane_ix(id) is .Some(k) && a.panes[k].kind is .Folder && (pane == 0 || id == a.focus()) { pane = id } }
+    if pane == 0 {
+        let at = if g.web > 0 { g.web } else { a.focus() }
+        let dir = if a.pane_ix(at) is .Some(k) { folder_of(a.panes[k]) } else { return }
+        if g.web > 0 { pane = split(mut a, g.web, dir, true); g.made = true } else { start(mut a, dir); pane = a.focus() }
+    }
+    g.on = true
+    g.pane = pane
+    a.tabs[a.tab].focus = pane
+    a.menu.open = false
+    a.ask = .None
+    a.note = ""
+    a.give = move g
+}
+
+/// Puts the pick away. A page still waiting is told nobody chose anything.
+pub fn end_give(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if !a.give.on { return }
+    let g = std.mem.replace(mut a.give, Give {})
+    if g.web > 0 { a.jobs.push(.GiveWeb { pane: g.web, paths: [] }) }
+    if g.made { close_pane(mut a, g.pane) }
+}
+
+/// What would be handed over now, or nothing when the selection does not fit.
+pub fn given(a: App) -> Vec<str> {
+    if !a.give.on { return [] }
+    let .Some(k) = a.pane_ix(a.give.pane) else { return [] }
+    let p = a.panes[k]
+    let place = a.give.want is .Folder | .Save
+    if !(p.kind is .Folder) { return if p.kind is .Web { [] } else if place { [parent_of(p.path())] } else { [p.path()] } }
+    let picked = p.chosen()
+    if place { return if picked.len() == 1 && folder_named(p, leaf_of(picked[0])) { picked } else { [p.path()] } }
+    for x in picked { if folder_named(p, leaf_of(x)) { return [] } }
+    if picked.len() > 1 && a.give.want is .File { return [] }
+    picked
+}
+
+fn folder_named(p: Pane, name: str) -> bool { for e in p.entries { if e.name == name { return e.folder } }; false }
+
+/// Hands the selection over. True when there was something to hand.
+pub fn hand_over(mut a: App) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let paths = given(a)
+    if paths.is_empty() { return false }
+    if a.give.web == 0 { a.jobs.push(.GiveWindow { paths }); return true }
+    let g = std.mem.replace(mut a.give, Give {})
+    a.jobs.push(.GiveWeb { pane: g.web, paths })
+    if g.made { close_pane(mut a, g.pane) }
+    if a.pane_ix(g.web) is .Some(_) { a.tabs[a.tab].focus = g.web }
+    true
+}
+
+/// Notices when the page or the folder pane has gone meanwhile.
+pub fn check_give(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if !a.give.on { return }
+    if a.give.web > 0 {
+        let here = if a.pane_ix(a.give.web) is .Some(k) { a.panes[k].kind is .Web | .Edit } else { false }
+        if !here { a.give.web = 0; end_give(mut a); return }
+    }
+    if a.pane_ix(a.give.pane) is .None { a.give.made = false; end_give(mut a) }
+}
+
+pub fn give_text(a: App) -> str {
+    let g = a.give
+    if g.filled { return if g.want is .Save { "Filled in. Press Save in ${g.who}." } else { "Filled in. Press Open in ${g.who}." } }
+    match g.want {
+        .Save => "Pick where ${g.who} should save"
+        .Folder => "Pick a folder for ${g.who}"
+        .File => "Pick a file for ${g.who}"
+        .Files => "Pick files for ${g.who}"
+    }
+}
+
+pub fn give_button(a: App) -> str {
+    let n = given(a)
+    match a.give.want {
+        .Save => "Save in ${leaf_of(n.get(0) ?? "")}"
+        .Folder => "Use ${leaf_of(n.get(0) ?? "")}"
+        _ => if n.len() == 1 { "Use ${leaf_of(n[0])}" } else { "Use ${n.len()} files" }
+    }
+}

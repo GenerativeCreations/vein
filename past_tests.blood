@@ -1,0 +1,201 @@
+namespace vein
+
+fn click(mut a: App, move m: Msg) needs { std.sys.Fs, std.sys.Clock, Arrivals } { a.past.fresh = 0; let _ = on(mut a, move m, ui.Cmds.new()) }
+priv fn here(a: App) -> str { if a.pane_ix(a.focus()) is .Some(k) { a.panes[k].path() } else { "" } }
+
+priv fn yard(dir: str) -> App needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    for d in ["one", "two"] { let _ = (try std.sys.Fs.create_dir(join(dir, d))).ok() }
+    for f in ["a.txt", "b.txt"] { let _ = (try std.sys.Fs.write(join(join(dir, "one"), f), std.bytes.of_str("hi"))).ok() }
+    let a = App { sort: LIKE_A_BOOK }
+    start(mut a, dir)
+    begin(mut a)
+    a
+}
+
+test "undo walks back through places and files, one step at a time" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let one = join(dir, "one")
+        let two = join(dir, "two")
+        let a = yard(dir)
+        click(mut a, .Go { pane: 0, path: one.clone() })
+        bring(mut a, [join(one, "a.txt"), join(one, "b.txt")], two, true)
+        assert a.past.nodes.len() == 3
+        click(mut a, .Go { pane: 0, path: two.clone() })
+        assert rename_path(mut a, join(two, "a.txt"), "c.txt") == ""
+        assert a.past.nodes.len() == 5
+        click(mut a, .Do(.Undo))
+        assert taken(join(two, "a.txt")) && !taken(join(two, "c.txt"))
+        assert here(a) == two
+        click(mut a, .Do(.Undo))
+        assert here(a) == one
+        assert !taken(join(one, "a.txt"))
+        click(mut a, .Do(.Undo))
+        assert taken(join(one, "a.txt")) && taken(join(one, "b.txt"))
+        assert a.note == "Put 2 items back in one."
+        click(mut a, .Do(.Undo))
+        assert here(a) == dir
+        click(mut a, .Do(.Undo))
+        assert a.note == "There is nothing to undo."
+        for _ in 0..4u64 { click(mut a, .Do(.Redo)) }
+        assert taken(join(two, "c.txt")) && taken(join(two, "b.txt")) && here(a) == two
+        assert a.past.nodes.len() == 5
+        // Straight to the start, over everything.
+        assert a.crossing(0).len() == 2
+        click(mut a, .Travel(0))
+        assert a.ask is .Travel && here(a) == two
+        click(mut a, .Do(.Confirm))
+        assert here(a) == dir && taken(join(one, "a.txt")) && a.past.now == 0
+    }
+}
+
+test "going back and doing something else keeps the first way as a branch" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let a = yard(dir)
+        click(mut a, .Go { pane: 0, path: join(dir, "one") })
+        click(mut a, .Do(.Undo))
+        click(mut a, .Go { pane: 0, path: join(dir, "two") })
+        assert a.past.nodes.len() == 3 && a.past.nodes[2].up == 0
+        assert !a.past.on_line().contains(1)
+        click(mut a, .Travel(1))
+        assert here(a) == join(dir, "one")
+        click(mut a, .Do(.Undo))
+        click(mut a, .Do(.Redo))
+        assert here(a) == join(dir, "one")
+    }
+}
+
+test "undo never writes over a file and never gets stuck" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let one = join(dir, "one")
+        let a = yard(dir)
+        click(mut a, .Go { pane: 0, path: one.clone() })
+        bring(mut a, [join(one, "a.txt")], join(dir, "two"), true)
+        std.sys.Fs.write(join(one, "a.txt"), std.bytes.of_str("new"))?
+        click(mut a, .Do(.Undo))
+        assert std.sys.Fs.read_text(join(one, "a.txt"))? == "new"
+        assert std.sys.Fs.read_text(join(join(dir, "two"), "a.txt"))? == "hi"
+        assert a.note.contains("can't be undone")
+        click(mut a, .Do(.Undo))
+        assert here(a) == dir
+    }
+}
+
+test "splits and tabs come back" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let a = yard(dir)
+        click(mut a, .Do(.SplitRight))
+        click(mut a, .Go { pane: 0, path: join(dir, "two") })
+        click(mut a, .Do(.ClosePane))
+        assert a.panes.len() == 1
+        click(mut a, .Do(.Undo))
+        assert a.panes.len() == 2 && a.layout().panes.len() == 2
+        click(mut a, .Do(.Undo))
+        click(mut a, .Do(.Undo))
+        assert a.panes.len() == 1 && here(a) == dir
+        click(mut a, .Do(.NewTab))
+        assert a.tabs.len() == 2
+        click(mut a, .Do(.Undo))
+        assert a.tabs.len() == 1
+        click(mut a, .Do(.Redo))
+        assert a.tabs.len() == 2 && a.tab == 1
+    }
+}
+
+test "the history is the same after closing and opening Vein" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let one = join(dir, "one")
+        let a = yard(dir)
+        click(mut a, .Do(.SplitRight))
+        click(mut a, .Go { pane: 0, path: one.clone() })
+        bring(mut a, [join(one, "a.txt")], join(dir, "two"), true)
+        let text = past_text(a)
+        let b = App { sort: LIKE_A_BOOK, past: read_past(text) }
+        assert past_text(b) == text
+        b.next = b.past.free_id()
+        start(mut b, dir)
+        begin(mut b)
+        assert b.panes.len() == 1
+        click(mut b, .Do(.Undo))
+        assert b.panes.len() == 2
+        click(mut b, .Do(.Undo))
+        assert taken(join(one, "a.txt"))
+        // Half a file is no history at all.
+        assert read_past(text[0..text.len() - 40]).nodes.is_empty()
+        assert read_past("nonsense").nodes.is_empty()
+        assert read_past("").nodes.is_empty()
+    }
+}
+
+test "a long history forgets its beginning" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, "/")
+        for i in 0..PAST_CAP + 5 { record(mut a, .Made, [Step { from: "", to: "/$i" }]); if i == 0 { begin(mut a) } }
+        assert a.past.nodes.len() <= PAST_CAP
+        assert a.past.nodes[0].up == NOWHERE
+        assert a.past.nodes[a.past.now].steps[0].to == "/${PAST_CAP + 4}"
+        assert read_past(past_text(a)).nodes.len() == a.past.nodes.len()
+    }
+}
+
+test "typing a name goes to it" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        for f in ["bean", "beet", "carrot", "corn"] { std.sys.Fs.write(join(dir, f), [])? }
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, dir)
+        for ch in [98u32, 101, 101, 116] { click(mut a, .Letter(ch)) }
+        assert a.panes[0].chosen() == [join(dir, "beet")]
+        a.typed_at = 0
+        click(mut a, .Letter('c'))
+        assert a.panes[0].chosen() == [join(dir, "carrot")]
+        click(mut a, .Letter('c'))
+        assert a.panes[0].chosen() == [join(dir, "corn")]
+    }
+}
+
+test "a changed file goes back and forth between its versions" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let a = yard(dir)
+        a.kept = join(dir, "versions")
+        let f = join(join(dir, "one"), "a.txt")
+        for w in ["second", "third"] {
+            let kept = keep_version(a, f)
+            assert kept != ""
+            std.sys.Fs.write(f, std.bytes.of_str(w))?
+            record_edit(mut a, f, kept)
+        }
+        click(mut a, .Do(.Undo))
+        assert says(f) == "second"
+        click(mut a, .Do(.Undo))
+        assert says(f) == "hi"
+        a.past = read_past(past_text(a))
+        click(mut a, .Do(.Redo))
+        click(mut a, .Do(.Redo))
+        assert says(f) == "third"
+        assert (std.sys.Fs.list(a.kept)?).len() == 2
+        assert a.past.files() == [f.clone(), f.clone()]
+    }
+}
+
+fn says(p: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read(p)).ok() ?? []) }

@@ -1,0 +1,82 @@
+namespace vein
+
+test "a vector is read from an answer, cut and scaled" {
+    let text = "[{\"index\":0,\"embedding\":[["
+    for i in 0..768u64 { if i > 0 { text.push(",") }; text.push(if i == 0 { "3.0" } else if i == 1 { "-4e0" } else { "0.0" }) }
+    text.push("]]}]")
+    let b = std.bytes.of_str(text)
+    let v = read_vector(b.view_of())
+    assert v.len() == VEC
+    assert v[0] == 76
+    assert v[1] == 154
+    assert v[2] == 0
+    let short = std.bytes.of_str("{\"embedding\":[1,2]}")
+    assert read_vector(short.view_of()).is_empty()
+    assert read_vector([]).is_empty()
+}
+
+test "a choice counts only when it is sure enough" {
+    let b = std.bytes.of_str("{\"answers\":{\"folder\":{\"choice\":\"Caf\\u00e9 \\\"A\\\"\",\"confidence\":0.62},\"tags\":{\"choices\":[\"cat\",\"photo\"]}}}")
+    assert choice_of(b.view_of(), "folder", 0.6) == "Café \"A\""
+    assert choice_of(b.view_of(), "folder", 0.7) == ""
+    assert choice_of(b.view_of(), "other", 0.1) == ""
+    assert choices_of(b.view_of(), "tags").len() == 2
+    assert choices_of([], "tags").is_empty()
+}
+
+test "questions survive quotes and line ends in names" {
+    let q = "{${list_question("folder", "Which?", ["a \"b\"\n"], [""], false)}}"
+    let c = std.bytes.of_str(q)
+    assert (try std.json.Cursor.new(c.view_of()).field("folder")).ok() is .Some(_)
+}
+
+test "vectors are kept, replaced when a file changes, and read back" {
+    let d = Deep {}
+    let one: Vec<u8> = Vec.filled(VEC, 10)
+    let two: Vec<u8> = Vec.filled(VEC, 20)
+    let a = d.keep("/x/a|b.jpg", "5,9", one)
+    let b = d.keep("/x/c.wav", "6,1", [])
+    assert d.keep("/x/a|b.jpg", "5,10", two) == a
+    assert d.row_of("/x/a|b.jpg", "5,9") is .None
+    let e = Deep {}
+    let p = d.packed()
+    e.unpack(p.view_of())
+    assert e.row_of("/x/a|b.jpg", "5,10") is .Some(_)
+    assert e.row_of("/x/c.wav", "6,1") is .Some(_)
+    e.rows = [a + 1, 0, b + 1]
+    e.query = "q"
+    e.vector = two.clone()
+    let s = e.scores("q", 3)
+    assert s[1] < 0.0
+    assert s[2] == 0.0
+    assert e.scores("other", 3).is_empty()
+    // A cut file stops quietly.
+    let f = Deep {}
+    f.unpack(p.view_of()[0..p.len() - 9])
+    assert f.row_of("/x/c.wav", "6,1") is .None
+}
+
+test "tags follow a renamed folder and are found by a search" {
+    let tags = read_tags("cat,photo|/p/one/a.jpg\nbroken\ntax|/p/two/b.txt\n")
+    carry_tags(mut tags, "/p/one", "/p/three")
+    assert tags.get_view("/p/three/a.jpg") is .Some(_)
+    assert tags.get_view("/p/one/a.jpg") is .None
+    assert read_tags(tags_text(tags)).len() == 2
+    let ix = Index.of("/p")
+    let m = Meaning {}
+    ix.add("/p/three/a.jpg", .Image, m)
+    ix.add("/p/two/b.txt", .Text, m)
+    let hits = ix.search(m, "cat", "/p", 5, [], tags)
+    assert hits.len() == 1
+    assert hits[0].path == "/p/three/a.jpg"
+}
+
+test "a picture the large model likes is found though its name says nothing" {
+    let ix = Index.of("/p")
+    let m = Meaning {}
+    ix.add("/p/IMG_1.jpg", .Image, m)
+    ix.add("/p/IMG_2.jpg", .Image, m)
+    let hits = ix.search(m, "my cat", "/p", 5, [deep_score(0.75, 0.75), deep_score(0.6, 0.75)], Map.new())
+    assert hits.len() == 1
+    assert hits[0].path == "/p/IMG_1.jpg"
+}

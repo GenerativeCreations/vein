@@ -1,0 +1,153 @@
+/// A folder with previews on leads the panels beside it: the picked folder opens in the second one, and
+/// what is picked there opens in the third. They are ordinary panes, so everything works in them.
+namespace vein
+
+pub const NEXT_WAIT: u64 = 90000000
+/// The first file picked in the second panel moves it, so that waits until a double-click is over.
+pub const THIRD_WAIT: u64 = 350000000
+
+/// The pane that `id` is led by, or 0.
+pub fn App.leader(a: App, id: u64) -> u64 { for p in a.panes { if p.side == id { return p.id } }; 0 }
+
+/// Forgets panels that were closed, moved to another tab or turned into something of their own.
+fn tidy_panels(mut a: App) {
+    if a.tabs.is_empty() { return }
+    for k in 0..a.panes.len() {
+        let s = a.panes[k].side
+        if s == 0 { continue }
+        let gone = !(a.panes[k].kind is .Folder) || a.panes[k].grid || !a.panes[k].strip || a.panes[k].in_cols
+        for t in a.tabs { if t.tree.holds(a.panes[k].id) != t.tree.holds(s) { gone = true } }
+        // A program or page someone is using is not swapped for a preview.
+        if a.pane_ix(s) is .Some(z) { if a.panes[z].kind is .Web || (a.panes[z].kind is .App && a.panes[z].session) { gone = true } } else { gone = true }
+        if gone { a.panes[k].side = 0 }
+    }
+    for k in 0..a.panes.len() { if a.panes[k].rank > 0 && a.leader(a.panes[k].id) == 0 { a.panes[k].rank = 0 } }
+}
+
+/// Whether the tab holds nothing but pane `k` and its panels. The even grid is for more than that.
+fn only_panels(a: App, k: u64) -> bool {
+    let id = a.panes[k].id
+    let first = id
+    for _ in 0..2u64 { if a.leader(first) != 0 { first = a.leader(first) } }
+    let all: Vec<u64> = []
+    if !a.tabs.is_empty() { Tree.leaves(a.tabs[a.tab].tree, mut all) }
+    for p in all {
+        let up = a.leader(p)
+        if p != first && up != first && (up == 0 || a.leader(up) != first) { return false }
+    }
+    true
+}
+
+/// Whether pane `k` may show what is picked in it in a panel beside it.
+fn may_lead(a: App, k: u64) -> bool {
+    let p = a.panes[k]
+    if !a.beside || a.wing || (a.even && !only_panels(a, k)) || a.give.on || a.full != 0 || a.tabs.is_empty() { return false }
+    if !(p.kind is .Folder) || p.grid || !p.strip || p.in_cols || p.rank > 1 || !a.tabs[a.tab].tree.holds(p.id) { return false }
+    if p.side != 0 { return true }
+    // Room for one more, counting what the first panel can give.
+    let w = a.rect_of(p.id).w
+    if p.rank == 0 { w >= 560.0 } else { w + a.rect_of(a.leader(p.id)).w >= 700.0 }
+}
+
+/// The one thing picked in pane `k`, and whether it is a folder.
+fn sole(a: App, k: u64) -> Option<(str, bool)> {
+    let p = a.panes[k]
+    if p.picked.len() != 1 || p.cursor >= p.order.len() { return .None }
+    let e = p.entries[p.order[p.cursor]]
+    if !p.picked.contains(e.name) { return .None }
+    .Some((p.path_at(p.cursor), e.folder))
+}
+
+/// What the panel beside pane `k` should show next. `wait` is true while it is too soon.
+pub fn panel_due(mut a: App, k: u64, now: u64, mut wait: bool) -> str {
+    if !may_lead(a, k) { return "" }
+    let .Some((path, folder)) = sole(a, k) else { return "" }
+    // A single file beside a single list has the preview panel already.
+    if a.panes[k].side == 0 && a.panes[k].rank == 0 && !folder { a.panes[k].sent = ""; a.panes[k].sent_next = ""; return "" }
+    if path == a.panes[k].sent { return "" }
+    if path != a.panes[k].sent_next {
+        a.panes[k].sent_next = path.clone()
+        a.panes[k].sent_due = now + (if a.panes[k].side == 0 && a.panes[k].rank == 1 { THIRD_WAIT } else { NEXT_WAIT })
+    }
+    if now < a.panes[k].sent_due || a.drag.armed { wait = true; return "" }
+    path
+}
+
+/// Shows `path` in the panel beside pane `k`, and makes that panel when there is none. Answers which it is.
+pub fn show_panel(mut a: App, k: u64, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let id = a.panes[k].id
+    a.panes[k].sent = path.clone()
+    let to = a.panes[k].side
+    if to != 0 {
+        let .Some(z) = a.pane_ix(to) else { return 0 }
+        if a.panes[z].path() == path { return to }
+        let third = a.panes[z].side
+        a.panes[z].side = 0
+        a.panes[z].sent = ""
+        a.panes[z].sent_next = ""
+        go(mut a, to, path)
+        // It showed something out of the folder that just left. A file being edited there stays open.
+        if third != 0 && a.pane_ix(third) is .Some(t) && !(a.panes[t].kind is .Edit) { let even = a.even; a.even = false; close_pane(mut a, third); a.even = even }
+        return to
+    }
+    let r = a.rect_of(id)
+    let rank = a.panes[k].rank
+    // The list keeps the width it has beside its previews, so nothing moves under the mouse.
+    let at = if rank == 0 { (r.w - a.panes[k].strip_w(r) - GUTTER / 2.0) / (r.w - GUTTER) } else { 0.45 }
+    if rank == 1 && a.pane_ix(a.leader(id)) is .Some(f) { let next = Tree.set_ratio(a.tabs[a.tab].tree, a.panes[f].cut, 0.32); a.tabs[a.tab].tree = move next }
+    // Panels have widths of their own, also where the next pane would make an even grid.
+    let even = a.even
+    a.even = false
+    let made = split(mut a, id, path, true)
+    a.even = even
+    let cut = a.next - 1
+    let next = Tree.set_ratio(a.tabs[a.tab].tree, cut, at)
+    a.tabs[a.tab].tree = move next
+    let .Some(n) = a.pane_ix(made) else { return 0 }
+    a.panes[n].rank = rank + 1
+    a.panes[n].grid = false
+    a.panes[n].in_cols = false
+    a.panes[n].cols = []
+    let .Some(i) = a.pane_ix(id) else { return 0 }
+    a.panes[i].side = made
+    a.panes[i].cut = cut
+    made
+}
+
+/// Opens what is picked in pane `id` as a panel. False when it has to open some other way.
+fn open_panel(mut a: App, id: u64, path: str, folder: bool) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    tidy_panels(mut a)
+    let .Some(k) = a.pane_ix(id) else { return false }
+    if a.panes[k].rank == 2 && move_along(mut a, id, path, folder) { return true }
+    if !may_lead(a, k) || (!folder && a.panes[k].side == 0 && a.panes[k].rank == 0) { return false }
+    let to = show_panel(mut a, k, path)
+    if to == 0 { return false }
+    if folder { enter_panel(mut a, to) }
+    true
+}
+
+/// The keyboard goes to a panel, on its first file.
+fn enter_panel(mut a: App, to: u64) {
+    a.tabs[a.tab].focus = to
+    if a.pane_ix(to) is .Some(z) && a.panes[z].kind is .Folder && a.panes[z].picked.is_empty() && !a.panes[z].order.is_empty() { pick(mut a.panes[z], 0, false, false) }
+}
+
+/// Opening something in the third panel moves all three along, so the way there stays in sight.
+priv fn move_along(mut a: App, id: u64, path: str, folder: bool) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let two = a.leader(id)
+    let one = a.leader(two)
+    let .Some(x) = a.pane_ix(one) else { return false }
+    let .Some(y) = a.pane_ix(two) else { return false }
+    let .Some(z) = a.pane_ix(id) else { return false }
+    let second = a.panes[y].path()
+    let third = a.panes[z].path()
+    a.panes[x].land_on = leaf_of(third)
+    go(mut a, one, second)
+    a.panes[x].sent = third.clone()
+    a.panes[y].land_on = leaf_of(path)
+    go(mut a, two, third)
+    a.panes[y].sent = path.clone()
+    go(mut a, id, path)
+    if folder { enter_panel(mut a, id) } else { a.tabs[a.tab].focus = two }
+    true
+}

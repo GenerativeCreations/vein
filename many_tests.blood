@@ -1,0 +1,176 @@
+namespace vein
+
+fn group(names: Vec<str>) -> Many { let m = Many {}; for n in names { m.from.push("/d/$n"); m.folder.push(false) }; m }
+
+fn named_all(m: Many, t: str) -> str { let out: Vec<str> = []; for i in 0..m.from.len() { out.push(m.named(t, i)) }; commas(out) }
+
+test "new names: every way, with endings left alone" {
+    let m = group(["IMG_1.JPG", "img_2.jpg", "notes.tar.gz", ".env", "Mr. Smith letter"])
+    m.put = "trip "
+    assert named_all(m, "img_") == "trip 1.JPG,trip 2.jpg,notes.tar.gz,.env,Mr. Smith letter"
+    m.exact = true
+    assert named_all(m, "img_") == "IMG_1.JPG,trip 2.jpg,notes.tar.gz,.env,Mr. Smith letter"
+    m.exact = false
+    m.put = "png"
+    assert named_all(m, "jpg") == "IMG_1.JPG,img_2.jpg,notes.tar.gz,.env,Mr. Smith letter"
+    m.endings = true
+    assert named_all(m, "jpg") == "IMG_1.png,img_2.png,notes.tar.gz,.env,Mr. Smith letter"
+    m.how = .Add
+    assert named_all(m, " (old)") == "IMG_1 (old).JPG,img_2 (old).jpg,notes (old).tar.gz,.env (old),Mr. Smith letter (old)"
+    m.front = true
+    assert named_all(m, "x ") == "x IMG_1.JPG,x img_2.jpg,x notes.tar.gz,x .env,x Mr. Smith letter"
+    m.how = .Count
+    m.front = false
+    assert named_all(m, "Trip") == "Trip 1.JPG,Trip 2.jpg,Trip 3.tar.gz,Trip 4,Trip 5"
+    m.start = "98"
+    assert named_all(m, "Trip_") == "Trip_098.JPG,Trip_099.jpg,Trip_100.tar.gz,Trip_101,Trip_102"
+    m.start = "007"
+    m.front = true
+    assert named_all(m, "Trip") == "007 Trip.JPG,008 Trip.jpg,009 Trip.tar.gz,010 Trip,011 Trip"
+    m.how = .Capitals
+    m.letters = .First
+    assert named_all(m, "") == "IMG_1.JPG,Img_2.jpg,Notes.tar.gz,.Env,Mr. Smith Letter"
+    m.letters = .Small
+    assert named_all(m, "") == "img_1.JPG,img_2.jpg,notes.tar.gz,.env,mr. smith letter"
+}
+
+test "found text may hold letters that change length as small ones" {
+    assert swapped("İstanbul Été", "été", "summer", false) == "İstanbul summer"
+    assert swapped("aaa", "aa", "b", false) == "ba"
+    assert swapped("x", "", "y", false) == "x"
+}
+
+priv fn fill(dir: str, names: Vec<str>) needs { std.sys.Fs } { for n in names { let _ = (try std.sys.Fs.write(join(dir, n), std.bytes.of_str(n))).ok() } }
+priv fn read_in(dir: str, name: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(join(dir, name))).ok() ?? "" }
+priv fn there(dir: str) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for d in (try std.sys.Fs.list(dir)).ok() ?? [] { out.push(d.name.clone()) }
+    out.sort()
+    commas(out)
+}
+
+test "any shuffle of names gets there, and undo and redo bring each file back and forth" {
+    provide { std.sys.Host, Arrivals } {
+        let seed = 11u64
+        for turn in 0..40u64 {
+            let t = std.test.TempDir.with_prefix("vein")?
+            defer std.test.TempDir.close_quiet(move t)
+            let n = 1 + turn % 9
+            let olds: Vec<str> = []
+            for i in 0..n { olds.push("f$i") }
+            fill(t.path(), olds)
+            let a = App { sort: LIKE_A_BOOK }
+            start(mut a, t.path())
+            begin(mut a)
+            // New names: the old ones shuffled, some moved one along, some quite new, some in capitals.
+            let pool = olds.clone()
+            let news: Vec<str> = []
+            for i in 0..n {
+                seed = (seed * 48271) % 2147483647
+                let at = seed % pool.len()
+                let pick = pool[at].clone()
+                pool.remove(at)?
+                news.push(if seed / 7 % 5 == 0 { "new$i" } else if seed / 7 % 5 == 1 { pick.upper() } else { pick })
+            }
+            let from: Vec<str> = []
+            for o in olds { from.push(join(t.path(), o)) }
+            for i in 0..n { let _ = a.tags.insert(from[i].clone(), [olds[i].clone()]) }
+            let before = a.past.nodes.len()
+            assert rename_many(mut a, from, news) == ""
+            for round in 0..3u64 {
+                if round > 0 { redo(mut a) }
+                for i in 0..n { assert read_in(t.path(), news[i]) == olds[i]; assert commas(a.tags.get(join(t.path(), news[i])) ?? []) == olds[i] }
+                if a.past.nodes.len() == before { break }
+                undo(mut a)
+                for i in 0..n { assert read_in(t.path(), olds[i]) == olds[i]; assert commas(a.tags.get(from[i]) ?? []) == olds[i] }
+                assert a.tags.len() == n
+            }
+        }
+    }
+}
+
+test "no file is written over, and a group that can't have its names keeps the old ones" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        fill(dir, ["a", "b", "c", "other"])
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, dir)
+        begin(mut a)
+        let from: Vec<str> = [join(dir, "a"), join(dir, "b"), join(dir, "c")]
+        assert rename_many(mut a, from, ["1", "2", "OTHER"]) != ""
+        assert rename_many(mut a, from, ["1", "2", "2"]) != ""
+        assert rename_many(mut a, from, ["1", "2", "c"]) == ""
+        assert there(dir) == "1,2,c,other"
+        // A name was taken in the meantime: that one stays, the rest goes back, and nothing is lost.
+        fill(dir, ["a"])
+        undo(mut a)
+        assert there(dir) == "1,a,b,c,other" && read_in(dir, "1") == "a" && read_in(dir, "b") == "b"
+        // The run itself looks before every step, whatever it was told. What it had done is taken back.
+        let r = run_renames([Step { from: join(dir, "b"), to: join(dir, "z") }, Step { from: join(dir, "c"), to: join(dir, "other") }])
+        assert r.failed == 1 && r.net.is_empty() && there(dir) == "1,a,b,c,other" && read_in(dir, "other") == "other"
+        // Two that swap, and a third that fails after them.
+        let r = run_renames([Step { from: join(dir, "b"), to: join(dir, "c") }, Step { from: join(dir, "c"), to: join(dir, "b") }, Step { from: join(dir, "gone"), to: join(dir, "x") }])
+        assert r.failed == 2 && r.net.is_empty() && there(dir) == "1,a,b,c,other" && read_in(dir, "b") == "b" && read_in(dir, "c") == "c"
+        let _ = (try std.sys.Fs.create_dir(join(dir, "sub"))).ok()
+        fill(join(dir, "sub"), ["x"])
+        assert rename_many(mut a, [join(dir, "sub"), join(join(dir, "sub"), "x")], ["sub2", "y"]) != ""
+        assert taken(join(join(dir, "sub"), "x"))
+    }
+}
+
+test "the box: pick, see the names, rename, undo" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        fill(dir, ["IMG_2.jpg", "IMG_10.jpg", "IMG_1.jpg"])
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, dir)
+        begin(mut a)
+        click(mut a, .Do(.SelectAll))
+        click(mut a, .Do(.Rename))
+        assert a.ask is .Many && a.many.from.len() == 3 && a.many.changed == 0
+        click(mut a, .Do(.Confirm))
+        assert a.ask is .Many
+        click(mut a, .Many(.Way(.Count)))
+        click(mut a, .Draft("Beach"))
+        assert commas(a.many.names) == "Beach 1.jpg,Beach 2.jpg,Beach 3.jpg"
+        click(mut a, .Do(.Confirm))
+        assert a.ask is .None && there(dir) == "Beach 1.jpg,Beach 2.jpg,Beach 3.jpg"
+        // In the order of the list, so 10 comes after 2.
+        assert read_in(dir, "Beach 3.jpg") == "IMG_10.jpg"
+        assert a.panes[0].picked.len() == 3
+        click(mut a, .Do(.Undo))
+        assert there(dir) == "IMG_1.jpg,IMG_10.jpg,IMG_2.jpg" && read_in(dir, "IMG_10.jpg") == "IMG_10.jpg"
+    }
+}
+
+test "two names that differ in capitals may stay, and may not be made" {
+    let none: Set<str> = Set.new()
+    for w in name_troubles(["/d/README", "/d/readme", "/d/a"], ["README", "readme", "b"], none) { assert w == "" }
+    assert name_troubles(["/d/README", "/d/a"], ["README", "readme"], none)[1] != ""
+    assert group(["Été.jpg", "é.tar.gz"]).named(" 1", 0) == "Été.jpg"
+    assert stem_len("Été.jpg", false) == 5 && stem_len("été.tar.gz", false) == 5
+}
+
+test "five thousand files get their names and come back" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let names: Vec<str> = []
+        for i in 0..5000u64 { names.push("IMG_$i.jpg") }
+        fill(t.path(), names)
+        let a = App {}
+        start(mut a, t.path())
+        begin(mut a)
+        click(mut a, .Do(.SelectAll))
+        click(mut a, .Do(.Rename))
+        click(mut a, .Many(.Put("trip_")))
+        click(mut a, .Draft("img_"))
+        click(mut a, .Do(.Confirm))
+        click(mut a, .Do(.Undo))
+        assert read_in(t.path(), "IMG_4999.jpg") == "IMG_4999.jpg"
+    }
+}

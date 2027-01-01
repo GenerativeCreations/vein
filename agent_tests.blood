@@ -1,0 +1,58 @@
+namespace vein
+
+/// Every action in the enum is in the list agents choose from. A new one fails here until it is added.
+test "an agent can call every action" {
+    provide { std.sys.Host, Arrivals } {
+        let source = std.sys.Fs.read_text("state.blood")?
+        let start = source.find("pub enum Act {") ?? 0
+        let rest: str = source[start..].clone()
+        let body: str = rest[0..(rest.find("\n}") ?? 0)].clone()
+        let listed: Set<str> = Set.new()
+        for a in ACTS { let _ = listed.insert("$a".replace("Act.", "")) }
+        let seen = 0u64
+        let first = true
+        for line in body.split("\n") {
+            if first { first = false; continue }
+            let code: str = line.split("//")[0].clone()
+            for w in code.replace(",", " ").split(" ") {
+                let word = w.trim()
+                if word == "" { continue }
+                seen += 1
+                assert listed.contains(word)
+            }
+        }
+        assert seen == ACTS.len()
+        assert seen > 40
+    }
+}
+
+test "every message names a tool that exists, or belongs to the person" {
+    let all = tools_json()
+    for m in [Msg.Focus(1), .Go { pane: 0, path: "/" }, .DragOff, .Draft("x"), .Query("x"), .ToggleTag("x"), .Uncover("x"), .Seek { pane: 0, to: 0.0 }, .Shut] {
+        assert all.contains("\"name\":\"${tool_for(m)}\"")
+    }
+    assert tool_for(.AgentAnswer { id: 1, yes: true }) == ""
+    let v = (try std.json.Value.parse(all)).ok() ?? .Null
+    assert v.len() == tools().len()
+}
+
+test "action words" {
+    assert Act.SplitRight.word() == "split_right"
+    assert Act.Back.word() == "back"
+}
+
+test "deleting and running wait for a yes, looking does not" {
+    let a = App {}
+    a.ask = .Delete
+    assert risk_of(a, .Confirm) == ""
+}
+
+test "page scripts travel as one line of JSON" {
+    for js in [page_js(0), aim_js(3), aim_js(0 - 1)] {
+        let line = "{\"id\":1,\"params\":{\"expression\":${quoted(js)}}}"
+        assert !line.contains("\n")
+        let v = (try std.json.Value.parse(line)).ok() ?? .Null
+        let p = (try v.get("params")).ok() ?? .Null
+        assert text_at(p, "expression") == js
+    }
+}

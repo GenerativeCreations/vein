@@ -1,0 +1,341 @@
+/// Many places at once: panes that share a tab evenly, and tabs picked, grouped, copied or closed together.
+namespace vein
+
+/// Most panes one tab holds.
+pub const PANE_CAP: u64 = 64
+
+/// Tabs that belong together. A group nobody is in any more stays, so undo can bring it back.
+pub struct Group { pub id: u64, pub name: str, pub shut: bool = false }
+
+@derive(Copy, Eq)
+pub enum About { Files, Tabs, Grid, List, Openers, Order }
+
+// ---- the even grid
+
+/// How many columns give `n` panes the best shape. An empty place counts against it.
+pub fn cols_for(n: u64, w: f32, h: f32) -> u64 {
+    let best = 1u64
+    let least = 1000000.0f32
+    for cols in 1..n + 1 {
+        let rows = (n + cols - 1) / cols
+        let shape = (w / cols.to_f32()) / (h / rows.to_f32()) / 1.35
+        let off = (if shape < 1.0 { 1.0 / shape } else { shape }) + (cols * rows - n).to_f32() * 1.2
+        if off < least { least = off; best = cols }
+    }
+    best
+}
+
+/// Halves a run of nodes until each has the same share.
+priv fn share(mut a: App, all: Vec<Tree>, across: bool) -> Tree {
+    if all.len() == 1 { return all[0].clone() }
+    let half = all.len() / 2
+    let left: Vec<Tree> = []
+    let right: Vec<Tree> = []
+    for i in 0..all.len() { if i < half { left.push(all[i].clone()) } else { right.push(all[i].clone()) } }
+    let id = fresh(mut a)
+    .Split { id, across, ratio: half.to_f32() / all.len().to_f32(), a: share(mut a, left, across), b: share(mut a, right, across) }
+}
+
+/// Lays the panes of a tab out as an even grid, in the order they are in.
+pub fn even_out(mut a: App, t: u64) {
+    let all: Vec<u64> = []
+    Tree.leaves(a.tabs[t].tree, mut all)
+    if all.len() < 2 { return }
+    let r = a.yard()
+    let cols = cols_for(all.len(), if r.w > 1.0 { r.w } else { 1200.0 }, if r.h > 1.0 { r.h } else { 750.0 })
+    let rows = (all.len() + cols - 1) / cols
+    let rowed: Vec<Tree> = []
+    let at = 0u64
+    for y in 0..rows {
+        // Rows that are one short come first, so new panes fill up the end.
+        let n = (all.len() + y) / rows
+        let row: Vec<Tree> = []
+        for _ in 0..n { row.push(.Leaf { pane: all[at] }); at += 1 }
+        rowed.push(share(mut a, row, true))
+    }
+    let tree = share(mut a, rowed, false)
+    a.tabs[t].tree = tree
+}
+
+fn count_panes(a: App) -> u64 { let all: Vec<u64> = []; Tree.leaves(a.tabs[a.tab].tree, mut all); all.len() }
+
+/// Whether one more pane fits. Says so when not.
+fn has_room(mut a: App) -> bool {
+    if count_panes(a) < PANE_CAP { return true }
+    a.note = "A tab holds $PANE_CAP panes at most."
+    false
+}
+
+/// The nearest pane in a direction, by where their middles are.
+pub fn beside_of(a: App, id: u64, dx: f32, dy: f32) -> u64 {
+    let from = ui.Rect.zero()
+    let all = a.tiles()
+    for p in all.panes { if p.pane == id { from = p.rect } }
+    let best = id
+    let least = 1000000.0f32
+    for p in all.panes {
+        let x = p.rect.x + p.rect.w / 2.0 - from.x - from.w / 2.0
+        let y = p.rect.y + p.rect.h / 2.0 - from.y - from.h / 2.0
+        let ahead = x * dx + y * dy
+        let aside = x * dy + y * dx
+        if p.pane == id || ahead < 4.0 { continue }
+        let far = ahead + (if aside < 0.0 { -aside } else { aside }) * 3.0
+        if far < least { least = far; best = p.pane }
+    }
+    best
+}
+
+// ---- tabs together
+
+/// Tabs an action is for: the picked ones, or the one in front.
+pub fn App.picked_tabs(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.tabs.len() { if a.tabs[i].picked { out.push(i) } }
+    if out.is_empty() { out.push(a.tab) }
+    out
+}
+
+pub fn App.group(a: App, id: u64) -> Option<u64> { for i in 0..a.groups.len() { if a.groups[i].id == id { return .Some(i) } }; .None }
+
+/// False for a tab folded away with its group.
+pub fn App.tab_shown(a: App, t: u64) -> bool { if t == a.tab { return true }; if a.group(a.tabs[t].group) is .Some(g) { !a.groups[g].shut } else { true } }
+
+fn pick_none(mut a: App) { for i in 0..a.tabs.len() { a.tabs[i].picked = false } }
+
+fn pick_tab(mut a: App, t: u64, add: bool, range: bool) {
+    if t >= a.tabs.len() { return }
+    if range {
+        let from = if a.tab_at < a.tabs.len() { a.tab_at } else { a.tab }
+        for i in 0..a.tabs.len() { a.tabs[i].picked = (i >= from && i <= t) || (i >= t && i <= from) }
+        return
+    }
+    if add {
+        // The tab in front is the first of the picked ones, as the first file is.
+        let first = true
+        for i in a.tabs { if i.picked { first = false } }
+        if first && t != a.tab { let front = a.tab; a.tabs[front].picked = true }
+        a.tabs[t].picked = !a.tabs[t].picked
+    }
+    a.tab_at = t
+}
+
+/// Everything open in some tabs: the files and folders themselves, and one line for each to read.
+/// A web page is an address.
+pub fn App.open_in(a: App, tabs: Vec<u64>) -> (Vec<str>, Vec<str>) {
+    let files: Vec<str> = []
+    let lines: Vec<str> = []
+    for t in tabs {
+        let all: Vec<u64> = []
+        Tree.leaves(a.tabs[t].tree, mut all)
+        for id in all {
+            let .Some(k) = a.pane_ix(id) else { continue }
+            let path = a.panes[k].path()
+            let line = if is_web(path) { path.clone() } else { a.said(path) }
+            if lines.contains(line) { continue }
+            lines.push(line)
+            if !is_web(path) { files.push(path) }
+        }
+    }
+    (files, lines)
+}
+
+priv fn count_tabs(n: u64) -> str { if n == 1 { "1 tab" } else { "$n tabs" } }
+
+/// Puts tabs next to each other, where the first of them is.
+priv fn gather(mut a: App, list: Vec<u64>) {
+    let front = a.tabs[a.tab].focus
+    let out: Vec<Tab> = []
+    for i in 0..a.tabs.len() {
+        if i == list[0] { for j in list { out.push(a.tabs[j].clone()) } }
+        else if !list.contains(i) { out.push(a.tabs[i].clone()) }
+    }
+    a.tabs = out
+    for i in 0..a.tabs.len() { if a.tabs[i].focus == front { a.tab = i } }
+}
+
+/// What the tab menu does. Answers whether a name is wanted next.
+fn do_tabs(mut a: App, act: Act) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let list = a.picked_tabs()
+    match act {
+        .TabsAll => for i in 0..a.tabs.len() { a.tabs[i].picked = true }
+        .TabsCopy | .TabsEvery => {
+            let every: Vec<u64> = []
+            for i in 0..a.tabs.len() { every.push(i) }
+            let (files, lines) = a.open_in(if act is .TabsEvery { every } else { list })
+            let sites = lines.len() - files.len()
+            a.note = if sites == 0 { "Copied ${count_text(files.len())}. Paste them in a folder, or paste the list of locations as text." }
+                else if files.is_empty() { "Copied ${if sites == 1 { "1 address" } else { "$sites addresses" }}." }
+                else { "Copied ${count_text(files.len())} and ${if sites == 1 { "1 web address" } else { "$sites web addresses" }}." }
+            a.jobs.push(.CopyOpen { files, text: lines_of(lines) })
+        }
+        .TabsPaths | .TabsLinks => {
+            let every: Vec<u64> = []
+            for i in 0..a.tabs.len() { every.push(i) }
+            let (_, lines) = a.open_in(if act is .TabsLinks { every } else { list })
+            a.note = if lines.len() == 1 { "Copied 1 location." } else { "Copied ${lines.len()} locations." }
+            a.jobs.push(.CopyText { text: lines_of(lines) })
+        }
+        .TabsGroup => {
+            let id = fresh(mut a)
+            a.groups.push(Group { id, name: "Group" })
+            for i in list { a.tabs[i].group = id }
+            gather(mut a, list)
+            a.naming = id
+            return true // an empty name keeps "Group"
+        }
+        .TabsName => { a.naming = a.tabs[list[0]].group; return a.group(a.naming) is .Some(_) }
+        .TabsUngroup => {
+            let ids: Vec<u64> = []
+            for i in list { if a.tabs[i].group != 0 { ids.push(a.tabs[i].group) } }
+            // One tab of a group stands for all of it; several picked ones only for themselves.
+            for i in 0..a.tabs.len() { if ids.contains(a.tabs[i].group) && (list.len() == 1 || list.contains(i)) { a.tabs[i].group = 0 } }
+            pick_none(mut a)
+        }
+        .TabsJoin => {
+            let all: Vec<u64> = []
+            for i in list { Tree.leaves(a.tabs[i].tree, mut all) }
+            if all.len() > PANE_CAP { a.note = "A tab holds $PANE_CAP panes at most."; return false }
+            let into = list[0]
+            let front = a.focus()
+            let tree: Tree = .Leaf { pane: all[0] }
+            for i in 1..all.len() { let id = fresh(mut a); tree = Tree.split(tree, all[i - 1], all[i], true, id) }
+            a.tabs[into].tree = tree
+            a.tabs[into].focus = if all.contains(front) { front } else { all[0] }
+            for j in 0..list.len() { let i = list[list.len() - 1 - j]; if i != into { let _ = (try a.tabs.remove(i)).ok() } }
+            a.tab = into
+            pick_none(mut a)
+            even_out(mut a, into)
+        }
+        .TabsApart => {
+            let front = a.focus()
+            let out: Vec<Tab> = []
+            for i in 0..a.tabs.len() {
+                let all: Vec<u64> = []
+                Tree.leaves(a.tabs[i].tree, mut all)
+                if !list.contains(i) { out.push(a.tabs[i].clone()); continue }
+                for id in all { out.push(Tab { tree: .Leaf { pane: id }, focus: id, group: a.tabs[i].group }) }
+            }
+            a.tabs = out
+            for i in 0..a.tabs.len() { if a.tabs[i].focus == front { a.tab = i } }
+        }
+        .TabsShut | .TabsOthers => {
+            let gone: Vec<u64> = []
+            for i in 0..a.tabs.len() { if list.contains(i) == (act is .TabsShut) { gone.push(i) } }
+            // The window never stands empty: closing every tab leaves a fresh one.
+            if gone.len() == a.tabs.len() { let to = home_of(a); start(mut a, to) }
+            for j in 0..gone.len() { close_tab(mut a, gone[gone.len() - 1 - j]) }
+            pick_none(mut a)
+            a.note = "Closed ${count_tabs(gone.len())}."
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Adds panes to the tab in front until it has `want`, each at the folder this one is in.
+fn fill_to(mut a: App, want: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(a.focus()) else { return }
+    let path = folder_of(a.panes[k])
+    let last = a.focus()
+    a.even = true
+    while count_panes(a) < want {
+        let pane = add_pane(mut a, path)
+        let cut = fresh(mut a)
+        let t = a.tab
+        let next = Tree.split(a.tabs[t].tree, last, pane, true, cut)
+        a.tabs[t].tree = move next
+        last = pane
+    }
+    a.full = 0
+    let t = a.tab
+    even_out(mut a, t)
+}
+
+pub fn home_of(a: App) -> str {
+    for p in a.places { if p.kind == "house" { return p.path.clone() } }
+    if a.pane_ix(a.focus()) is .Some(k) { folder_of(a.panes[k]) } else { "" }
+}
+
+/// The menus of the tabs and of the grid button.
+fn order_name(b: SortBy) -> str { match b { .Added => "Date added", .Name => "Name", .Modified => "Date modified", .Type => "Type", .Size => "Size" } }
+fn order_msg(pane: u64, to: Sorting) -> Msg { .Order { pane, to } }
+
+/// The first order, the second within it, and whether all folders follow.
+fn order_items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let .Some(k) = a.pane_ix(a.menu.pane) else { return out }
+    let p = a.panes[k]
+    let s = p.sorting()
+    for by in [SortBy.Added, SortBy.Name, SortBy.Modified, SortBy.Type, SortBy.Size] {
+        if p.packed && by is .Added { continue }
+        out.push(Item { name: order_name(by), keys: if s.by == by { by.end_word(s.back) } else { "" }, act: .SortMenu, on: s.by == by, send: .Some(order_msg(p.id, s.first_by(by))) })
+    }
+    if !(s.by is .Name) {
+        let gap = true
+        for by in [SortBy.Name, SortBy.Added, SortBy.Modified, SortBy.Type, SortBy.Size] {
+            if by == s.by || (p.packed && by is .Added) { continue }
+            let on = s.then == .Some(by)
+            out.push(Item { name: "Then by ${order_name(by).lower()}", keys: if on { by.end_word(s.then_back) } else { "" }, act: .SortMenu, gap, on, send: .Some(order_msg(p.id, s.then_by(by))) })
+            gap = false
+        }
+        if s.then is .Some(_) { out.push(Item { name: "No second order", keys: "", act: .SortMenu, send: .Some(order_msg(p.id, Sorting { then: .None, then_back: false, ..s })) }) }
+    }
+    out.push(Item { name: "Keep folders on top", keys: if s.folders_first { "On" } else { "Off" }, act: .SortMenu, gap: true, send: .Some(order_msg(p.id, Sorting { folders_first: !s.folders_first, ..s })) })
+    // What suits an archive is no wish for the folders on the disk.
+    if p.packed { return out }
+    let same = p.sort == a.sort
+    for q in a.panes { if q.sort != a.sort { same = false } }
+    if same { out.push(Item { name: "Every folder opens like this", keys: "On", act: .SortMenu }) }
+    else { out.push(Item { name: "Use this in every folder", keys: "", act: .SortMenu, send: .Some(.OrderAll(p.id)) }) }
+    out
+}
+
+pub fn many_items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if a.menu.about is .Openers {
+        let .Some(k) = a.pane_ix(a.menu.pane) else { return out }
+        for s in for_openers(a.panes[k]) {
+            let now = if a.usual(s) is .Some(o) { o.id.clone() } else { "" }
+            if a.openers.get_view(opener_key(s)) is .Some(list) { for o in list { out.push(Item { name: o.name.clone(), keys: if o.id == now { "On" } else { "" }, act: .External, app: o.id.clone(), icon: o.icon.clone() }) } }
+            break
+        }
+        out.push(Item { name: "Another program…", keys: "", act: .OpenOther, gap: !out.is_empty() })
+        return out
+    }
+    if a.menu.about is .Order { return order_items(a) }
+    if a.menu.about is .Grid {
+        let n = count_panes(a)
+        out.push(Item { name: "Keep panes in an even grid", keys: if a.even { "On" } else { "Off" }, act: .Even })
+        out.push(Item { name: "One large beside the grid", keys: if a.wing { "On" } else { "Off" }, act: .Wing })
+        if a.wing { out.push(Item { name: if a.wing_left { "Large one on the right" } else { "Large one on the left" }, keys: "", act: .WingFlip }) }
+        let gap = true
+        for (want, act) in [(4u64, Act.Fill4), (8u64, Act.Fill8), (16u64, Act.Fill16), (32u64, Act.Fill32), (64u64, Act.Fill64)] {
+            if want > n { out.push(Item { name: "Fill up to $want panes", keys: "", act, gap }); gap = false }
+        }
+        out.push(Item { name: "Copy all open locations", keys: "Ctrl Alt C", act: .TabsLinks, gap: true })
+        out.push(Item { name: "Copy all open files and folders", keys: "", act: .TabsEvery })
+        return out
+    }
+    let list = a.picked_tabs()
+    let panes = 0u64
+    let grouped = false
+    for i in list { let all: Vec<u64> = []; Tree.leaves(a.tabs[i].tree, mut all); panes += all.len(); if a.tabs[i].group != 0 { grouped = true } }
+    let these = if list.len() == 1 { "tab" } else { "${list.len()} tabs" }
+    out.push(Item { name: "${if panes == 1 { "Copy" } else { "Copy $panes files and folders" }}", keys: "", act: .TabsCopy })
+    out.push(Item { name: if panes == 1 { "Copy location" } else { "Copy $panes locations" }, keys: "", act: .TabsPaths })
+    if a.tabs.len() > list.len() {
+        out.push(Item { name: "Copy all open locations", keys: "Ctrl Alt C", act: .TabsLinks, gap: true })
+        out.push(Item { name: "Copy all open files and folders", keys: "", act: .TabsEvery })
+    }
+    out.push(Item { name: "Group $these…", keys: "", act: .TabsGroup, gap: true })
+    if grouped {
+        out.push(Item { name: "Rename group…", keys: "", act: .TabsName })
+        out.push(Item { name: "Ungroup", keys: "", act: .TabsUngroup })
+    }
+    if list.len() > 1 { out.push(Item { name: "Show together in one grid", keys: "", act: .TabsJoin, gap: true }) }
+    if panes > list.len() { out.push(Item { name: "Give each pane its own tab", keys: "", act: .TabsApart, gap: list.len() == 1 }) }
+    if a.tabs.len() > list.len() { out.push(Item { name: "Select all tabs", keys: "", act: .TabsAll, gap: true }) }
+    out.push(Item { name: "Close $these", keys: "", act: .TabsShut, gap: a.tabs.len() == list.len() })
+    if a.tabs.len() > list.len() { out.push(Item { name: "Close the others", keys: "", act: .TabsOthers }) }
+    out
+}

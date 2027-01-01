@@ -1,0 +1,36 @@
+namespace vein
+
+test "back and forward retrace the path" {
+    let h = History.start("/a")
+    h.visit("/a/b")
+    h.visit("/a/b/c.txt")
+    assert h.current() == "/a/b/c.txt" && !h.can_forward()
+    assert h.back() && h.back() && !h.back()
+    assert h.current() == "/a"
+    assert h.forward()
+    assert h.current() == "/a/b"
+}
+
+test "going somewhere new drops the forward entries" {
+    let h = History.start("/a")
+    h.visit("/b")
+    h.visit("/c")
+    let _ = h.back()
+    h.visit("/d")
+    assert h.items.len() == 3 && !h.can_forward()
+    assert h.back()
+    assert h.current() == "/b"
+}
+
+test "visiting the same place twice adds one entry" {
+    let h = History.start("/a")
+    h.visit("/a")
+    assert h.items.len() == 1
+}
+
+test "history stays bounded and points at the newest place" {
+    let h = History.start("/0")
+    for i in 1..500u64 { h.visit("/${i}") }
+    assert h.items.len() == HISTORY_CAP
+    assert h.current() == "/499"
+}

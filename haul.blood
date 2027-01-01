@@ -1,0 +1,173 @@
+/// Files being copied, or moved to another drive. `native/carry.c` does the copying on a thread of
+/// its own, one file or folder at a time; this decides what comes next and what is said about it.
+namespace vein
+
+pub struct Haul {
+    /// Where everything goes. Empty when each one has its own place, as undo needs.
+    pub dir: str = ""
+    pub moving: bool = false
+    /// Everything goes into one ZIP: a single step, with the files one a line.
+    pub pack: bool = false
+    pub left: Vec<Step> = []
+    /// Which of them is on its way, and whether it has started.
+    pub at: u64 = 0
+    pub run: bool = false
+    pub steps: Vec<Step> = []
+    pub bad: u64 = 0
+    pub bytes: u64 = 0
+    pub total: u64 = 0
+    /// The person pressed Cancel.
+    pub stop: bool = false
+    /// The step of the history this belongs to, when undo or redo asked for it.
+    pub node: u64 = NOWHERE
+    pub forward: bool = false
+    pub looked: u64 = 0
+}
+
+/// Copies or moves files into a folder. Nothing is ever overwritten: a clash gets a new name.
+/// What only needs a new path is done at once, and the rest is copied while Vein stays usable.
+pub fn bring(mut a: App, paths: Vec<str>, dir: str, moving: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let h = Haul { dir: dir.clone(), moving }
+    for from in paths {
+        if from == "" || is_within(true_path(dir), true_path(from)) && !is_link(from) { h.bad += 1; continue }
+        if moving && parent_of(from) == dir { continue }
+        let to = join(dir, free_name(dir, leaf_of(from)))
+        if moving && (try std.sys.Fs.rename(from, to)) is .Ok(_) { h.steps.push(Step { from: from.clone(), to: to.clone() }); follow(mut a, from, to) }
+        else { h.left.push(Step { from: from.clone(), to: "" }) }
+    }
+    if h.left.is_empty() { hauled(mut a, h) } else { a.hauls.push(h) }
+}
+
+/// A group is through. Says so, and writes it down.
+fn hauled(mut a: App, h: Haul) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if h.node != NOWHERE { took(mut a, h.node, h.forward, h.steps, h.bad); return }
+    if h.pack {
+        a.note = if h.stop { "Cancelled." } else if h.steps.is_empty() { "It could not be compressed. A file may be in use, or the disk full." } else { "Made ${leaf_of(h.steps[0].to)}." }
+        refresh_folders(mut a)
+        record(mut a, .Made, h.steps)
+        return
+    }
+    let verb = if h.moving { "Moved" } else { "Copied" }
+    let done = h.steps.len()
+    a.note = if h.stop { "Cancelled. $verb ${count_text(done)} before that." } else if h.bad > 0 { "$verb $done, and ${h.bad} could not be done." } else { "$verb ${count_text(done)}." }
+    refresh_folders(mut a)
+    record(mut a, if h.moving { .Moved } else { .Copied }, h.steps)
+}
+
+/// Keeps the copying going. True when the window should be drawn again.
+fn haul_step(mut a: App) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    if a.hauls.is_empty() { return false }
+    let began = std.sys.Clock.now()
+    let changed = false
+    // Small files are through in less than a frame, so many of them go in one turn.
+    while !a.hauls.is_empty() && std.sys.Clock.now() - began < 12000000 {
+        let h = a.hauls[0].clone()
+        if h.run {
+            let bytes = 0u64
+            let total = 0u64
+            let st = Native.carried(mut bytes, mut total)
+            if st == 1 {
+                if h.stop { Native.carry_stop() }
+                if bytes / 1048576 != h.bytes / 1048576 || total != h.total { a.hauls[0].bytes = bytes; a.hauls[0].total = total; changed = true }
+                if h.left.len() < 2 || std.sys.Clock.now() - began > 4000000 { break }
+                continue
+            }
+            a.hauls[0].run = false
+            a.hauls[0].at += 1
+            a.hauls[0].bytes = 0
+            a.hauls[0].total = 0
+            changed = true
+            let s = h.left[h.at].clone()
+            if st == 2 {
+                if h.moving { follow(mut a, s.from, s.to) }
+                // What comes out of an archive from the internet came from the internet too.
+                let whence = a.source(s.from)
+                if whence != s.from { mark_all(whence, s.to) }
+                a.hauls[0].steps.push(if h.node != NOWHERE && !h.forward { Step { from: s.to.clone(), to: s.from.clone() } } else { s })
+            } else if st != 4 {
+                a.hauls[0].bad += 1
+                // Part of a folder arrived. Undo can still take that part away.
+                if !h.moving && h.node == NOWHERE && taken(s.to) { a.hauls[0].steps.push(s) }
+            }
+            let now = std.sys.Clock.now()
+            if now - h.looked > 1000000000 { a.hauls[0].looked = now; refresh_folders(mut a) }
+        } else if h.at < h.left.len() && !h.stop {
+            let from = h.left[h.at].from.clone()
+            // The name is chosen now, because the one copied before may have taken it.
+            let to = if h.pack { h.left[h.at].to.clone() } else if h.dir == "" { h.left[h.at].to.clone() } else { join(h.dir, free_name(h.dir, leaf_of(from))) }
+            a.hauls[0].left[h.at].to = to.clone()
+            let x = std.bytes.of_str(from)
+            let y = std.bytes.of_str(to)
+            if (if h.pack { Native.pack(x.view_of(), y.view_of()) } else { Native.carry(x.view_of(), y.view_of(), if h.moving { 1 } else { 0 }) }) == 1 { a.hauls[0].run = true } else { a.hauls[0].bad += 1; a.hauls[0].at += 1 }
+            changed = true
+        } else {
+            if h.stop && h.node != NOWHERE { h.bad += h.left.len() - h.steps.len() }
+            let _ = (try a.hauls.remove(0)).ok()
+            hauled(mut a, h)
+            changed = true
+        }
+    }
+    changed
+}
+
+fn mark_all(from: str, to: str) needs { std.sys.Fs, Native } {
+    let .Some(st) = (try std.sys.Fs.lstat(to)).ok() else { return }
+    if st.kind == .Dir {
+        for d in (try std.sys.Fs.list(to)).ok() ?? [] { if d.name != "." && d.name != ".." { mark_all(from, join(to, d.name)) } }
+    } else if st.kind == .File {
+        let a = std.bytes.of_str(from)
+        let b = std.bytes.of_str(to)
+        Native.carry_mark(a.view_of(), b.view_of())
+    }
+}
+
+pub const NO_BIN: str = "!"
+
+/// Puts one file in the trash. Answers where it lies there, `?` when only the system knows, nothing
+/// when it failed, or `NO_BIN` when that disk has no trash and the file was left alone.
+fn throw(path: str) -> str needs { Native } {
+    let raw: buf<u8> = std.buf.filled<u8>(4096, 0)
+    let len = 0u64
+    let b = std.bytes.of_str(path)
+    let ok = {
+        let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 4096)
+        Native.trash(b.view_of(), mut room, mut len)
+    }
+    if ok == 2 { NO_BIN.clone() } else if ok != 1 { "" } else if len == 0 { "?" } else { std.text.from_utf8_lossy(std.buf.slice(raw, 0, len)) }
+}
+
+fn fetch_back(bin: str, to: str) -> bool needs { std.sys.Fs, Native } {
+    if taken(to) || bin == "" { return false }
+    if bin != "?" { return (try std.sys.Fs.rename(bin, to)) is .Ok(_) }
+    let b = std.bytes.of_str(to)
+    Native.untrash(b.view_of()) == 1
+}
+
+/// Undo or redo of a step with the trash in it.
+fn take_back(mut a: App, ix: u64, forward: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    if ix >= a.past.nodes.len() { return }
+    let n = a.past.nodes[ix].clone()
+    let away = (n.did is .Trashed) == forward
+    let done: Vec<Step> = []
+    let bad = 0u64
+    for s in n.steps {
+        let path = if n.did is .Trashed { s.from } else { s.to }
+        if away {
+            let bin = if taken(path) { throw(path) } else { "" }
+            if bin == "" || bin == NO_BIN { bad += 1 } else { done.push(Step { from: s.from.clone(), to: s.to.clone(), bin }) }
+        } else if fetch_back(s.bin, path) { done.push(Step { from: s.from.clone(), to: s.to.clone() }) } else { bad += 1 }
+    }
+    took(mut a, ix, forward, done, bad)
+}
+
+/// What the bar at the top says, and how full it is.
+pub fn Haul.words(h: Haul) -> str {
+    if h.pack && !h.stop { return "Compressing ${leaf_of(h.left[0].to)}" }
+    let verb = if h.stop { "Cancelling" } else if h.moving { "Moving" } else { "Copying" }
+    if h.left.len() > 1 { "$verb ${if h.at < h.left.len() { h.at + 1 } else { h.at }} of ${h.left.len()}" } else { "$verb ${leaf_of(h.left[0].from)}" }
+}
+pub fn Haul.part(h: Haul) -> f32 {
+    let one: f32 = if h.total == 0 { 0.0 } else { h.bytes.to_f32() / h.total.to_f32() }
+    let all = (h.at.to_f32() + one) / h.left.len().to_f32()
+    if all > 1.0 { 1.0 } else { all }
+}

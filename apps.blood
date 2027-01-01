@@ -1,0 +1,116 @@
+/// Other programs for a file. Vein may be what the system opens it with, so "its usual app" is never Vein.
+namespace vein
+
+/// A program that opens some kind of file. `icon` is a path the system has a picture for.
+@derive(Eq)
+pub struct Opener { pub id: str, pub name: str, pub icon: str = "" }
+
+/// The way a folder would list it, for its icon.
+pub fn Opener.entry(o: Opener) -> Entry { Entry { name: leaf_of(o.icon), folder: false, hidden: false, kind: .App } }
+
+/// What files opened by the same programs have in common.
+pub fn opener_key(path: str) -> str { let name = leaf_of(path); let x = ext_of(name); if x == "" { name } else { x } }
+
+/// `id`, name and icon with tabs between, a program a line, the usual one first.
+pub fn read_openers(text: str) -> Vec<Opener> {
+    let out: Vec<Opener> = []
+    for line in text.split("\n") {
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() == 3 && parts[0] != "" && parts[1] != "" { out.push(Opener { id: parts[0].clone(), name: parts[1].clone(), icon: parts[2].clone() }) }
+    }
+    out
+}
+
+/// The program a file goes to: the one last picked for its kind, or the system's own choice.
+pub fn App.usual(a: App, path: str) -> Option<Opener> {
+    let key = opener_key(path)
+    let .Some(list) = a.openers.get_view(key) else { return .None }
+    if a.likes.get_view(key) is .Some(want) { for o in list { if o.id == want { return .Some(o.clone()) } } }
+    if list.is_empty() { .None } else { .Some(list[0].clone()) }
+}
+
+/// One of them by its id, or by its name as a person would write it.
+pub fn App.opener(a: App, path: str, want: str) -> Option<Opener> {
+    if want == "" { return a.usual(path) }
+    let .Some(list) = a.openers.get_view(opener_key(path)) else { return .None }
+    for o in list { if o.id == want || o.name.lower() == want.lower() { return .Some(o.clone()) } }
+    .None
+}
+
+pub fn App.opens_in(a: App, path: str) -> str { if a.usual(path) is .Some(o) { "Open in ${o.name}" } else { "Open in its own program" } }
+
+/// The files of pane `k` a program could take: what is open in it, or picked in it.
+pub fn for_openers(p: Pane) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in subjects(p) { if !(p.kind is .Folder) || !is_folder_in(p, leaf_of(s)) { out.push(s.clone()) } }
+    out
+}
+priv fn is_folder_in(p: Pane, name: str) -> bool { for e in p.entries { if e.name == name { return e.folder } }; false }
+
+/// Whether a second double-click may hand a file over. Programs and scripts would run, so those have to be asked for.
+pub fn App.hands_over(a: App, path: str) -> bool { a.native && !a.give.on && path != "" && a.showing == path && !starts_things(leaf_of(path)) && !(kind_of(leaf_of(path), false) is .App) }
+
+/// Asks the system which programs open the kind of file at `path`.
+pub fn find_openers(mut a: App, path: str) needs { Native } {
+    let raw: buf<u8> = std.buf.filled<u8>(32768, 0)
+    let b = std.bytes.of_str(path)
+    let n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 32768); Native.openers(b.view_of(), mut room) }
+    let _ = a.openers.insert(opener_key(path), read_openers(std.text.from_utf8_lossy(std.buf.slice(raw, 0, n))))
+}
+
+/// Keeps the buttons and menus on screen supplied. One kind a turn, because the system can be slow to answer.
+pub fn learn_openers(mut a: App) -> bool needs { Native } {
+    if !a.native { return false }
+    let want = ""
+    for placed in a.layout().panes {
+        let .Some(k) = a.pane_ix(placed.pane) else { continue }
+        let p = a.panes[k]
+        if p.kind is .Web || (p.kind is .Folder && !(a.menu.open && a.menu.pane == p.id)) { continue }
+        for s in for_openers(p) { if want == "" && !a.openers.contains(opener_key(s)) { want = s.clone() } }
+    }
+    if want == "" { return false }
+    find_openers(mut a, want)
+    true
+}
+
+/// Hands files to a program: `app`, or the usual one of each. `keep` makes `app` the usual one from now on.
+pub fn open_in(mut a: App, paths: Vec<str>, app: str, keep: bool) needs { Native } {
+    for path in paths {
+        if !a.openers.contains(opener_key(path)) { find_openers(mut a, path) }
+        let b = std.bytes.of_str(path)
+        let .Some(o) = a.opener(path, app) else {
+            if app != "" { a.note = "$app does not open ${leaf_of(path)}."; return }
+            // Nothing but Vein: the person can still point at a program.
+            Native.opener_ask(b.view_of())
+            return
+        }
+        if keep && app != "" { let _ = a.likes.insert(opener_key(path), o.id.clone()) }
+        let id = std.bytes.of_str(o.id)
+        let unsaved = false
+        for p in a.panes { if p.path() == path && a.unsaved(p) { unsaved = true } }
+        a.note = if Native.open_in(b.view_of(), id.view_of()) == 1 { "Opened in ${o.name}${if unsaved { ", without the changes you have not saved here" } else { "" }}." } else { "${o.name} could not be started." }
+    }
+}
+
+/// The program someone chose in the system's own window becomes the usual one for that kind.
+pub fn opener_picked(mut a: App) -> bool needs { Native } {
+    if !a.native { return false }
+    let raw: buf<u8> = std.buf.filled<u8>(8192, 0)
+    let n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 8192); Native.opener_asked(mut room) }
+    if n == 0 { return false }
+    let parts: Vec<str> = std.text.from_utf8_lossy(std.buf.slice(raw, 0, n)).split("\n")
+    if parts.len() != 2 { return false }
+    let key = opener_key(parts[0])
+    find_openers(mut a, parts[0])
+    let _ = a.likes.insert(key.clone(), parts[1].clone())
+    // It may be one the system would not have thought of.
+    let known = false
+    if a.openers.get_view(key) is .Some(list) { for o in list { if o.id == parts[1] { known = true } } }
+    if !known {
+        let list = a.openers.get(key) ?? []
+        let name = leaf_of(parts[1])
+        list.push(Opener { id: parts[1].clone(), name: if name.ends_with(".app") { name[0..name.len() - 4].clone() } else { name }, icon: parts[1].clone() })
+        let _ = a.openers.insert(key, list)
+    }
+    true
+}

@@ -1,0 +1,199 @@
+/// The picture of what fills a folder: a box for each thing in it, as large as the space it takes.
+namespace vein
+
+const ROOM_PAD: f32 = 18.0
+const ROOM_LIST: f32 = 290.0
+/// What a name needs around it inside a box of the picture.
+const ROOM_HEAD: f32 = 22.0
+
+fn room_box(a: App, mut v: ui.View<Msg>, c: Paint) {
+    let s = a.space
+    let w = if a.w > 1240.0 { 1160.0 } else { a.w - 80.0 }
+    let h = if a.h > 860.0 { 780.0 } else { a.h - 80.0 }
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.35)) })
+    v.stack("roomveil", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        v.rect("veil", ui.Box { w: .Fill, h: .Fill, style: veil })
+        v.on_click(.Do(.Cancel))
+    }
+    let st = v.style(ui.Style { overlay: true, radius: 12.0, bg: .Some(c.raised), border_w: 1.0, border: .Some(c.line), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
+    v.col("room", ui.Box { w: .Fill, h: .Fill, pad: at((a.w - w) / 2.0, (a.h - h) / 2.0) }) { mut v =>
+        v.col("box", ui.Box { w: fixed(w), h: fixed(h), gap: 10.0, style: st, pad: ui.Insets.all(ROOM_PAD) }) { mut v =>
+            let inner = w - ROOM_PAD * 2.0
+            v.row("top", ui.Box { w: .Fill, h: fixed(26.0), align: .Center, gap: 4.0 }) { mut v =>
+                // A long way down shows where it began and the last few folders.
+                let n = s.trail.len()
+                for i in 0..n {
+                    if n > 5 && i > 0 && i + 3 < n { if i == 1 { line(mut v, "dots", "…", fixed(16.0), 18.0, 13.0, ui.FACE_REGULAR, c.faint) }; continue }
+                    if i > 0 { line(mut v, "a$i", "›", fixed(10.0), 20.0, 14.0, ui.FACE_REGULAR, c.faint) }
+                    let last = i + 1 == n
+                    let cs = v.style(ui.Style { overlay: true, radius: 6.0, hover_bg: if last { .None } else { .Some(c.hover) }, color: .Some(if last { c.text } else { c.soft }), font: ui.Font.sized(14.0, if last { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }) })
+                    v.row("c$i", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: cs, pad: sides(5.0) }) { mut v => v.text("t", cut_text(s.trail[i].name, 28), cs) }
+                    if !last { v.on_click(.Room(.Up(i))) }
+                }
+                v.space()
+                if s.total > 0 { let ds = ink(mut v, 12.0, ui.FACE_REGULAR, c.soft); v.text("disk", "${size_text(s.left)} free of ${size_text(s.total)}", ds) }
+            }
+            let wide = w > 720.0
+            let map_w = if wide { inner - ROOM_LIST - 14.0 } else { inner * 0.55 }
+            let map_h = h - ROOM_PAD * 2.0 - 26.0 - 20.0 - 34.0 - 30.0
+            v.row("mid", ui.Box { w: .Fill, h: fixed(map_h), gap: 14.0 }) { mut v =>
+                room_map(s, mut v, c, map_w, map_h)
+                room_list(s, mut v, c)
+            }
+            v.row("key", ui.Box { w: .Fill, h: fixed(20.0), align: .Center, gap: 6.0 }) { mut v =>
+                let (far, near) = room_tints(c)
+                key_mark(mut v, c, "kd", c.fill.with_alpha(far), "Folder")
+                key_mark(mut v, c, "kf", c.soft.with_alpha(near), "File")
+                key_mark(mut v, c, "km", c.raised, "Everything smaller")
+                line(mut v, "over", s.over, .Fill, 18.0, 12.0, ui.FACE_MEDIUM, c.text)
+            }
+            front_keys(mut v)
+            v.row("go", ui.Box { w: .Fill, h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                line(mut v, "said", room_words(s), .Fill, 18.0, 12.0, ui.FACE_REGULAR, c.soft)
+                big(mut v, c, "here", "Open this folder", false, .Room(.Here))
+                big(mut v, c, "yes", "Done", true, .Do(.Cancel))
+            }
+        }
+    }
+}
+
+fn room_words(s: Space) -> str {
+    let files = 0u64
+    let bytes = 0u64
+    for b in s.rows { files += b.count; bytes += b.bytes }
+    let n = "$files ${if files == 1 { "file" } else { "files" }}, ${size_text(bytes)}"
+    let out = if s.state == ROOM_LOOKING { "Looking… $n so far." } else if s.state == ROOM_TOO_MUCH { "$n. There is more than Vein can remember, so some is missing." } else { "$n." }
+    if s.unread > 0 && s.state != ROOM_LOOKING { "$out ${if s.unread == 1 { "1 folder" } else { "${s.unread} folders" }} could not be read." } else { out }
+}
+
+/// What the pointer is on, in words.
+fn bit_words(b: Bit, all: u64) -> str {
+    let name = if b.kind == .Rest { "${b.count} smaller ${if b.count == 1 { "file" } else { "files" }}" } else { b.name.clone() }
+    "$name: ${size_text(b.bytes)}, ${share_text(b.bytes, all)}"
+}
+fn share_text(part: u64, all: u64) -> str {
+    if all == 0 { return "0%" }
+    let p = part.to_f64() * 100.0 / all.to_f64()
+    if p < 1.0 && part > 0 { "less than 1%" } else { "${(p + 0.5).to_u64()}%" }
+}
+
+/// How strongly folders and files are tinted: as strong as words on them stay easy to read.
+fn room_tints(c: Paint) -> (f32, f32) { (tint_for(c, c.fill, 0.42), tint_for(c, c.soft, 0.22)) }
+fn tint_for(c: Paint, t: ui.Color, most: f32) -> f32 {
+    let x = most
+    let words = glow(c.text) + 0.05
+    while x > 0.06 {
+        let g = glow(c.card) + (glow(t) - glow(c.card)) * x + 0.05
+        if (if g > words { g / words } else { words / g }) >= 4.8 { break }
+        x -= 0.02
+    }
+    x
+}
+
+fn key_mark(mut v: ui.View<Msg>, c: Paint, key: str, color: ui.Color, name: str) {
+    let under = v.style(ui.Style { overlay: true, radius: 3.0, bg: .Some(c.card) })
+    v.stack(key, ui.Box { w: fixed(12.0), h: fixed(12.0), style: under }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, radius: 3.0, bg: .Some(color), border_w: 1.0, border: .Some(c.line) })
+        v.rect("m", ui.Box { w: fixed(12.0), h: fixed(12.0), style: st })
+    }
+    let ks = ink(mut v, 11.5, ui.FACE_REGULAR, c.soft)
+    v.text("${key}t", name, ks)
+    v.spacer("${key}s", fixed(8.0), .Fill)
+}
+
+fn room_map(s: Space, mut v: ui.View<Msg>, c: Paint, w: f32, h: f32) {
+    let ground = v.style(ui.Style { overlay: true, radius: 8.0, bg: .Some(c.card), clip_children: true })
+    v.stack("map", ui.Box { w: fixed(w), h: fixed(h), style: ground }) { mut v =>
+        let sizes: Vec<u64> = []
+        let all = 0u64
+        for b in s.rows { sizes.push(b.bytes); all += b.bytes }
+        if all == 0 {
+            v.row("none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => let ns = ink(mut v, 13.0, ui.FACE_REGULAR, c.soft); v.text("t", if s.state == ROOM_LOOKING { "Looking…" } else { "Nothing in here takes up space." }, ns) }
+        }
+        let (far, near) = room_tints(c)
+        let boxes = tiles(sizes, ui.Rect { x: 0.0, y: 0.0, w, h })
+        for i in 0..boxes.len() {
+            let b = s.rows[i]
+            // A hair of ground between two boxes keeps them apart.
+            let r = ui.Rect { x: boxes[i].x + 1.0, y: boxes[i].y + 1.0, w: boxes[i].w - 2.0, h: boxes[i].h - 2.0 }
+            if r.w < 2.0 || r.h < 2.0 { continue }
+            let nest = b.kind == .Folder && r.w > 120.0 && r.h > 76.0 && i < s.below.len() && s.below[i].len() > 1
+            // What is inside is laid over the folder, so each gets half of the tint.
+            let tint = match b.kind { .Folder => c.fill.with_alpha(if nest { far * 0.5 } else { far }), .File => c.soft.with_alpha(near), .Rest => c.raised }
+            room_tile(mut v, c, "t$i", r, tint, if b.kind == .Rest { "${b.count} smaller" } else { b.name.clone() }, size_text(b.bytes), nest, press_of(b), bit_words(b, all), s.over)
+            if !nest { continue }
+            let under: Vec<u64> = []
+            let inside = 0u64
+            for x in s.below[i] { under.push(x.bytes); inside += x.bytes }
+            // What the short list leaves out keeps its room.
+            let cut = b.bytes > inside
+            if cut { under.push(b.bytes - inside) }
+            let sub = tiles(under, ui.Rect { x: r.x + 4.0, y: r.y + ROOM_HEAD, w: r.w - 8.0, h: r.h - ROOM_HEAD - 4.0 })
+            for j in 0..sub.len() {
+                let q = ui.Rect { x: sub[j].x + 1.0, y: sub[j].y + 1.0, w: sub[j].w - 2.0, h: sub[j].h - 2.0 }
+                if q.w < 3.0 || q.h < 3.0 { continue }
+                let rest = j >= s.below[i].len()
+                let d = if rest { Bit { kind: .Rest, id: 0, bytes: b.bytes - inside, count: 0, name: "" } } else { s.below[i][j].clone() }
+                let tint = match d.kind { .Folder => c.fill.with_alpha(far * 0.5), .File => c.soft.with_alpha(near * 0.5), .Rest => ui.Color.clear() }
+                let words = if d.kind == .Rest { "${b.name}, smaller things: ${size_text(d.bytes)}, ${share_text(d.bytes, all)}" } else { "${b.name} › ${bit_words(d, all)}" }
+                room_tile(mut v, c, "n$i-$j", q, tint, if d.kind == .Rest { "" } else { d.name.clone() }, size_text(d.bytes), false, press_of(b), words, s.over)
+            }
+        }
+    }
+}
+
+/// What a click on it does: a folder is gone into, a file is shown where it lies.
+fn press_of(b: Bit) -> Option<Stroll> {
+    match b.kind { .Folder => .Some(.Into { id: b.id, name: b.name.clone() }), .File => .Some(.Show(b.name.clone())), .Rest => .None }
+}
+
+fn room_tile(mut v: ui.View<Msg>, c: Paint, key: str, r: ui.Rect, tint: ui.Color, name: str, size: str, head: bool, press: Option<Stroll>, words: str, over: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: at(r.x, r.y) }) { mut v =>
+        let on = over == words
+        let st = v.style(ui.Style { overlay: true, radius: 4.0, bg: .Some(tint), border_w: if on { 1.5 } else { 1.0 }, border: .Some(if on { c.text } else { c.line }), clip_children: true })
+        v.col("b", ui.Box { w: fixed(r.w), h: fixed(r.h), style: st, pad: ui.Insets { left: 6.0, top: 3.0, right: 4.0, bottom: 2.0, specified: true } }) { mut v =>
+            if name != "" && r.w > 46.0 && r.h > 20.0 {
+                if head { line(mut v, "n", "$name  $size", .Fill, 17.0, 12.0, ui.FACE_MEDIUM, c.text) }
+                else {
+                    line(mut v, "n", name, .Fill, 16.0, 11.5, ui.FACE_MEDIUM, c.text)
+                    if r.h > 38.0 { line(mut v, "s", size, .Fill, 15.0, 11.0, ui.FACE_REGULAR, c.text) }
+                }
+            }
+        }
+        let tell: str = words.clone()
+        let go_to = press.clone()
+        v.on_input_masked(ui.InputMask.pointer()) { move e =>
+            match e.kind {
+                .Down { button, .. } => if button is .Left && go_to is .Some(p) { .Send(.Room(p.clone())) } else { .Pass }
+                .Move => if on { .Pass } else { .Send(.Room(.Over(tell.clone()))) }
+                .Leave => if on { .Send(.Room(.Over(""))) } else { .Pass }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// The same in a list, the largest first, for what is too small to read in the picture.
+fn room_list(s: Space, mut v: ui.View<Msg>, c: Paint) {
+    let all = 0u64
+    let top = 0u64
+    for b in s.rows { all += b.bytes; if b.bytes > top { top = b.bytes } }
+    v.scroll("rows", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v => for i in 0..s.rows.len() {
+        let b = s.rows[i]
+        let go_to = press_of(b)
+        let rs = v.style(ui.Style { overlay: true, radius: 6.0, hover_bg: if go_to is .Some(_) { .Some(c.hover) } else { .None } })
+        v.col("r$i", ui.Box { w: .Fill, h: fixed(36.0), gap: 3.0, style: rs, pad: ui.Insets { left: 7.0, top: 5.0, right: 7.0, bottom: 4.0, specified: true } }) { mut v =>
+            v.row("t", ui.Box { w: .Fill, h: fixed(18.0), align: .Center, gap: 7.0 }) { mut v =>
+                if b.kind == .Folder { glyph(mut v, "i", .Folder, 13.0, c.accent, false) }
+                else { let fs = v.style(ui.Style { overlay: true, radius: 2.0, border_w: 1.0, border: .Some(c.faint) }); v.row("i", ui.Box { w: fixed(13.0), h: fixed(13.0), align: .Center, justify: .Center }) { mut v => v.rect("p", ui.Box { w: fixed(9.0), h: fixed(12.0), style: fs }) } }
+                line(mut v, "n", if b.kind == .Rest { "${b.count} smaller" } else { b.name.clone() }, .Fill, 17.0, 12.5, ui.FACE_REGULAR, if b.kind == .Rest { c.soft } else { c.text })
+                let ss = ink(mut v, 12.0, ui.FACE_REGULAR, c.soft)
+                v.text("s", size_text(b.bytes), ss)
+            }
+            let share = if top == 0 { 0.0 } else { (b.bytes.to_f64() / top.to_f64()).to_f32() }
+            let bs = v.style(ui.Style { overlay: true, radius: 2.0, bg: .Some(if b.kind == .Folder { c.fill } else { c.faint }) })
+            v.rect("bar", ui.Box { w: fixed(2.0 + share * (ROOM_LIST - 40.0)), h: fixed(4.0), style: bs })
+        }
+        if go_to is .Some(p) { v.on_click(.Room(p.clone())) }
+    } }
+}

@@ -1,0 +1,300 @@
+/// Talking to Vein. `hear.blood` turns the microphone into words. Here they go one of two ways, and never both:
+///
+/// Dictation, by the shortcut or the small microphone of a page: words are typed where the cursor is. They are only
+/// ever text. Nothing said there is an order, and nothing presses Enter.
+/// An order, by the microphone in the top bar: `speech.blood` knows what the words mean. The shortcut does this too
+/// where there is nothing to type into, such as a folder.
+namespace vein
+
+/// Where words go: an order for Vein, a text box of Vein's own, the quick search bar, or a page.
+@derive(Copy, Eq, Show)
+pub enum Into { Order, Own, Bar, Page }
+
+pub struct Voice {
+    /// Listening, or still putting away what was heard.
+    pub on: bool = false
+    pub into: Into = .Order
+    pub ear: Hearing = Hearing {}
+    pub fit: Fit = .Text
+    /// The last thing heard, for whoever asks what Vein understood.
+    pub last: str = ""
+    /// The question to a page where its cursor is, or 0, and the pane it was put to.
+    pub asked: u64 = 0
+    pub pane: u64 = 0
+    /// Vein's own box that had the cursor.
+    pub box: ui.Id = ui.key("")
+    /// Words on their way into a page. The page is asked again where its cursor is before each of them goes in.
+    pub going: str = ""
+    pub sure: u64 = 0
+    pub sure_at: u64 = 0
+    pub typed: bool = false
+    /// The download of the speech model, with the same numbers as the others.
+    pub fetch: i32 = 0
+    pub done: u64 = 0
+    pub total: u64 = 0
+}
+
+/// What is shown while Vein listens.
+pub fn Voice.words(v: Voice) -> str {
+    let s = "${"${v.going} ${v.ear.said}".trim()} ${v.ear.live}".trim()
+    if s != "" { s } else if v.into is .Order { "Listening…" } else { "Listening, and typing…" }
+}
+
+pub fn near_of(a: App) -> Near {
+    let near = Near {}
+    if a.pane_ix(a.focus()) is .Some(k) {
+        near.web = a.panes[k].kind is .Web || a.panes[k].kind is .Edit
+        if a.panes[k].kind is .Folder { for i in a.panes[k].order { near.names.push(a.panes[k].entries[i].name.clone()) } }
+    }
+    for p in a.places { if p.kind != "drive" && p.kind != "trash" && !p.path.starts_with("shell:") { near.places.push(p.name.clone()) } }
+    near
+}
+
+/// Names the ear should expect. File names count without their endings, and only a few of them.
+priv fn expected(near: Near) -> str {
+    let out = SITE_NAMES.clone()
+    for n in near.places { out.push(" $n") }
+    for i in 0..near.names.len() { if i < 40 { let e = ext_of(near.names[i]); let n = near.names[i]; let s: str = if e != "" && n.len() > e.len() + 1 { n[0..n.len() - e.len() - 1].clone() } else { n.clone() }; if s.len() < 40 { out.push(" ${s.replace("_", " ").replace("-", " ")}") } } }
+    out
+}
+
+/// Where the cursor is in the page: through frames of the same site and parts that hide their insides.
+/// A password box says so, and gets nothing typed into it. Vein's editor answers for what the page itself cannot
+/// show, such as the text in a cell, and at the FIRST question opens the box that is picked on a slide.
+const CURSOR_JS: str = "(()=>{const V=document.getElementById('v-in');if(V){V.dataset.first=FIRST;V.dispatchEvent(new Event('cursor'))}let own={},e=document.activeElement,d=document;for(let i=0;i<20&&e;i++){if(e.shadowRoot&&e.shadowRoot.activeElement)e=e.shadowRoot.activeElement;else if(e.tagName==='IFRAME'){let x=null;try{x=e.contentDocument}catch(_){}if(!x||!x.activeElement)break;d=x;e=x.activeElement}else break}if(!e)return '{}';if(V&&V.dataset.cursor)try{own=JSON.parse(V.dataset.cursor)}catch(_){}const t=(e.type||'').toLowerCase(),box=e.tagName==='INPUT'&&/^(text|search|email|url|tel|number|)$/.test(t)||e.tagName==='TEXTAREA',rich=e.isContentEditable||d.designMode==='on';let before='';try{if(box)before=e.value.slice(0,e.selectionStart).slice(-1);else if(rich){const s=d.getSelection();if(s.rangeCount&&s.anchorNode.nodeType===3)before=s.anchorNode.data.slice(0,s.anchorOffset).slice(-1)}}catch(_){}const f=e.form,name=[e.name,e.id,e.placeholder,e.getAttribute('aria-label'),e.getAttribute('role'),f&&f.getAttribute('role')].join(' ');const search=box&&(t==='search'||/search|query|^q\\b/i.test(name)||e.getAttribute('role')==='combobox');return JSON.stringify({edit:!!((box||rich)&&!e.readOnly&&!e.disabled),line:e.tagName==='INPUT',search:!!search,before,secret:t==='password',...own})})()"
+
+fn cursor_js(first: bool) -> str { CURSOR_JS.replace("FIRST", if first { "'1'" } else { "''" }) }
+
+/// What a page says of its cursor. `Locked` is a file that is only looked at.
+@derive(Eq, Show)
+pub enum Cursor { Box { fit: Fit, before: str }, Secret, Locked, Gone }
+
+pub fn cursor_in(value: str) -> Cursor {
+    let v = (try std.json.Value.parse(value)).ok() ?? .Null
+    if flag_at(v, "locked") { .Locked }
+    else if flag_at(v, "secret") { .Secret }
+    else if flag_at(v, "edit") { .Box { fit: if flag_at(v, "search") { .Name } else if flag_at(v, "line") { .Line } else { .Text }, before: text_at(v, "before") } }
+    else { .Gone }
+}
+
+/// The page answered before words go in: what to type, or "" when the cursor is no longer in a text box. Then
+/// Vein stops listening, and says which words were left out; near a password box it does not even do that.
+pub fn words_for(mut a: App, c: Cursor) -> str {
+    let words = "${a.voice.going} ${a.voice.ear.said}".trim()
+    a.voice.sure = 0
+    match c {
+        .Box { fit, before } => {
+            a.voice.last = a.voice.going.clone()
+            a.voice.typed = true
+            return as_typed(std.mem.replace(mut a.voice.going, ""), before, fit)
+        }
+        .Secret => a.note = NO_SECRETS
+        .Locked => a.note = LOCKED
+        .Gone => a.note = left_out(words)
+    }
+    a.voice.on = false
+    a.voice.going = ""
+    a.voice.ear.said = ""
+    a.voice.ear.live = ""
+    ""
+}
+
+const NO_SECRETS: str = "Passwords are not typed by voice."
+const LOCKED: str = "You are only looking at this file. Choose the pencil, then dictate."
+const NO_BOX: str = "Click where the words should go, then dictate. To tell Vein what to do, press the microphone at the top."
+
+priv fn left_out(words: str) -> str { if words == "" { "Vein stopped listening: the cursor left the text box." } else { "Not typed, because the cursor left the text box: “$words”" } }
+
+/// The text box of Vein's own that has the cursor.
+priv fn own_box(a: App, focus: ui.Id) -> bool {
+    if a.find.open { return focus == ui.key("root").child("find").child("box").child("query") }
+    (a.ask is .Rename | .Many | .NewFolder | .NewFile | .Group | .Filter | .Path | .Heard) && focus == ask_id(a.ask, a.focus())
+}
+
+/// The button (`here` false) or the shortcut (`here` true) was pressed.
+pub fn talk(mut a: App, here: bool, focus: ui.Id, now: u64) needs { Ear, Native } {
+    if here && a.voice.ear.held && Ear.key() == 1 { return }
+    if a.voice.on { a.voice.ear.held = here; hear_finish(mut a.voice.ear); return }
+    if Ear.state() == EAR_NO_MODEL {
+        let done = 0u64
+        let total = 0u64
+        a.voice.fetch = Ear.fetch_state(mut done, mut total)
+        a.voice.done = done
+        a.voice.total = total
+        a.ask = .Ear
+        return
+    }
+    let near = near_of(a)
+    let into: Into = if !here { .Order } else if a.quick.open { .Bar } else if own_box(a, focus) { .Own } else if !a.find.open && a.ask is .None && a.pane_ix(a.focus()) is .Some(k) && (near.web || a.panes[k].desk != 0) { .Page } else { .Order }
+    let last = a.voice.last.clone()
+    a.voice = Voice { into, last, pane: a.focus(), box: focus, fit: if into is .Page { .Text } else { .Name } }
+    let why = hear_start(mut a.voice.ear, expected(near), here, now)
+    if why != "" { a.note = why; return }
+    a.voice.on = true
+    a.voice.ear.long = into is .Page
+    a.note = ""
+    a.menu.open = false
+    if into is .Page {
+        a.voice.asked = PAGE_ASKS + now / 1000000 % 90000000
+        ask_page(page_under(a), a.voice.asked, cursor_js(true))
+    }
+}
+
+/// Stops at once. What was heard and not typed yet is gone.
+pub fn hush(mut a: App) needs { Ear } {
+    hear_forget(mut a.voice.ear)
+    a.voice.on = false
+    a.voice.asked = 0
+    a.voice.sure = 0
+    a.voice.going = ""
+}
+
+/// The page the words go to: the pane's own, or the editor in it.
+priv fn page_under(a: App) -> u64 { if a.pane_ix(a.voice.pane) is .Some(k) { a.panes[k].guest() } else { a.voice.pane } }
+
+/// Numbers of its own, away from those agents' questions get.
+pub const PAGE_ASKS: u64 = 900000000
+
+/// What one turn of the loop has to pass on to the window.
+pub enum Say { Type(str), Do(Msg) }
+
+/// Follows the microphone. True when the window should be drawn again; `out` is what to do then.
+pub fn voice_step(mut a: App, focus: ui.Id, now: u64, mut out: Vec<Say>) -> bool needs { Ear, Native, std.sys.Fs, std.sys.Clock, Arrivals } {
+    if !a.voice.on { return fetch_step(mut a) }
+    let changed = hear_turn(mut a.voice.ear, now)
+    if a.voice.asked != 0 {
+        let c: Option<Cursor> = answer_to(mut a, a.voice.asked, now - a.voice.ear.began)
+        if c is .Some(c) {
+            a.voice.asked = 0
+            let no = match c {
+                .Box { fit, before: _ } => { a.voice.fit = fit; if fit is .Name { a.voice.ear.long = false }; "" }
+                .Secret => NO_SECRETS
+                .Locked => LOCKED
+                .Gone => NO_BOX
+            }
+            if no != "" { hush(mut a); a.note = no }
+            if !a.voice.on { return true }
+            changed = true
+        }
+    }
+    if a.voice.sure != 0 {
+        let c: Option<Cursor> = answer_to(mut a, a.voice.sure, now - a.voice.sure_at)
+        if c is .Some(c) {
+            let t = words_for(mut a, c)
+            if !a.voice.on { hear_forget(mut a.voice.ear); return true }
+            if t != "" { send_page(page_under(a), 0, "Input.insertText", "{\"text\":${quoted(t)}}") }
+            changed = true
+        }
+    }
+    if a.voice.into is .Bar && !a.quick.open { hush(mut a); return true }
+    if a.voice.into is .Own && (focus != a.voice.box || !own_box(a, focus)) {
+        a.voice.going = ""
+        let _ = words_for(mut a, .Gone)
+        hear_forget(mut a.voice.ear)
+        return true
+    }
+    if !(a.voice.into is .Order) && a.voice.asked == 0 && a.voice.sure == 0 && a.voice.ear.said != "" { put_words(mut a, now, mut out); changed = true }
+    // Words may still wait for a page's answer after the microphone is closed.
+    if a.voice.ear.on || a.voice.asked != 0 || a.voice.sure != 0 { return changed }
+    a.voice.on = false
+    if a.voice.into is .Order && a.voice.ear.said != "" {
+        a.voice.last = a.voice.ear.said.clone()
+        obey(mut a, a.voice.last.clone(), false, mut out)
+    } else if a.voice.ear.trouble != "" { a.note = a.voice.ear.trouble.clone() }
+    else if !a.voice.typed { a.note = "Vein heard nothing." }
+    true
+}
+
+/// What the page said of its cursor, once it did. A page that says nothing for a while has none.
+priv fn answer_to(mut a: App, number: u64, waited: u64) -> Option<Cursor> {
+    if a.answers.contains(number) { return .Some(cursor_in(page_value(a.answers.remove(number) ?? ""))) }
+    if waited > 1500000000 { .Some(.Gone) } else { .None }
+}
+
+pub fn with_ending(name: str, old: str) -> str {
+    let e = ext_of(old)
+    if e == "" || ext_of(name) != "" { name.clone() } else { "$name.${old[old.len() - e.len()..]}" }
+}
+
+/// Hands what was said to the box that has the cursor.
+priv fn put_words(mut a: App, now: u64, mut out: Vec<Say>) needs { Native } {
+    let said = hear_take(mut a.voice.ear)
+    if a.voice.into is .Page {
+        a.voice.going = said
+        a.voice.sure = PAGE_ASKS + now / 1000000 % 90000000
+        a.voice.sure_at = now
+        ask_page(page_under(a), a.voice.sure, cursor_js(false))
+        return
+    }
+    // A name nobody has touched yet makes way for the new one, and a file keeps its ending.
+    let fresh = a.voice.into is .Own && !a.find.open && a.draft == a.drafted && a.draft != ""
+    let t = as_typed(said, if fresh { "" } else { last_char(if a.voice.into is .Bar { a.quick.query } else if a.find.open { a.find.query } else { a.draft }) }, a.voice.fit)
+    a.voice.last = said
+    a.voice.typed = true
+    if t == "" { return }
+    if fresh { out.push(.Do(.Draft(if a.ask is .Rename { with_ending(t, a.draft) } else { t.clone() }))) } else { out.push(.Type(t.clone())) }
+}
+
+pub fn last_char(s: str) -> str { if s == "" { "" } else { s[s.prev_grapheme(s.len())..].clone() } }
+
+/// Does what was said. `again` after the person put unclear words right: what is still unclear is looked for here.
+pub fn obey(mut a: App, text: str, again: bool, mut out: Vec<Say>) needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    let (said, tab) = new_tab_first(text)
+    let near = near_of(a)
+    let m = understand(said, near)
+    let id = a.focus()
+    let .Some(k) = a.pane_ix(id) else { return }
+    if !(m is .Nothing | .Do(_)) { a.find.open = false; if !(m is .Unclear(_)) { a.ask = .None } }
+    match m {
+        .Nothing => {}
+        .Web(q) => { visit(mut a, web_search(q), tab); a.note = "Searched the web for “$q”." }
+        .Page { url, said: note } => { visit(mut a, url, tab); a.note = note.clone() }
+        .Files { query, want, when, place, bare: _ } => {
+            let root = if near.web { "" } else { folder_of(a.panes[k]) }
+            for p in a.places { if p.name == place || (root == "" && p.kind == "house") { root = p.path.clone(); if p.name == place { break } } }
+            out.push(.Do(.Do(.Find)))
+            out.push(.Do(.Spoken { query: query.clone(), want: want.clone(), when: when.clone(), root }))
+        }
+        .Enter(name) => {
+            let ix = 0u64
+            for i in 0..a.panes[k].order.len() { if a.panes[k].entries[a.panes[k].order[i]].name == name { ix = i } }
+            out.push(.Do(.Pick { pane: id, ix, add: false, range: false, twice: false, x: 0.0, y: 0.0 }))
+            out.push(.Do(.DragOff))
+            out.push(.Do(.Do(.Open)))
+        }
+        .Place(name) => for p in a.places { if p.name == name { let path = p.path.clone(); if tab || near.web { start(mut a, path) } else { go(mut a, id, path) }; break } }
+        .Do(act) => out.push(.Do(.Do(act)))
+        .Scroll(n) => if near.web { ask_page(id, 0, "window.scrollBy({top:$n*innerHeight*0.85,behavior:'smooth'})") }
+            else { out.push(.Do(.Do(if n <= -100 { .Home } else if n >= 100 { .End } else if n < 0 { .PageUp } else { .PageDown }))) }
+        .Unclear(s) => if again { out.push(.Do(.Do(.Find))); out.push(.Do(.Spoken { query: s.clone(), want: "", when: "", root: "" })) }
+            else { a.draft = s.clone(); out.push(.Do(.Do(.Heard))) }
+    }
+}
+
+/// A page opens where a page is; beside files it gets a tab of its own.
+priv fn visit(mut a: App, url: str, tab: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let id = a.focus()
+    let .Some(k) = a.pane_ix(id) else { return }
+    if a.panes[k].kind is .Web && !tab { go(mut a, id, url); return }
+    // The folder goes first in the history, so Back leads out of the web again.
+    let dir = folder_of(a.panes[k])
+    start(mut a, dir)
+    let fresh = a.focus()
+    go(mut a, fresh, url)
+}
+
+/// Keeps the box with the download up to date.
+priv fn fetch_step(mut a: App) -> bool needs { Ear } {
+    if a.voice.fetch != FETCH_RUNNING && !(a.ask is .Ear) { return false }
+    let done = 0u64
+    let total = 0u64
+    let st = Ear.fetch_state(mut done, mut total)
+    let changed = st != a.voice.fetch || done / 300000 != a.voice.done / 300000
+    let arrived = st == FETCH_DONE && a.voice.fetch != FETCH_DONE
+    a.voice.fetch = st
+    a.voice.done = done
+    a.voice.total = total
+    // The microphone waits for a press of its own: the person may have turned to something else meanwhile.
+    if arrived { if a.ask is .Ear { a.ask = .None }; a.note = "Vein can hear you now. Press the microphone and talk, or hold ${key_name("Ctrl Shift Space")}." }
+    changed
+}

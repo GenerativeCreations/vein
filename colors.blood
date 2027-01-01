@@ -1,0 +1,255 @@
+/// The colors a person gives Vein: four for the dark look and four for the light one. Every other color
+/// of the window follows from those four, and words stay readable whatever is picked.
+namespace vein
+
+/// What is behind everything, the panels on it, words, and what stands out.
+@derive(Copy, Eq, Show)
+pub struct Tints { pub back: u32, pub card: u32, pub text: u32, pub accent: u32 }
+
+pub const PLAIN_DARK: Tints = Tints { back: 0x121317, card: 0x1A1B20, text: 0xE9EAEE, accent: 0xE5566B }
+pub const PLAIN_LIGHT: Tints = Tints { back: 0xECEDF0, card: 0xFFFFFF, text: 0x1B1C20, accent: 0xC8324A }
+
+pub struct Theme { pub name: str, pub dark: Tints, pub light: Tints }
+
+/// Ready-made ones to start from. The first is Vein as it comes.
+pub fn themes() -> Vec<Theme> {
+    [
+        Theme { name: "Vein", dark: PLAIN_DARK, light: PLAIN_LIGHT }
+        Theme { name: "Ocean", dark: Tints { back: 0x0B1620, card: 0x11202D, text: 0xE3EDF5, accent: 0x3FA7E0 }, light: Tints { back: 0xE4EDF3, card: 0xFBFDFF, text: 0x14242F, accent: 0x1470A8 } }
+        Theme { name: "Forest", dark: Tints { back: 0x0F1713, card: 0x16211B, text: 0xE4EDE6, accent: 0x5DB67C }, light: Tints { back: 0xE6EDE6, card: 0xFBFDF9, text: 0x18241C, accent: 0x2C7A4B } }
+        Theme { name: "Ember", dark: Tints { back: 0x1A120D, card: 0x241A13, text: 0xF3E9DF, accent: 0xEE8A3C }, light: Tints { back: 0xF3E9DD, card: 0xFFFBF4, text: 0x2B1E13, accent: 0xB4540A } }
+        Theme { name: "Violet", dark: Tints { back: 0x14111D, card: 0x1D192A, text: 0xECE8F6, accent: 0xA783F0 }, light: Tints { back: 0xEBE7F4, card: 0xFEFCFF, text: 0x211A30, accent: 0x6E45C4 } }
+        Theme { name: "Graphite", dark: Tints { back: 0x141414, card: 0x1E1E1E, text: 0xEAEAEA, accent: 0xB5B5B5 }, light: Tints { back: 0xE8E8E8, card: 0xFFFFFF, text: 0x1C1C1C, accent: 0x555555 } }
+        Theme { name: "Sepia", dark: Tints { back: 0x1C1813, card: 0x272119, text: 0xEADFC8, accent: 0xD0A050 }, light: Tints { back: 0xE9DFC9, card: 0xF8F1E0, text: 0x3A2E1E, accent: 0x8C5A1C } }
+        Theme { name: "Contrast", dark: Tints { back: 0x000000, card: 0x000000, text: 0xFFFFFF, accent: 0xFFD400 }, light: Tints { back: 0xFFFFFF, card: 0xFFFFFF, text: 0x000000, accent: 0x0037C8 } }
+    ]
+}
+
+// ---- working with colors, as 0xRRGGBB
+
+fn channel(c: u32, at: u32) -> f32 { ((c >> at) & 255).to_f32() / 255.0 }
+fn unit(x: f32) -> f32 { if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+fn whole_of(r: f32, g: f32, b: f32) -> u32 {
+    let out = 0u32
+    for x in [r, g, b] { let v = unit(x); out = out * 256 + (v * 255.0 + 0.5).to_u32() }
+    out
+}
+
+/// `a` with a share of `b` in it.
+pub fn mixed(a: u32, b: u32, share: f32) -> u32 {
+    whole_of(channel(a, 16) + (channel(b, 16) - channel(a, 16)) * share, channel(a, 8) + (channel(b, 8) - channel(a, 8)) * share, channel(a, 0) + (channel(b, 0) - channel(a, 0)) * share)
+}
+
+fn glow(c: ui.Color) -> f32 { c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722 }
+/// How bright a color looks, 0 to 1.
+pub fn brightness(c: u32) -> f32 { glow(rgb(c)) }
+/// How well one is read on the other, 1 to 21. Small words need 4.5.
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let x = brightness(a)
+    let y = brightness(b)
+    if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) }
+}
+
+/// The color, or the nearest one on the way to `to` that is read well enough on every ground.
+pub fn readable(c: u32, to: u32, grounds: Vec<u32>, least: f32) -> u32 {
+    for i in 0..21u64 {
+        let try_it = mixed(c, to, i.to_f32() / 20.0)
+        let good = true
+        for g in grounds { if contrast(try_it, g) < least { good = false } }
+        if good { return try_it }
+    }
+    to
+}
+
+/// Hue, strength and brightness, each 0 to 1.
+@derive(Copy, Eq)
+pub struct Mixer { pub hue: f32 = 0.0, pub strength: f32 = 0.0, pub bright: f32 = 0.0 }
+
+pub fn mixer_of(c: u32) -> Mixer {
+    let r = channel(c, 16)
+    let g = channel(c, 8)
+    let b = channel(c, 0)
+    let top = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+    let low = if r < g { if r < b { r } else { b } } else if g < b { g } else { b }
+    let d = top - low
+    if d <= 0.0 { return Mixer { bright: top } }
+    let h = if top == r { (g - b) / d } else if top == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    Mixer { hue: (if h < 0.0 { h + 6.0 } else { h }) / 6.0, strength: d / top, bright: top }
+}
+
+pub fn Mixer.color(m: Mixer) -> u32 {
+    let h = (if m.hue >= 1.0 { 0.0 } else { m.hue }) * 6.0
+    let i = h.to_u32()
+    let f = h - i.to_f32()
+    let v = m.bright
+    let p = v * (1.0 - m.strength)
+    let q = v * (1.0 - m.strength * f)
+    let t = v * (1.0 - m.strength * (1.0 - f))
+    match i { 0 => whole_of(v, t, p), 1 => whole_of(q, v, p), 2 => whole_of(p, v, t), 3 => whole_of(p, q, v), 4 => whole_of(t, p, v), _ => whole_of(v, p, q) }
+}
+
+/// `#1A2B3C`, with or without the sign, or the short `#1AC`.
+pub fn read_color(text: str) -> Option<u32> {
+    let s = text.trim().lower()
+    if s.starts_with("#") { s = s[1..].clone() }
+    if s.len() != 6 && s.len() != 3 { return .None }
+    let out = 0u32
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let n: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { return .None }
+        out = if s.len() == 3 { out * 256 + n * 17 } else { out * 16 + n }
+    }
+    .Some(out)
+}
+
+pub fn color_text(c: u32) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = "#"
+    for i in 0..6u32 { let d = ((c >> (20 - i * 4)) & 15).to_u64(); out.push(hex[d..d + 1]) }
+    out
+}
+
+// ---- the whole window from four colors
+
+const WHITE: u32 = 0xFFFFFF
+const BLACK: u32 = 0x000000
+
+/// The four as they can be used. A panel of a middling grey would leave no color for words, so it moves to its side.
+pub fn settled(t: Tints) -> Tints {
+    let light = brightness(t.card) > 0.179
+    let words = if light { BLACK } else { WHITE }
+    let card = readable(t.card, if light { WHITE } else { BLACK }, [words], 8.0)
+    let text = readable(t.text, words, [card], 7.0)
+    Tints { back: readable(t.back, card, [text], 6.5), card, text, accent: t.accent }
+}
+
+/// What had to give, in words, or "".
+pub fn settled_note(t: Tints) -> str {
+    let s = settled(t)
+    if s.card != t.card { "Words would be hard to read on that panel, so Vein uses ${color_text(s.card)}." }
+    else if s.text != t.text { "Those words would be hard to read, so Vein uses ${color_text(s.text)}." }
+    else if s.back != t.back { "Words would be hard to read on that background, so Vein uses ${color_text(s.back)}." }
+    else { "" }
+}
+
+/// Every color of the window, as numbers.
+@derive(Copy)
+struct Shades { t: Tints, raised: u32, line: u32, soft: u32, faint: u32, accent: u32, on_accent: u32, picked: f32, light: bool }
+
+fn shades_of(given: Tints) -> Shades {
+    let t = settled(given)
+    let light = brightness(t.card) > 0.179
+    let raised = mixed(t.card, t.text, 0.055)
+    let grounds: Vec<u32> = [t.card, raised, t.back]
+    let soft = readable(mixed(t.text, t.card, 0.3), t.text, grounds, 5.0)
+    // A picked row is the accent laid thinly over the panel: as thin as it takes to read what is on it.
+    let picked: f32 = if light { 0.14 } else { 0.12 }
+    let under = brightness(t.card)
+    while picked > 0.03 {
+        let ground = under + (brightness(t.accent) - under) * picked + 0.05
+        let words = brightness(soft) + 0.05
+        if (if light { ground / words } else { words / ground }) >= 4.5 { break }
+        picked -= 0.01
+    }
+    Shades {
+        t, raised, line: mixed(t.card, t.text, 0.14), soft, faint: readable(mixed(t.text, t.card, 0.42), t.text, grounds, 4.5)
+        accent: readable(t.accent, t.text, grounds, 4.5), on_accent: if contrast(WHITE, t.accent) >= 4.5 || contrast(WHITE, t.accent) >= contrast(BLACK, t.accent) { WHITE } else { BLACK }, picked, light
+    }
+}
+
+pub fn paint_from(t: Tints) -> Paint {
+    let s = shades_of(t)
+    Paint {
+        back: rgb(s.t.back), card: rgb(s.t.card), raised: rgb(s.raised), line: rgb(s.line), text: rgb(s.t.text), soft: rgb(s.soft), faint: rgb(s.faint)
+        accent: rgb(s.accent), hover: ui.Color.from_rgb(if s.light { BLACK } else { WHITE }, if s.light { 0.05 } else { 0.055 }), picked: ui.Color.from_rgb(s.t.accent, s.picked)
+        on_accent: rgb(s.on_accent), fill: rgb(s.t.accent), light: s.light, own: s.t.card
+    }
+}
+
+/// The colors now in use.
+pub fn App.tints(a: App) -> Tints { if a.light { a.light_tints } else { a.dark_tints } }
+pub fn App.own_tints(a: App) -> bool { a.tints() != (if a.light { PLAIN_LIGHT } else { PLAIN_DARK }) }
+pub fn App.paint(a: App) -> Paint { if a.own_tints() { paint_from(a.tints()) } else { paint_of(a.light) } }
+
+/// What the editor's page is told about the look, to go inside an object.
+pub fn App.page_look(a: App) -> str {
+    if !a.own_tints() { return "\"light\":${a.light},\"paint\":{}" }
+    let s = shades_of(a.tints())
+    let out = ""
+    for (name, c) in [("back", s.t.back), ("card", s.t.card), ("raised", s.raised), ("line", s.line), ("text", s.t.text), ("soft", s.soft), ("faint", s.faint), ("accent", s.accent), ("fill", s.t.accent), ("on-fill", s.on_accent)] {
+        if out != "" { out.push(",") }
+        out.push("${quoted(name)}:${quoted(color_text(c))}")
+    }
+    "\"light\":${s.light},\"paint\":{$out,\"picked\":${quoted("${color_text(s.t.accent)}24")}}"
+}
+
+// ---- the box
+
+/// The box where colors are picked: which of the four, its mixer, how things were before, and the rail being dragged.
+@derive(Copy)
+pub struct Palette { pub slot: u64 = 3, pub mix: Mixer = Mixer {}, pub dark: Tints = PLAIN_DARK, pub light: Tints = PLAIN_LIGHT, pub was_light: bool = false, pub held: u64 = 0, pub open: bool = false }
+
+@derive(Copy, Eq)
+pub enum Dab { Theme(u64), Slot(u64), Hue(f32), Strength(f32), Bright(f32), LetGo }
+
+pub const SLOTS: Vec<str> = ["Background", "Panels", "Words", "Accent"]
+
+pub fn Tints.at(t: Tints, slot: u64) -> u32 { match slot { 0 => t.back, 1 => t.card, 2 => t.text, _ => t.accent } }
+fn Tints.with(t: Tints, slot: u64, c: u32) -> Tints {
+    match slot { 0 => Tints { back: c, ..t }, 1 => Tints { card: c, ..t }, 2 => Tints { text: c, ..t }, _ => Tints { accent: c, ..t } }
+}
+
+pub fn open_palette(mut a: App) {
+    if a.palette.open { return }
+    a.palette = Palette { open: true, slot: 3, dark: a.dark_tints, light: a.light_tints, was_light: a.light }
+    a.ask = .Colors
+    a.menu.open = false
+    a.note = ""
+    take_slot(mut a)
+}
+
+/// The mixer and the text box go along with what is being changed.
+pub fn take_slot(mut a: App) {
+    let c = a.tints().at(a.palette.slot)
+    a.palette.mix = mixer_of(c)
+    // The text belongs to whichever box is open, and that can be another one.
+    if a.ask is .Colors { a.draft = color_text(c) }
+}
+
+pub fn set_tints(mut a: App, t: Tints) { if a.light { a.light_tints = t } else { a.dark_tints = t } }
+
+fn put_color(mut a: App, c: u32) { let t = a.tints().with(a.palette.slot, c); set_tints(mut a, t) }
+
+pub fn dab(mut a: App, d: Dab) {
+    if !(a.ask is .Colors) && !(d is .Theme(_)) { return }
+    let m = a.palette.mix
+    match d {
+        .Theme(i) => { let all = themes(); if i < all.len() { a.dark_tints = all[i].dark; a.light_tints = all[i].light; take_slot(mut a) }; return }
+        .Slot(i) => { a.palette.slot = if i > 3 { 3 } else { i }; take_slot(mut a); return }
+        .LetGo => { a.palette.held = 0; return }
+        .Hue(x) => { a.palette.mix = Mixer { hue: unit(x), ..m }; a.palette.held = 1 }
+        .Strength(x) => { a.palette.mix = Mixer { strength: unit(x), ..m }; a.palette.held = 2 }
+        .Bright(x) => { a.palette.mix = Mixer { bright: unit(x), ..m }; a.palette.held = 3 }
+    }
+    let c = a.palette.mix.color()
+    put_color(mut a, c)
+    a.draft = color_text(c)
+}
+
+/// A color typed in. Half of one changes nothing yet.
+pub fn type_color(mut a: App, text: str) {
+    if read_color(text) is .Some(c) { put_color(mut a, c); a.palette.mix = mixer_of(c) }
+}
+
+pub fn undo_palette(mut a: App) { a.palette.open = false; a.dark_tints = a.palette.dark; a.light_tints = a.palette.light; a.light = a.palette.was_light }
+
+// ---- kept in the settings file
+
+pub fn tints_text(t: Tints) -> str { "${color_text(t.back)} ${color_text(t.card)} ${color_text(t.text)} ${color_text(t.accent)}" }
+pub fn read_tints(text: str, plain: Tints) -> Tints {
+    let w: Vec<str> = text.trim().split(" ")
+    if w.len() != 4 { return plain }
+    let t = plain
+    for i in 0..4u64 { if read_color(w[i]) is .Some(c) { t = t.with(i, c) } else { return plain } }
+    t
+}

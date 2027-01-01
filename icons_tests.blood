@@ -1,0 +1,35 @@
+namespace vein
+
+test "programs and folders have icons of their own, documents do not" {
+    let app = Entry { name: "Cinema 4D.app", folder: false, hidden: false, kind: kind_of("Cinema 4D.app", false), modified: 7 }
+    let exe = Entry { name: "setup.exe", folder: false, hidden: false, kind: kind_of("setup.exe", false) }
+    let link = Entry { name: "Blender.lnk", folder: false, hidden: false, kind: kind_of("Blender.lnk", false) }
+    let dir = Entry { name: "Applications", folder: true, hidden: false, kind: .Folder }
+    let note = Entry { name: "note.txt", folder: false, hidden: false, kind: kind_of("note.txt", false) }
+    assert app.iconic() && exe.iconic() && link.iconic() && dir.iconic() && !note.iconic()
+    // The two sizes and the thumbnail are kept apart, and all go when the file changes.
+    let small = icon_key("/A/Cinema 4D.app", app, false)
+    assert small != icon_key("/A/Cinema 4D.app", app, true) && small != thumb_key("/A/Cinema 4D.app", app)
+    assert small.starts_with("/A/Cinema 4D.app|7")
+}
+
+test "a press in the folder beside a list picks it there, and the second press opens it" {
+    provide { std.sys.Host, Arrivals } {
+        let base = "/tmp/vein-icons-test"
+        for d in ["", "/in", "/in/deep"] { let _ = (try std.sys.Fs.create_dir("$base$d")).ok() }
+        for f in ["in/a.txt", "in/deep/b.txt"] { let _ = (try std.sys.Fs.write("$base/$f", std.bytes.of_str("hello"))).ok() }
+        let a = App { sort: LIKE_A_BOOK, w: 1400.0, h: 800.0 }
+        start(mut a, base)
+        begin(mut a)
+        let id = a.focus()
+        // Beside a plain list a folder opens as a panel; columns go into it.
+        if a.pane_ix(id) is .Some(i) { a.panes[i].in_cols = true }
+        let _ = on(mut a, .Column { pane: id, dir: "$base/in", name: "deep", folder: false }, ui.Cmds.new())
+        let .Some(k) = a.pane_ix(id) else { assert false; return }
+        assert a.panes[k].path() == "$base/in"
+        assert a.panes[k].picked.len() == 1 && a.panes[k].picked.contains("deep")
+        let _ = on(mut a, .On { pane: id, act: .Open }, ui.Cmds.new())
+        let .Some(z) = a.pane_ix(id) else { assert false; return }
+        assert a.panes[z].path() == "$base/in/deep"
+    }
+}

@@ -1,0 +1,207 @@
+/// Paths someone pasted instead of words to look for.
+namespace vein
+
+/// What was typed, when it is a path at all.
+@derive(Eq, Show)
+pub enum Way {
+    /// Words, a name, anything but a path.
+    None
+    /// A path in the spelling of this computer. It may still be missing.
+    Here(str)
+    /// A folder another computer in the network shares. Asking for it can take long, and tells that
+    /// computer who is asking, so nobody looks before the person says so.
+    Shared(str)
+    /// A path of the other kind of computer.
+    Other { windows: bool }
+}
+
+const OPENS: str = "\" ' ` “ ‘ < « ("
+const SHUTS: str = "\" ' ` ” ’ > » )"
+/// Top folders only a Mac or a Linux computer has.
+const MAC_TOPS: str = "Users Applications Volumes Library System private home opt usr etc var tmp mnt"
+
+/// The text without the quotes or backticks around it, and only its first line.
+pub fn bare(text: str) -> str {
+    let t: str = text.trim().split("\n")[0].trim()
+    for _ in 0..3u64 {
+        let was = t.clone()
+        let opens: Vec<str> = OPENS.split(" ")
+        let shuts: Vec<str> = SHUTS.split(" ")
+        for i in 0..opens.len() {
+            let open = opens[i].clone()
+            let shut = shuts[i].clone()
+            if !t.starts_with(open) || t.len() <= open.len() { continue }
+            let inner: str = t[open.len()..].clone()
+            let .Some(end) = (try inner.find(shut)).ok() else { continue }
+            // A full stop or comma after the quotes belongs to the sentence it was copied from.
+            let after = inner[end + shut.len()..].trim()
+            if after == "" || ".,;:".contains(after) { t = inner[0..end].trim() }
+        }
+        if t == was { break }
+    }
+    t
+}
+
+/// Turns `%20` and its like back into what they stand for.
+pub fn decoded(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex_of(b[i + 1]) is .Some(x) && hex_of(b[i + 2]) is .Some(y) { out.push(x * 16 + y); i += 3 } else { out.push(b[i]); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_of(c: u8) -> Option<u8> {
+    if is_digit(c) { .Some(c - '0') } else if lower(c) >= 'a' && lower(c) <= 'f' { .Some(lower(c) - 'a' + 10) } else { .None }
+}
+
+priv fn has_drive(t: str) -> bool {
+    if t.len() < 2 || t.byte(1) != ':' { return false }
+    let c = lower(t.byte(0))
+    c >= 'a' && c <= 'z' && (t.len() == 2 || t.byte(2) == '\\' || t.byte(2) == '/')
+}
+
+/// True for a folder that another computer shares.
+pub fn is_shared(path: str) -> bool { path.starts_with("\\\\") }
+
+/// Reads what was typed as a path. `windows` is the kind of computer Vein runs on.
+pub fn way_of(text: str, home: str, windows: bool) -> Way {
+    let t = bare(text)
+    if cut_text(t, 5).lower() == "file:" {
+        t = decoded(t[5..].clone())
+        if t.starts_with("//") {
+            t = t[2..].clone()
+            if t.lower().starts_with("localhost/") { t = t[9..].clone() }
+            else if !t.starts_with("/") && !has_drive(t) { t = "\\\\$t" }
+        }
+        if t.len() > 1 && has_drive(t[1..].clone()) { t = t[1..].clone() }
+    }
+    if t.starts_with("\\\\?\\") { t = if t.starts_with("\\\\?\\UNC\\") { "\\\\${t[8..]}" } else { t[4..].clone() } }
+    // Devices, not files.
+    if t.starts_with("\\\\.\\") || t.starts_with("\\\\?") { return .None }
+    for own in ["%userprofile%", "$$env:userprofile", "$$home"] {
+        if !t.lower().starts_with(own) { continue }
+        let rest: str = t[own.len()..].clone()
+        if rest != "" && !rest.starts_with("/") && !rest.starts_with("\\") { continue }
+        if !windows && own != "$$home" { return .Other { windows: true } }
+        t = "~$rest"
+    }
+    if is_shared(t) {
+        if t.len() < 4 { return .None }
+        return if windows { .Shared(t.replace("/", "\\")) } else { .Other { windows: true } }
+    }
+    if has_drive(t) {
+        if !windows { return .Other { windows: true } }
+        return .Here(trimmed(if t.len() == 2 { "$t\\" } else { t.replace("/", "\\") }, true))
+    }
+    if t == "~" || t.starts_with("~/") || t.starts_with("~\\") {
+        if home == "" { return .None }
+        if !windows && t.starts_with("~\\") { return .Other { windows: true } }
+        let p = "$home${t[1..]}"
+        return .Here(trimmed(if windows { p.replace("/", "\\") } else { p }, windows))
+    }
+    if t.starts_with("/") && !t.starts_with("//") {
+        if !windows { return .Here(trimmed(t, false)) }
+        let tops: Vec<str> = t.split("/")
+        let top = tops[1].clone()
+        if top != "" && " $MAC_TOPS ".contains(" $top ") { return .Other { windows: false } }
+    }
+    .None
+}
+
+/// Without the slash at its end, unless it is the top of a disk.
+priv fn trimmed(path: str, windows: bool) -> str {
+    let p = path.clone()
+    let least: u64 = if windows { 3 } else { 1 }
+    while p.len() > least && (p.ends_with("/") || (windows && p.ends_with("\\"))) { p = p[0..p.len() - 1].clone() }
+    p
+}
+
+/// The ways one path may have been written down: as it is, with the backslashes a terminal puts before
+/// spaces, with a line number after it, or with the end of a sentence.
+pub fn readings(path: str, windows: bool) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    if !windows && path.contains("\\") {
+        let plain: Vec<u8> = []
+        let b = std.bytes.of_str(path)
+        let i = 0u64
+        while i < b.len() { if b[i] == '\\' && i + 1 < b.len() { i += 1 }; plain.push(b[i]); i += 1 }
+        out.push(std.text.from_utf8_lossy(plain.view_of()))
+    }
+    let p: str = out[out.len() - 1].clone()
+    while p.len() > 3 && ".,;:)".contains(p[p.len() - 1..].clone()) && std.bytes.of_str(p)[p.len() - 1] < 128 { p = p[0..p.len() - 1].clone(); out.push(p.clone()) }
+    for _ in 0..2u64 {
+        let end = p.len()
+        while end > 0 && is_digit(p.byte(end - 1)) { end -= 1 }
+        if end == p.len() || end < 4 || p.byte(end - 1) != ':' { break }
+        p = p[0..end - 1].clone()
+        out.push(p.clone())
+    }
+    out
+}
+
+/// What the searches show for a pasted path. `said` is for one that no place here belongs to.
+pub struct Landing { pub hits: Vec<Hit> = [], pub said: str = "" }
+
+/// What to do about a path that is not for this computer.
+pub fn what_then(said: str) -> str { if said.starts_with("This path is on") { "Open it in Vein on that computer." } else { "" } }
+
+/// Looks a pasted path up. Nothing for words, which are searched for as always.
+pub fn landing_of(text: str, home: str) -> Option<Landing> needs { std.sys.Fs } {
+    let windows = std.os.target() is .Windows
+    match way_of(text, home, windows) {
+        .None => .None
+        .Other { windows: w } => .Some(Landing { said: if w { "This path is on a Windows PC, not on this ${if std.os.target() is .MacOs { "Mac" } else { "computer" }}." } else { "This path is on a Mac, not on this PC." } })
+        .Shared(p) => .Some(Landing { hits: [Hit { path: p, why: "A folder shared in your network", score: 20.0, typed: true }] })
+        .Here(p) => {
+            // A name may end with a space, and a path loses it easily on its way here.
+            if !windows {
+                let whole = "$p${spaces_after(text, bare(text))}"
+                if whole != p && taken(whole) { return .Some(Landing { hits: [typed_hit(whole, "")] }) }
+            }
+            for r in readings(p, windows) { if taken(r) { return .Some(Landing { hits: [typed_hit(r, "")] }) } }
+            if !windows { for r in readings(p, windows) { if spaced(r) is .Some(s) { return .Some(Landing { hits: [typed_hit(s, "")] }) } } }
+            let up = parent_of(p)
+            while up != "" && !taken(up) && parent_of(up) != up { up = parent_of(up) }
+            // `/help` and the like are words: not even their first folder is here.
+            if windows && !taken(up) { return .Some(Landing { said: "Nothing is at that path." }) }
+            if up == "" || !taken(up) || (parent_of(up) == "" || parent_of(up) == up) && !windows { return .None }
+            .Some(Landing { hits: [typed_hit(up, "Nothing is at that path. This is the nearest folder that is there.")] })
+        }
+    }
+}
+
+/// The spaces right behind `part` in `text`.
+priv fn spaces_after(text: str, part: str) -> str {
+    let .Some(at) = (try text.find(part)).ok() else { return "" }
+    let end = at + part.len()
+    let n = end
+    while n < text.len() && text.byte(n) == ' ' { n += 1 }
+    text[end..n].clone()
+}
+
+/// The path that is there when names in it begin or end with spaces that `path` lacks.
+priv fn spaced(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") { return .None }
+    let at = "/"
+    for part in path.split("/") {
+        if part == "" { continue }
+        let next = join(at, part)
+        if !taken(next) {
+            let found = ""
+            for e in (try std.sys.Fs.list(at)).ok() ?? [] { if found == "" && e.name.trim() == part.trim() { found = e.name.clone() } }
+            if found == "" { return .None }
+            next = join(at, found)
+        }
+        at = next
+    }
+    .Some(at)
+}
+
+priv fn typed_hit(path: str, why: str) -> Hit needs { std.sys.Fs } {
+    let name = leaf_of(path)
+    let dir = (try std.sys.Fs.stat(path)).ok() is .Some(s) && s.kind is .Dir && !is_bundle(name)
+    Hit { path: path.clone(), why: why.clone(), score: 20.0, kind: if dir { .Folder } else { kind_of(name, false) }, typed: true }
+}

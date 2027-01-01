@@ -1,0 +1,453 @@
+/// The quick search bar: a small window of its own that a shortcut brings up over any program.
+/// This file holds what it knows and decides. `bar.blood` is the window, `quick_view.blood` the drawing.
+namespace vein
+
+// ---- the shortcut
+
+/// A shortcut for the whole system, in the words of the settings file: `opt+space`.
+///
+/// `mods` are Blood's: on Windows its `cmd` is Ctrl and its `ctrl` is the Windows key.
+@derive(Eq)
+pub struct Chord { pub mods: ui.Mods = ui.Mods {}, pub key: str = "" }
+
+const CHORD_KEYS: str = "a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 space f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 ` - = [ ] \\ ; ' , . /"
+/// The same keys as a Mac numbers them, by where they are on the keyboard; and as Windows does.
+const MAC_CODES: Vec<u32> = [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6, 29, 18, 19, 20, 21, 23, 22, 26, 28, 25, 49, 122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 50, 27, 24, 33, 30, 42, 41, 39, 43, 47, 44]
+const WIN_SIGNS: Vec<u32> = [0xC0, 0xBD, 0xBB, 0xDB, 0xDD, 0xDC, 0xBA, 0xDE, 0xBC, 0xBE, 0xBF]
+
+priv fn key_place(key: str) -> Option<u64> {
+    let all: Vec<str> = CHORD_KEYS.split(" ")
+    for i in 0..all.len() { if all[i] == key { return .Some(i) } }
+    .None
+}
+
+/// The number a system knows a key by. 0 is a real key on a Mac, so no key is `None`.
+pub fn key_code(key: str, mac: bool) -> Option<u32> {
+    let .Some(i) = key_place(key) else { return .None }
+    if mac { return .Some(MAC_CODES[i]) }
+    .Some(if i < 26 { 0x41 + i.to_u32() } else if i < 36 { 0x30 + i.to_u32() - 26 } else if i == 36 { 0x20 } else if i < 49 { 0x70 + i.to_u32() - 37 } else { WIN_SIGNS[i - 49] })
+}
+
+pub fn read_chord(text: str, mac: bool) -> Option<Chord> {
+    let c = Chord {}
+    for p in text.lower().split("+") {
+        match p.trim() {
+            "cmd" => c.mods.cmd = true
+            "ctrl" => if mac { c.mods.ctrl = true } else { c.mods.cmd = true }
+            "win" => c.mods.ctrl = true
+            "opt" | "alt" => c.mods.opt = true
+            "shift" => c.mods.shift = true
+            k => { if c.key != "" || key_place(k) is .None { return .None }; c.key = k.clone() }
+        }
+    }
+    if c.key == "" { .None } else { .Some(c) }
+}
+
+pub fn Chord.text(c: Chord, mac: bool) -> str {
+    let s = if c.mods.cmd && !mac { "ctrl+" } else { "" }
+    if c.mods.ctrl { s.push(if mac { "ctrl+" } else { "win+" }) }
+    if c.mods.opt { s.push(if mac { "opt+" } else { "alt+" }) }
+    if c.mods.shift { s.push("shift+") }
+    if c.mods.cmd && mac { s.push("cmd+") }
+    "$s${c.key}"
+}
+
+/// `Option Space`, as people read it on their keyboard.
+pub fn chord_name(text: str) -> str {
+    let out = ""
+    for p in text.split("+") {
+        if out != "" { out.push(" ") }
+        out.push(match p { "cmd" => "Cmd", "ctrl" => "Ctrl", "opt" => "Option", "alt" => "Alt", "shift" => "Shift", "win" => "Win", "space" => "Space", k => k.upper() })
+    }
+    out
+}
+
+/// Why a shortcut would be a bad one, or nothing. It is taken from every program, so typing and the
+/// shortcuts all programs share must stay free.
+pub fn bad_chord(c: Chord, mac: bool) -> str {
+    let m = c.mods
+    if !(m.cmd || m.ctrl || m.opt) && !(c.key.len() > 1 && c.key.starts_with("f")) { return "Add ${if mac { "Cmd, Ctrl or Option" } else { "Ctrl, Alt or Win" }}, or typing would open it." }
+    if m.cmd && !m.ctrl && !m.opt && !m.shift && c.key.len() == 1 && "acvxzsqwnpft".contains(c.key) { return "${chord_name(c.text(mac))} already means something in every program." }
+    if m.cmd && m.shift && !m.ctrl && !m.opt && c.key == "space" { return "${chord_name(c.text(mac))} is how you talk to Vein." }
+    ""
+}
+
+pub fn first_chord(mac: bool) -> str { if mac { "opt+space" } else { "alt+shift+space" } }
+/// The ones offered by name. The second is the system's own search shortcut on a Mac.
+pub fn offered_chords(mac: bool) -> Vec<str> { if mac { ["opt+space", "cmd+space", "ctrl+opt+space"] } else { ["alt+shift+space", "alt+space", "ctrl+alt+space"] } }
+
+/// The shortcut a key press makes, for the box that asks for one. `code` is a Mac's number for the key.
+pub fn pressed_chord(a: i32, code: i32, mods: u32, mac: bool) -> Option<Chord> {
+    let key = ""
+    if mac { for i in 0..MAC_CODES.len() { if MAC_CODES[i].to_i32() == code { key = CHORD_KEYS.split(" ")[i].clone() } } }
+    else if a == 32 { key = "space" }
+    else if a >= ui.engine.HOST_KEY_F1 && a <= ui.engine.HOST_KEY_F12 { key = "f${a - ui.engine.HOST_KEY_F1 + 1}" }
+    else if a > 32 && a < 127 { key = std.text.from_utf8_lossy([a.to_u8()]).lower() }
+    if key_place(key) is .None { return .None }
+    .Some(Chord { mods: ui.Mods { cmd: (mods & 1) != 0, shift: (mods & 2) != 0, opt: (mods & 4) != 0, ctrl: (mods & 8) != 0 }, key })
+}
+
+// ---- what the bar knows
+
+@derive(Copy, Eq, Show)
+pub enum Offer {
+    Program, File, Sum, Page, Web
+    /// Only says something, such as that a path belongs to another computer.
+    Word
+}
+
+pub struct Choice {
+    pub what: Offer
+    pub name: str
+    pub note: str = ""
+    /// A path, a web address, or the answer of a sum.
+    pub path: str = ""
+    pub kind: Kind = .Binary
+    pub score: f32 = 0.0
+    /// A path that was pasted, so Enter goes to where it is.
+    pub typed: bool = false
+}
+
+pub struct Program { pub name: str, pub path: str }
+
+/// Something only the window can do, in `bar.blood`.
+@derive(Eq)
+pub enum Errand {
+    Show, Hide
+    /// Brings Vein's own window to the front.
+    Front
+    /// Starts a program or opens a web address outside Vein.
+    Launch { path: str }
+    /// A file goes to the program that usually opens it, other than Vein.
+    Hand { path: str }
+    /// Opens in Vein's window; `around` shows the folder it lies in instead.
+    Open { path: str, around: bool }
+    /// Goes to a pasted path in Vein's window.
+    There { path: str }
+    Copy { text: str }
+    /// The shortcut or the switch changed.
+    Bind
+}
+
+/// What was pressed or typed in the bar, or in the box about its shortcut.
+@derive(Eq)
+pub enum Press {
+    Shown, Ask(str), Up, Down
+    /// Takes the choice in front, or one that was clicked. 0 opens it, 1 shows its folder, 2 opens it in its own program.
+    Take { how: u8 }, Click(u64), Close
+    Key(str), Record, Stay
+}
+
+pub struct Quick {
+    pub open: bool = false
+    pub query: str = ""
+    pub choices: Vec<Choice> = []
+    pub at: u64 = 0
+    pub dirty: bool = false
+    pub busy: bool = false
+    pub seen: u64 = 0
+    pub programs: Vec<Program> = []
+    pub todo: Vec<Errand> = []
+    /// How much of the bar's own color covers what is behind it, which the system blurs. 1 where it cannot.
+    pub ground: f32 = 1.0
+    /// The shortcut, or "off"; whether the system gave it to Vein; and what stands in the way.
+    pub key: str = ""
+    pub live: bool = false
+    pub note: str = ""
+    pub recording: bool = false
+    /// Goes on in the background with the window closed, and starts with the computer.
+    pub stay: bool = false
+    /// Vein runs without its window.
+    pub away: bool = false
+    /// Vein turned Spotlight's own shortcut off and owes it back.
+    pub owes: bool = false
+    /// How often each thing was taken from the bar.
+    pub used: Map<str, u64> = Map.new()
+    /// Pictures belong to one window, so the bar has its own, and `want` are those on their way.
+    pub pics: Map<str, ui.ImageId> = Map.new()
+    pub want: Set<str> = Set.new()
+    /// The first lines of the file in front.
+    pub peek: str = ""
+    pub lines: Vec<str> = []
+}
+
+pub const QUICK_MOST: u64 = 8
+
+// ---- what fits what was typed
+
+/// How well a program's name fits, from 0 to about 4. Programs come before files with the same words.
+pub fn program_score(name: str, query: str) -> f32 {
+    let q = query.trim().lower()
+    let n = name.lower()
+    if q == "" { return 0.0 }
+    if n == q { return 4.0 }
+    let short = 0.3 * q.len().to_f32() / n.len().to_f32()
+    if n.starts_with(q) { return 3.3 + short }
+    let first = ""
+    let at = 0u64
+    let begins = false
+    for w in words_of(name) {
+        if w.starts_with(q) { begins = true }
+        first.push(cut_text(w, 1))
+        at += 1
+    }
+    if n.contains(" $q") || begins { return 2.8 + short }
+    // `vsc` for Visual Studio Code.
+    if q.len() > 1 && at > 1 && first.starts_with(q) { return 2.5 + short }
+    if n.contains(q) { return 1.7 + short }
+    if q.len() >= 3 {
+        let whole = std.bytes.of_str(q)
+        let b = std.bytes.of_str(name)
+        let fz = fuzzy.Matcher.new(.Smart)
+        if fz.score_only(whole.view_of(), b.view_of()) is .Some(v) && v > q.len().to_i64() * 14 { return 0.8 }
+    }
+    0.0
+}
+
+/// What is taken often comes sooner, without ever burying a much better fit.
+pub fn habit(n: u64) -> f32 { if n >= 6 { 0.6 } else { 0.1 * n.to_f32() } }
+
+priv const ENDS: str = "com org net edu gov io dev ai app co uk de fr es it nl eu ca au us tv me info xyz"
+
+/// The web address someone typed. `report.pdf` could be one too, so only well known endings count.
+pub fn typed_address(q: str) -> str {
+    let url = web_address(q)
+    if url == "" || is_web(q) || url.starts_with("http://") { return url }
+    let host: str = q.trim().split("/")[0].lower()
+    let end = ext_of(host)
+    if end != "" && " $ENDS ".contains(" $end ") { url } else { "" }
+}
+
+/// Everything the bar offers for what was typed, best first, the web last.
+pub fn offer_choices(q: Quick, query: str, hits: Vec<Hit>, asks_web: bool) -> Vec<Choice> {
+    let text = query.trim()
+    let out: Vec<Choice> = []
+    if text == "" { return out }
+    let had: Set<str> = Set.new()
+    for p in q.programs {
+        let s = program_score(p.name, text)
+        if s <= 0.0 { continue }
+        let _ = had.insert(p.path.clone())
+        out.push(Choice { what: .Program, name: p.name.clone(), note: "Application", path: p.path.clone(), kind: .App, score: s + habit(q.used.get(p.path) ?? 0) })
+    }
+    for h in hits {
+        if had.contains(h.path) { continue }
+        out.push(Choice { what: .File, name: leaf_of(h.path), note: h.why.clone(), path: h.path.clone(), kind: h.kind, score: h.score + habit(q.used.get(h.path) ?? 0) })
+    }
+    let url = typed_address(text)
+    if url != "" { out.push(Choice { what: .Page, name: host_of(url), note: url.clone(), path: url.clone(), kind: .Web, score: 2.6 }) }
+    if sum_of(text) is .Some(n) { let t = number_text(n); out.push(Choice { what: .Sum, name: "= $t", note: "Enter copies the answer", path: t, score: 9.0 }) }
+    let web = Choice { what: .Web, name: "Search the web for “$text”", note: "", path: web_search(text), kind: .Web, score: 2.0 }
+    out.sort_by { x, y => if x.score > y.score { .Less } else if x.score < y.score { .Greater } else { .Equal } }
+    out.truncate(QUICK_MOST - 1)
+    let at = out.len()
+    // A question for the web still leaves what is a clear fit here in front.
+    if asks_web { at = 0; while at < out.len() && out[at].score > web.score { at += 1 } }
+    let all: Vec<Choice> = []
+    for i in 0..out.len() + 1 { if i == at { all.push(web.clone()) }; if i < out.len() { all.push(out[i].clone()) } }
+    all
+}
+
+/// What the bar offers for a pasted path: the place itself, and nothing to search for.
+pub fn landing_choices(l: Landing) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for h in l.hits { out.push(Choice { what: .File, name: leaf_of(h.path), note: h.why.clone(), path: h.path.clone(), kind: h.kind, score: h.score, typed: true }) }
+    if l.said != "" { out.push(Choice { what: .Word, name: l.said.clone(), note: what_then(l.said) }) }
+    out
+}
+
+/// What the words ask for: the words to look for, a kind of file, a time, a place, and whether they are for the web.
+pub struct Wish { pub query: str, pub want: str = "", pub when: str = "", pub place: str = "", pub web: bool = false }
+
+pub fn wish_of(typed: str, places: Vec<str>) -> Wish {
+    let t = typed.trim()
+    let plain = Wish { query: t.clone() }
+    if !t.contains(" ") { return plain }
+    match understand(t, Near { places: places.clone() }) {
+        .Files { query, want, when, place, .. } => Wish { query: query.clone(), want: want.clone(), when: when.clone(), place: place.clone() }
+        .Web(_) => Wish { query: plain.query.clone(), web: true }
+        _ => plain
+    }
+}
+
+// ---- sums
+
+priv struct Sum { b: Vec<u8>, at: u64 = 0, bad: bool = false, did: bool = false, deep: u64 = 0 }
+
+/// The value of a sum such as `12*(3+4)`, `20% of 85` or `2^10`. Nothing for a date, a phone number or words.
+pub fn sum_of(text: str) -> Option<f64> {
+    let t = text.lower().replace("×", "*").replace("÷", "/").replace("−", "-").replace(" of ", "*").replace(",", "")
+    if t.ends_with("=") { t = t[0..t.len() - 1].clone() }
+    if t.len() > 200 { return .None }
+    let marks = 0u64
+    for c in std.bytes.of_str(t) { if c == '-' || c == '/' { marks += 1 } }
+    let s = Sum { b: std.bytes.of_str(t) }
+    // 2024-01-05 and 555-0100 are not meant to be worked out.
+    let only = !t.contains(" ") && marks > 0
+    for c in s.b { if !(is_digit(c) || c == '-' || c == '/') { only = false } }
+    if only && (marks > 1 || (t.contains("-") && t.split("-")[0].len() >= 3 && t.split("-")[1].len() == 4)) { return .None }
+    let v = s.whole()
+    s.gap()
+    if s.bad || !s.did || s.at < s.b.len() || !std.f64.is_finite(v) { .None } else { .Some(v) }
+}
+
+priv fn Sum.gap(mut s: Sum) { while s.at < s.b.len() && s.b[s.at] == ' ' { s.at += 1 } }
+priv fn Sum.next(mut s: Sum) -> u8 { s.gap(); if s.at < s.b.len() { s.b[s.at] } else { 0 } }
+
+priv fn Sum.whole(mut s: Sum) -> f64 {
+    let v = s.part()
+    loop {
+        let c = s.next()
+        if c == '+' { s.at += 1; s.did = true; v += s.part() } else if c == '-' { s.at += 1; s.did = true; v -= s.part() } else { return v }
+    }
+}
+
+priv fn Sum.part(mut s: Sum) -> f64 {
+    let v = s.power()
+    loop {
+        let c = s.next()
+        if c == '*' || c == 'x' { s.at += 1; s.did = true; v *= s.power() } else if c == '/' { s.at += 1; s.did = true; v /= s.power() } else { return v }
+    }
+}
+
+priv fn Sum.power(mut s: Sum) -> f64 {
+    // A minus in front binds less than a power: -2^2 is -4.
+    if s.next() == '-' { s.at += 1; s.deep += 1; if s.deep > 60 { s.bad = true; return 0.0 }; return -s.power() }
+    let v = s.one()
+    if s.next() == '^' { s.at += 1; s.did = true; s.deep += 1; if s.deep > 60 { s.bad = true; return 0.0 }; return std.f64.pow(v, s.power()) }
+    v
+}
+
+priv fn Sum.one(mut s: Sum) -> f64 {
+    let v = 0.0f64
+    if s.next() == '(' {
+        s.at += 1
+        s.deep += 1
+        if s.deep > 60 { s.bad = true; return 0.0 }
+        v = s.whole()
+        if s.next() == ')' { s.at += 1 } else { s.bad = true }
+    } else {
+        let from = s.at
+        while s.at < s.b.len() && (is_digit(s.b[s.at]) || s.b[s.at] == '.') { s.at += 1 }
+        let r = (try std.num.parse_f64(std.text.from_utf8_lossy(s.b[from..s.at]))).ok()
+        if r is .Some(n) && s.at > from { v = n } else { s.bad = true; return 0.0 }
+    }
+    if s.next() == '%' { s.at += 1; s.did = true; v /= 100.0 }
+    v
+}
+
+/// At most ten digits after the point, and none that say nothing.
+pub fn number_text(v: f64) -> str {
+    let size = std.f64.abs(v)
+    if size >= 1.0e15 || (size > 0.0 && size < 1.0e-9) { return "$v" }
+    let whole = std.f64.floor(size)
+    let rest = std.f64.round((size - whole) * 1.0e10)
+    if size >= 1.0e5 { rest = std.f64.round(rest / 1.0e4) * 1.0e4 }
+    if rest >= 1.0e10 { whole += 1.0; rest = 0.0 }
+    let tail = "${rest.to_u64()}"
+    while tail.len() < 10 { tail = "0$tail" }
+    while tail.ends_with("0") { tail = tail[0..tail.len() - 1].clone() }
+    let sign = if v < 0.0 && (whole > 0.0 || tail != "") { "-" } else { "" }
+    if tail == "" { "$sign${whole.to_u64()}" } else { "$sign${whole.to_u64()}.$tail" }
+}
+
+// ---- programs
+
+/// Programs in a folder of programs, and in the folders just below it such as Utilities.
+pub fn programs_in(dir: str, end: str, deep: u64, mut out: Vec<Program>, mut had: Set<str>) needs { std.sys.Fs } {
+    for d in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if d.name.starts_with(".") || out.len() >= 3000 { continue }
+        let path = join(dir, d.name)
+        if ext_of(d.name) == end {
+            let name: str = d.name[0..d.name.len() - end.len() - 1].clone()
+            if !name.lower().contains("uninstall") && had.insert(name.lower()) { out.push(Program { name, path }) }
+        } else if d.kind is .Dir && deep > 0 { programs_in(path, end, deep - 1, mut out, mut had) }
+    }
+}
+
+/// Lines of `name|path`, as Windows lists what is in its Start menu.
+pub fn read_programs(text: str) -> Vec<Program> {
+    let out: Vec<Program> = []
+    let had: Set<str> = Set.new()
+    for l in text.split("\n") {
+        let .Some(i) = (try l.find("|")).ok() else { continue }
+        let name: str = l[0..i].clone()
+        if name == "" || name.lower().contains("uninstall") || !had.insert(name.lower()) { continue }
+        out.push(Program { name, path: l[i + 1..].clone() })
+    }
+    out
+}
+
+// ---- keys and clicks
+
+pub fn bar_press(mut a: App, p: Press) {
+    match p {
+        .Shown => { a.quick.query = ""; a.quick.choices = []; a.quick.at = 0; a.quick.dirty = true; a.quick.peek = ""; a.quick.lines = [] }
+        .Ask(t) => { a.quick.query = t.clone(); a.quick.at = 0; a.quick.dirty = true }
+        .Up => if a.quick.at > 0 { a.quick.at -= 1 } else if !a.quick.choices.is_empty() { a.quick.at = a.quick.choices.len() - 1 }
+        .Down => a.quick.at = if a.quick.at + 1 < a.quick.choices.len() { a.quick.at + 1 } else { 0 }
+        .Click(i) => { a.quick.at = i; take(mut a, 0) }
+        .Take { how } => take(mut a, how)
+        .Close => a.quick.todo.push(.Hide)
+        .Key(k) => { a.quick.key = k.clone(); a.quick.recording = false; a.quick.todo.push(.Bind) }
+        .Record => { a.quick.recording = !a.quick.recording; a.quick.note = "" }
+        .Stay => { a.quick.stay = !a.quick.stay; a.quick.todo.push(.Bind) }
+    }
+}
+
+priv fn take(mut a: App, how: u8) {
+    if a.quick.at >= a.quick.choices.len() { return }
+    let c = a.quick.choices[a.quick.at].clone()
+    if c.what is .Word { return }
+    a.quick.todo.push(.Hide)
+    if c.typed && how == 0 { a.quick.todo.push(.There { path: c.path }); return }
+    match c.what {
+        .Word => {}
+        .Sum => { a.quick.todo.push(.Copy { text: c.path }); return }
+        .Web | .Page => { a.quick.todo.push(.Launch { path: c.path }); return }
+        .Program => {
+            // What the Start menu lists is in no folder, so there is none to show.
+            if how == 1 && !c.path.starts_with("shell:") { a.quick.todo.push(.Open { path: c.path.clone(), around: true }) } else { a.quick.todo.push(.Launch { path: c.path.clone() }) }
+        }
+        // Something that runs goes through Vein, which asks first where that is wise.
+        .File => if how == 2 && !starts_things(c.name) { a.quick.todo.push(.Hand { path: c.path.clone() }) } else { a.quick.todo.push(.Open { path: c.path.clone(), around: how == 1 }) }
+    }
+    let _ = a.quick.used.insert(c.path.clone(), (a.quick.used.get(c.path) ?? 0) + 1)
+}
+
+/// The settings lines about the bar. The things used most are kept, the rest fade.
+pub fn quick_text(q: Quick) -> str {
+    let s = "quick=${q.key}\nquick_stay=${q.stay}\nquick_owes=${q.owes}\n"
+    let all: Vec<(u64, str)> = []
+    for (path, n) in q.used.entries() { all.push((n, path.clone())) }
+    all.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else if x.1 < y.1 { .Less } else { .Greater } }
+    for i in 0..all.len() { if i < 80 { s.push("used=${all[i].0} ${all[i].1}\n") } }
+    s
+}
+
+pub fn read_quick(mut q: Quick, key: str, val: str) {
+    match key {
+        "quick" => q.key = val.clone()
+        "quick_stay" => q.stay = val == "true"
+        "quick_owes" => q.owes = val == "true"
+        "used" => { let at = (try val.find(" ")).ok() ?? 0; if at > 0 { let _ = q.used.insert(val[at + 1..].clone(), (try std.text.parse_u64(val[0..at])).ok() ?? 0) } }
+        _ => {}
+    }
+}
+
+/// Text in lines of at most `wide` letters, broken between words. A longer word has a line to itself.
+pub fn broken_lines(text: str, wide: u64, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.split("\n") {
+        let now = ""
+        for word in l.replace("\t", "  ").trim_end().split(" ") {
+            if now.trim() != "" && now.len() + 1 + word.len() > wide { out.push(now.clone()); now = word.clone() }
+            else if now == "" { now = word.clone() }
+            else { now.push(" "); now.push(word) }
+            if out.len() >= most { return out }
+        }
+        if now.trim() != "" || !out.is_empty() { out.push(now) }
+        if out.len() >= most { return out }
+    }
+    out
+}

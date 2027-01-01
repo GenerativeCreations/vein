@@ -1,0 +1,404 @@
+/// Renaming a group of files at once: what the new names are, whether they can be had, and getting there
+/// without ever writing over a file. Either all of them get their new name or none does.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum How { Replace, Add, Count, Capitals }
+@derive(Copy, Eq, Show)
+pub enum Letters { Small, Big, First }
+
+/// What the box is set to. The text typed in its first field is the draft every box has.
+pub struct Many {
+    pub how: How = .Replace
+    /// What the found text becomes, and the first number.
+    pub put: str = ""
+    pub start: str = "1"
+    /// Small and capital letters are told apart. The ending of a name changes too.
+    pub exact: bool = false
+    pub endings: bool = false
+    /// Put in front of the name instead of behind it.
+    pub front: bool = false
+    pub letters: Letters = .Small
+    /// The files in the order they are shown, and which of them are folders.
+    pub from: Vec<str> = []
+    pub folder: Vec<bool> = []
+    /// Their new names, and why one cannot be had, or "".
+    pub names: Vec<str> = []
+    pub why: Vec<str> = []
+    pub changed: u64 = 0
+    pub bad: u64 = 0
+    /// Everything else that is there, in small letters.
+    pub others: Set<str> = Set.new()
+}
+
+@derive(Eq)
+pub enum Fix { Way(How), Put(str), Start(str), Exact, Endings, Front(bool), Case(Letters) }
+
+// ---- new names
+
+/// Where the ending of a name starts. Folders have none, and neither does "Mr. Smith's letter".
+pub fn stem_len(name: str, folder: bool) -> u64 {
+    if folder { return name.len() }
+    let e = ending_len(name, name.len())
+    if e == 0 { return name.len() }
+    // notes.tar.gz has one ending in two parts.
+    let cut = name.len() - e
+    if cut > 4 && name[0..cut].lower().ends_with(".tar") { cut - 4 } else { cut }
+}
+fn ending_len(name: str, to: u64) -> u64 {
+    let i = to
+    while i > 1 {
+        i -= 1
+        let c = name.byte(i)
+        if c == '.' { return if to - i > 1 && to - i <= 13 { to - i } else { 0 } }
+        if c == ' ' { return 0 }
+    }
+    0
+}
+
+fn next_char(s: str, i: u64) -> u64 { let j = i + 1; while j < s.len() && !s.is_char_boundary(j) { j += 1 }; j }
+
+/// Every place where `find` stands becomes `put`.
+pub fn swapped(s: str, find: str, put: str, exact: bool) -> str {
+    if find == "" { return s.clone() }
+    if exact { return s.replace(find, put) }
+    let want = find.lower()
+    if !s.lower().contains(want) { return s.clone() }
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        // A letter can be longer or shorter as a small one, so the end is looked for.
+        let j = i
+        let hit = false
+        while j < s.len() {
+            j = next_char(s, j)
+            let got = s[i..j].lower()
+            if got == want { hit = true; break }
+            if got.len() >= want.len() { break }
+        }
+        if hit { out.push(put); i = j } else { let k = next_char(s, i); out.push(s[i..k]); i = k }
+    }
+    out
+}
+
+fn first_letters(s: str) -> str {
+    let out = ""
+    let fresh = true
+    let i = 0u64
+    while i < s.len() {
+        let j = next_char(s, i)
+        let one: str = s[i..j].clone()
+        out.push(if fresh { one.upper() } else { one.clone() })
+        fresh = one == " " || one == "_" || one == "-" || one == "(" || one == "."
+        i = j
+    }
+    out
+}
+
+/// The name file `i` gets.
+pub fn Many.named(m: Many, text: str, i: u64) -> str {
+    let old = leaf_of(m.from[i])
+    let cut = stem_len(old, m.folder[i])
+    let stem: str = old[0..cut].clone()
+    let tail: str = old[cut..].clone()
+    match m.how {
+        .Replace => if m.endings { swapped(old, text, m.put, m.exact) } else { "${swapped(stem, text, m.put, m.exact)}$tail" }
+        .Add => if m.front { "$text$old" } else { "$stem$text$tail" }
+        .Count => {
+            let first = m.start.trim().parse_u64() ?? 1
+            if first > 1000000000 { first = 1000000000 }
+            let last = "${first + m.from.len() - 1}"
+            // As wide as the longest one, or as it was typed, so every program sorts them right.
+            let wide = if m.start.trim().len() > last.len() && m.start.trim().len() < 12 { m.start.trim().len() } else { last.len() }
+            let n = "${first + i}"
+            while n.len() < wide { n = "0$n" }
+            if text == "" { "$n$tail" }
+            else if m.front { "$n${if gap_at(text, 0) { "" } else { " " }}$text$tail" }
+            else { "$text${if gap_at(text, text.len() - 1) { "" } else { " " }}$n$tail" }
+        }
+        .Capitals => "${match m.letters { .Small => stem.lower(), .Big => stem.upper(), .First => first_letters(stem) }}$tail"
+    }
+}
+fn gap_at(s: str, i: u64) -> bool { let c = s.byte(i); c == ' ' || c == '_' || c == '-' || c == '.' || c == '(' || c == '#' }
+
+/// How long a name is the way its disk counts: Windows in units of two bytes, the others in bytes.
+fn name_size(s: str) -> u64 {
+    if !(std.os.target() is .Windows) { return s.len() }
+    let n = 0u64
+    for i in 0..s.len() { let b = s.byte(i); if b < 0x80 || b >= 0xC0 { n += if b >= 0xF0 { 2 } else { 1 } } }
+    n
+}
+
+/// What stands in the way of each new name, or "". `others` holds what else is there, in small letters.
+pub fn name_troubles(from: Vec<str>, names: Vec<str>, others: Set<str>) -> Vec<str> {
+    let want: Map<str, u64> = Map.new()
+    // Two that differ only in capitals can be there already, and may stay when neither is renamed.
+    let fresh: Set<str> = Set.new()
+    for i in 0..from.len() { let to = join(parent_of(from[i]), names[i]).lower(); let n = want.get(to) ?? 0; if names[i] != leaf_of(from[i]) { let _ = fresh.insert(to.clone()) }; let _ = want.insert(to, n + 1) }
+    let out: Vec<str> = []
+    for i in 0..from.len() {
+        let to = join(parent_of(from[i]), names[i]).lower()
+        let bad = bad_name(names[i])
+        out.push(
+            if (want.get(to) ?? 0) > 1 && fresh.contains(to) { "Two would have this name." }
+            else if names[i] == leaf_of(from[i]) { "" }
+            else if bad != "" { bad }
+            else if name_size(names[i]) > 255 { "This name is too long." }
+            else if others.contains(to) { "That name is already used here." }
+            else { "" }
+        )
+    }
+    out
+}
+
+/// Everything in the folders of `from` that is not one of them, in small letters.
+pub fn others_of(from: Vec<str>) -> Set<str> needs { std.sys.Fs } {
+    let mine: Set<str> = Set.new()
+    let dirs: Set<str> = Set.new()
+    let out: Set<str> = Set.new()
+    for p in from { let _ = mine.insert(p.clone()) }
+    for p in from {
+        let dir = parent_of(p)
+        if !dirs.insert(dir.clone()) { continue }
+        if (try std.sys.Fs.list(dir)).ok() is .Some(list) { for d in list { let at = join(dir, d.name); if !mine.contains(at) { let _ = out.insert(at.lower()) } } }
+    }
+    out
+}
+
+// ---- the box
+
+pub fn open_many(mut a: App, k: u64) needs { std.sys.Fs } {
+    let m = Many {}
+    for i in a.panes[k].order {
+        let e = a.panes[k].entries[i]
+        if a.panes[k].picked.contains(e.name) { m.from.push(join(a.panes[k].path(), e.name)); m.folder.push(e.folder) }
+    }
+    m.others = others_of(m.from)
+    a.many = m
+    name_all(mut a)
+}
+
+/// Works out every new name again.
+pub fn name_all(mut a: App) {
+    let names: Vec<str> = []
+    for i in 0..a.many.from.len() { names.push(a.many.named(a.draft, i)) }
+    a.many.why = name_troubles(a.many.from, names, a.many.others)
+    a.many.changed = 0
+    a.many.bad = 0
+    for i in 0..names.len() { if names[i] != leaf_of(a.many.from[i]) { a.many.changed += 1 }; if a.many.why[i] != "" { a.many.bad += 1 } }
+    a.many.names = names
+}
+
+pub fn fix_many(mut a: App, f: Fix) {
+    match f {
+        .Way(h) => a.many.how = h
+        .Put(s) => a.many.put = s.clone()
+        .Start(s) => a.many.start = s.clone()
+        .Exact => a.many.exact = !a.many.exact
+        .Endings => a.many.endings = !a.many.endings
+        .Front(b) => a.many.front = b
+        .Case(l) => a.many.letters = l
+    }
+    a.note = ""
+    name_all(mut a)
+}
+
+/// The button was pressed. Returns what went wrong, or nothing.
+pub fn confirm_many(mut a: App) -> str needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    // Files can have come and gone since the box opened.
+    a.many.others = others_of(a.many.from)
+    name_all(mut a)
+    if a.many.bad > 0 { return "${count_text(a.many.bad)} can't have the new name." }
+    let from = a.many.from.clone()
+    let names = a.many.names.clone()
+    rename_many(mut a, from, names)
+}
+
+/// Gives each file its new name, all or none. Returns what went wrong, or nothing.
+pub fn rename_many(mut a: App, from: Vec<str>, names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if from.len() != names.len() { return "There must be one new name for each file." }
+    let mine: Set<str> = Set.new()
+    for p in from { if !mine.insert(p.clone()) { return "${leaf_of(p)} is there twice." } }
+    // A file inside a folder that is renamed as well would no longer be where it was.
+    for p in from { let up = parent_of(p); while up != "" { if mine.contains(up) { return "${leaf_of(p)} is inside ${leaf_of(up)}. Rename one of them first." }; let next = parent_of(up); if next == up { break }; up = next } }
+    let why = name_troubles(from, names, others_of(from))
+    for i in 0..why.len() { if why[i] != "" { return "${names[i]}: ${why[i]}" } }
+    let steps: Vec<Step> = []
+    for i in 0..from.len() { if leaf_of(from[i]) != names[i] { steps.push(Step { from: from[i].clone(), to: join(parent_of(from[i]), names[i]) }) } }
+    if steps.is_empty() { return "" }
+    let r = run_renames(steps)
+    follow_all(mut a, r.net)
+    refresh_folders(mut a)
+    record(mut a, .Renamed, r.net)
+    if r.failed == NOWHERE { return "" }
+    let one = leaf_of(steps[r.failed].from)
+    if r.net.is_empty() { "$one could not be renamed, so nothing was. A program may have it open." } else { "$one could not be renamed, and ${count_text(r.net.len())} could not be named back. Undo tries that again." }
+}
+
+/// The new names are picked afterwards, so the group stays in hand.
+pub fn pick_named(mut a: App, k: u64, names: Vec<str>) {
+    let want: Set<str> = Set.new()
+    for n in names { let _ = want.insert(n.clone()) }
+    a.panes[k].picked = Set.new()
+    let first = NOWHERE
+    for i in 0..a.panes[k].order.len() {
+        let n = a.panes[k].entries[a.panes[k].order[i]].name.clone()
+        if want.contains(n) { let _ = a.panes[k].picked.insert(n); if first == NOWHERE { first = i } }
+    }
+    if first != NOWHERE { a.panes[k].cursor = first; a.panes[k].anchor = first }
+}
+
+// ---- on the disk
+
+/// How a run ended: what has another name now, and which step could not be done. All are undone again then.
+pub struct Ran { pub net: Vec<Step> = [], pub failed: u64 = NOWHERE }
+
+/// One rename on the way: of which step, from where and to where.
+pub struct Hop { pub of: u64, pub from: str, pub to: str }
+
+/// Which step has to leave a name before this one can take it. A name in other capitals counts, because disks differ.
+pub fn waits_for(steps: Vec<Step>) -> Vec<u64> {
+    let same: Map<str, u64> = Map.new()
+    let like: Map<str, u64> = Map.new()
+    for i in 0..steps.len() { let _ = same.insert(steps[i].from.clone(), i); let _ = like.insert(steps[i].from.lower(), i) }
+    let out: Vec<u64> = []
+    for i in 0..steps.len() {
+        let j = same.get(steps[i].to) ?? (like.get(steps[i].to.lower()) ?? NOWHERE)
+        out.push(if j == i { NOWHERE } else { j })
+    }
+    out
+}
+
+/// The order in which no name is needed before it is free. Where files swap names, one steps aside first.
+pub fn hops_of(steps: Vec<Step>) -> Vec<Hop> needs { std.sys.Fs } {
+    let waits = waits_for(steps)
+    let out: Vec<Hop> = []
+    let seen: Vec<u8> = []
+    let at: Vec<str> = []
+    for s in steps { seen.push(0); at.push(s.from.clone()) }
+    let n = 1u64
+    for i in 0..steps.len() {
+        if seen[i] != 0 { continue }
+        let chain: Vec<u64> = [i]
+        seen[i] = 1
+        let j = waits[i]
+        while j != NOWHERE && seen[j] == 0 { chain.push(j); seen[j] = 1; j = waits[j] }
+        if j != NOWHERE && seen[j] == 1 {
+            let dir = parent_of(steps[j].from)
+            while taken(join(dir, "Vein is renaming $n")) { n += 1 }
+            let aside = join(dir, "Vein is renaming $n")
+            n += 1
+            out.push(Hop { of: j, from: at[j].clone(), to: aside.clone() })
+            at[j] = aside
+        }
+        for x in 0..chain.len() {
+            let c = chain[chain.len() - 1 - x]
+            out.push(Hop { of: c, from: at[c].clone(), to: steps[c].to.clone() })
+            seen[c] = 2
+        }
+    }
+    out
+}
+
+/// Takes the steps together. Nothing is written over, and when one fails those before it are taken back.
+pub fn run_renames(steps: Vec<Step>) -> Ran needs { std.sys.Fs } {
+    let hops = hops_of(steps)
+    let at: Vec<str> = []
+    for s in steps { at.push(s.from.clone()) }
+    // A name that only changes its capitals finds itself on most disks. Where capitals count, the other file is listed too.
+    let listed: Set<str> = Set.new()
+    let dirs: Set<str> = Set.new()
+    for h in hops {
+        let dir = parent_of(h.to)
+        if h.from.lower() != h.to.lower() || !dirs.insert(dir.clone()) { continue }
+        if (try std.sys.Fs.list(dir)).ok() is .Some(list) { for d in list { let _ = listed.insert(join(dir, d.name)) } }
+    }
+    for i in 0..hops.len() {
+        let h = hops[i]
+        let free = !taken(h.to) || (h.from.lower() == h.to.lower() && !listed.contains(h.to))
+        if free && (try std.sys.Fs.rename(h.from, h.to)) is .Ok(_) {
+            at[h.of] = h.to.clone()
+            let _ = listed.remove(h.from)
+            let _ = listed.insert(h.to.clone())
+            continue
+        }
+        for x in 0..i {
+            let b = hops[i - 1 - x]
+            if at[b.of] != b.to { continue }
+            let clear = !taken(b.from) || (b.from.lower() == b.to.lower() && !listed.contains(b.from))
+            if clear && (try std.sys.Fs.rename(b.to, b.from)) is .Ok(_) { at[b.of] = b.from.clone(); let _ = listed.remove(b.to); let _ = listed.insert(b.from.clone()) }
+        }
+        let net: Vec<Step> = []
+        for j in 0..steps.len() { if at[j] != steps[j].from { net.push(Step { from: steps[j].from.clone(), to: at[j].clone() }) } }
+        return Ran { net, failed: h.of }
+    }
+    Ran { net: steps.clone() }
+}
+
+/// Names of a step in the history, again or back. What is gone or in the way is left out, and the rest goes on.
+pub fn rename_again(mut a: App, ix: u64, forward: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let kept = a.past.nodes[ix].steps.clone()
+    let all: Vec<Step> = []
+    for s in kept { all.push(if forward { s.clone() } else { Step { from: s.to.clone(), to: s.from.clone() } }) }
+    let waits = waits_for(all)
+    let waiter: Vec<u64> = []
+    let out: Vec<bool> = []
+    for _ in all { waiter.push(NOWHERE); out.push(false) }
+    for i in 0..all.len() { if waits[i] != NOWHERE { waiter[waits[i]] = i } }
+    let drop: Vec<u64> = []
+    for i in 0..all.len() {
+        // In other capitals it can be the file itself. The run looks closer.
+        let own = waits[i] != NOWHERE || all[i].from.lower() == all[i].to.lower()
+        if !taken(all[i].from) || (!own && taken(all[i].to)) { drop.push(i) }
+    }
+    let done: Vec<Step> = []
+    let tries = 0u64
+    loop {
+        // One that stays where it is keeps its name from the one that waits for it.
+        while (try drop.pop()).ok() is .Some(i) {
+            if out[i] { continue }
+            out[i] = true
+            if waiter[i] != NOWHERE && taken(all[waiter[i]].to) { drop.push(waiter[i]) }
+        }
+        let steps: Vec<Step> = []
+        let of: Vec<u64> = []
+        for i in 0..all.len() { if !out[i] { steps.push(all[i].clone()); of.push(i) } }
+        if steps.is_empty() { break }
+        let r = run_renames(steps)
+        follow_all(mut a, r.net)
+        if r.failed != NOWHERE && r.net.is_empty() && tries < 20 { tries += 1; drop.push(of[r.failed]); continue }
+        for n in r.net { for i in of { if all[i].from == n.from && all[i].to == n.to { done.push(kept[i].clone()); break } } }
+        break
+    }
+    took(mut a, ix, forward, done, kept.len() - done.len())
+}
+
+// ---- what goes along
+
+/// Where a path is now, when it or a folder above it was renamed.
+fn moved_to(names: Map<str, str>, path: str) -> Option<str> {
+    let p = path.clone()
+    while p != "" {
+        if names.get_view(p) is .Some(to) { return .Some("$to${path[p.len()..]}") }
+        let up = parent_of(p)
+        if up == p { break }
+        p = up
+    }
+    .None
+}
+
+/// Tags, editors and panes go along with files that got new names, all at once, so names can be swapped.
+pub fn follow_all(mut a: App, steps: Vec<Step>) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if steps.is_empty() { return }
+    let names: Map<str, str> = Map.new()
+    for s in steps { let _ = names.insert(s.from.clone(), s.to.clone()) }
+    let tags: Vec<(str, str)> = []
+    for (path, _) in a.tags.entries() { if moved_to(names, path) is .Some(to) { tags.push((path.clone(), to)) } }
+    let lists: Vec<Vec<str>> = []
+    for (path, _) in tags { lists.push(a.tags.get(path) ?? []); let _ = a.tags.remove(path) }
+    for i in 0..tags.len() { let _ = a.tags.insert(tags[i].1.clone(), lists[i].clone()) }
+    for i in 0..a.bench.desks.len() { if moved_to(names, a.bench.desks[i].path) is .Some(to) { a.bench.desks[i].path = to } }
+    for i in 0..a.bench.lost.len() { if moved_to(names, a.bench.lost[i].path) is .Some(to) { a.bench.lost[i].path = to } }
+    for k in 0..a.panes.len() { if a.panes[k].editing != "" && moved_to(names, a.panes[k].editing) is .Some(to) { a.panes[k].editing = to } }
+    for id in pane_ids(a) { if a.pane_ix(id) is .Some(k) && moved_to(names, a.panes[k].path()) is .Some(to) { go(mut a, id, to) } }
+}

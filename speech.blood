@@ -1,0 +1,455 @@
+/// What spoken words mean, worked out by plain rules. No model reads them: each sentence is held against
+/// patterns people use ("search YouTube for …", "open …", "find my … from last month"), and one that fits
+/// none of them is handed back as it is, for the person to put right.
+///
+/// What was said goes to the web only when the words ask for that, or when a web page is in front.
+/// "My" things, files and folders are looked for on this computer.
+namespace vein
+
+@derive(Eq, Show)
+pub enum Meant {
+    Nothing
+    /// A search with the usual search engine.
+    Web(str)
+    /// An address to go to. `said` is what the window tells about it.
+    Page { url: str, said: str }
+    /// A search below a folder: `place` is the name of one of the sidebar's places, or "" for here.
+    /// `bare` when a kind or a time is all that was asked for.
+    Files { query: str, want: str, when: str, place: str, bare: bool }
+    /// Something in this folder, by its full name.
+    Enter(str)
+    Place(str)
+    Do(Act)
+    /// Screens down, or up when less than zero.
+    Scroll(i64)
+    Unclear(str)
+}
+
+/// What lies around the person as they speak.
+pub struct Near {
+    /// A web page is in front.
+    pub web: bool = false
+    pub names: Vec<str> = []
+    pub places: Vec<str> = []
+}
+
+struct Site { name: str, also: str, home: str, find: str }
+
+/// `also` holds what a name sounds like. Without `find` a site can be opened but not searched.
+const SITES: Vec<Site> = [
+    Site { name: "YouTube", also: "youtube utube yourtube atube", home: "https://www.youtube.com/", find: "https://www.youtube.com/results?search_query=" }
+    Site { name: "Google Maps", also: "googlemaps maps", home: "https://www.google.com/maps", find: "https://www.google.com/maps/search/?api=1&query=" }
+    Site { name: "Google Images", also: "googleimages images", home: "https://images.google.com/", find: "https://www.google.com/search?udm=2&q=" }
+    Site { name: "Google Drive", also: "googledrive", home: "https://drive.google.com/", find: "https://drive.google.com/drive/search?q=" }
+    Site { name: "Google Docs", also: "googledocs", home: "https://docs.google.com/document/", find: "" }
+    Site { name: "Google Sheets", also: "googlesheets", home: "https://docs.google.com/spreadsheets/", find: "" }
+    Site { name: "Google Calendar", also: "googlecalendar", home: "https://calendar.google.com/", find: "" }
+    Site { name: "Gmail", also: "gmail googlemail", home: "https://mail.google.com/", find: "https://mail.google.com/mail/u/0/#search/" }
+    Site { name: "Google", also: "google", home: "https://www.google.com/", find: "https://www.google.com/search?q=" }
+    Site { name: "Wikipedia", also: "wikipedia wiki", home: "https://en.wikipedia.org/", find: "https://en.wikipedia.org/w/index.php?search=" }
+    Site { name: "Amazon", also: "amazon", home: "https://www.amazon.com/", find: "https://www.amazon.com/s?k=" }
+    Site { name: "Reddit", also: "reddit readit", home: "https://www.reddit.com/", find: "https://www.reddit.com/search/?q=" }
+    Site { name: "GitHub", also: "github githhub", home: "https://github.com/", find: "https://github.com/search?q=" }
+    Site { name: "eBay", also: "ebay", home: "https://www.ebay.com/", find: "https://www.ebay.com/sch/i.html?_nkw=" }
+    Site { name: "Etsy", also: "etsy", home: "https://www.etsy.com/", find: "https://www.etsy.com/search?q=" }
+    Site { name: "IMDb", also: "imdb", home: "https://www.imdb.com/", find: "https://www.imdb.com/find/?q=" }
+    Site { name: "Netflix", also: "netflix", home: "https://www.netflix.com/", find: "https://www.netflix.com/search?q=" }
+    Site { name: "Spotify", also: "spotify", home: "https://open.spotify.com/", find: "https://open.spotify.com/search/" }
+    Site { name: "Twitch", also: "twitch", home: "https://www.twitch.tv/", find: "https://www.twitch.tv/search?term=" }
+    Site { name: "TikTok", also: "tiktok", home: "https://www.tiktok.com/", find: "https://www.tiktok.com/search?q=" }
+    Site { name: "Pinterest", also: "pinterest", home: "https://www.pinterest.com/", find: "https://www.pinterest.com/search/pins/?q=" }
+    Site { name: "Stack Overflow", also: "stackoverflow", home: "https://stackoverflow.com/", find: "https://stackoverflow.com/search?q=" }
+    Site { name: "Hugging Face", also: "huggingface", home: "https://huggingface.co/", find: "https://huggingface.co/models?search=" }
+    Site { name: "X", also: "twitter", home: "https://x.com/", find: "https://x.com/search?q=" }
+    Site { name: "Facebook", also: "facebook", home: "https://www.facebook.com/", find: "https://www.facebook.com/search/top?q=" }
+    Site { name: "LinkedIn", also: "linkedin", home: "https://www.linkedin.com/", find: "https://www.linkedin.com/search/results/all/?keywords=" }
+    Site { name: "Instagram", also: "instagram", home: "https://www.instagram.com/", find: "" }
+    Site { name: "Bing", also: "bing", home: "https://www.bing.com/", find: "https://www.bing.com/search?q=" }
+    Site { name: "DuckDuckGo", also: "duckduckgo", home: "https://duckduckgo.com/", find: "https://duckduckgo.com/?q=" }
+    Site { name: "Claude", also: "claude", home: "https://claude.ai/", find: "" }
+    Site { name: "ChatGPT", also: "chatgpt", home: "https://chatgpt.com/", find: "" }
+]
+
+/// Names the ear is told to expect, so they are heard as names.
+pub const SITE_NAMES: str = "YouTube GitHub Wikipedia Reddit Amazon Google Gmail Netflix Spotify PDF PDFs"
+
+const ENDINGS: str = "com org net edu gov io dev app ai co uk us ca de fr es it nl eu au nz jp in br mx tv me fm info biz xyz site online store shop blog wiki news gg so to ly sh page cloud tech world live studio art games"
+
+/// A word as it was said, and in small letters without the marks around it.
+struct Word { raw: str, key: str }
+
+priv fn is_mark(c: u8) -> bool { c == '.' || c == ',' || c == '?' || c == '!' || c == ';' || c == ':' || c == '"' || c == '(' || c == ')' }
+
+priv fn word(raw: str) -> Word {
+    let from = 0u64
+    let to = raw.len()
+    while from < to && (is_mark(raw.byte(from)) && !(raw.byte(from) == '.' && from + 1 < to && !is_mark(raw.byte(from + 1)))) { from += 1 }
+    while to > from && is_mark(raw.byte(to - 1)) { to -= 1 }
+    let bare: str = raw[from..to].clone()
+    Word { raw: bare.clone(), key: bare.lower().replace("’", "'") }
+}
+
+priv fn words_in(said: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for r in said.replace("\n", " ").replace("…", " ").split(" ") {
+        let w = word(r)
+        if w.key == "" { continue }
+        // The ear now and then runs the first two words together: "OpenWikipedia.org".
+        if out.is_empty() {
+            let cut = 0u64
+            for v in ["open", "search", "find", "google"] { if w.key.starts_with(v) && w.key.len() > v.len() && w.raw.byte(v.len()) >= 'A' && w.raw.byte(v.len()) <= 'Z' { cut = v.len() } }
+            if cut > 0 { out.push(word(w.raw[0..cut])); out.push(word(w.raw[cut..])); continue }
+        }
+        out.push(w)
+    }
+    out
+}
+
+/// How many words `w` begins with from `phrase`, counted from `at`; 0 when it does not.
+priv fn begins(w: Vec<Word>, at: u64, phrase: str) -> u64 {
+    let p: Vec<str> = phrase.split(" ")
+    if at + p.len() > w.len() { return 0 }
+    for i in 0..p.len() { if w[at + i].key != p[i] { return 0 } }
+    p.len()
+}
+priv fn begins_any(w: Vec<Word>, at: u64, list: Vec<str>) -> u64 {
+    let best = 0u64
+    for p in list { let n = begins(w, at, p); if n > best { best = n } }
+    best
+}
+priv fn part(w: Vec<Word>, from: u64, to: u64) -> Vec<Word> { let out: Vec<Word> = []; for i in from..to { if i < w.len() { out.push(Word { raw: w[i].raw.clone(), key: w[i].key.clone() }) } }; out }
+priv fn raw_of(w: Vec<Word>) -> str { let s = ""; for x in w { if s != "" { s.push(" ") }; s.push(x.raw) }; s }
+priv fn key_of(w: Vec<Word>) -> str { let s = ""; for x in w { if s != "" { s.push(" ") }; s.push(x.key) }; s }
+
+/// Letters and digits only.
+priv fn letters(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s.lower()) { if is_digit(b) || (b >= 'a' && b <= 'z') || b >= 128 { out.push(b) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Letters to change, add or drop to make one word of the other. Stops counting at 3.
+pub fn apart(a: str, b: str) -> u64 {
+    if (if a.len() > b.len() { a.len() - b.len() } else { b.len() - a.len() }) > 2 { return 3 }
+    let row: Vec<u64> = []
+    for j in 0..b.len() + 1 { row.push(j) }
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let up = row[j + 1]
+            let best = corner + (if a.byte(i) == b.byte(j) { 0 } else { 1 })
+            if up + 1 < best { best = up + 1 }
+            if row[j] + 1 < best { best = row[j] + 1 }
+            row[j + 1] = best
+            corner = up
+        }
+    }
+    if row[b.len()] > 3 { 3 } else { row[b.len()] }
+}
+priv fn sounds(a: str, b: str) -> bool { a == b || (b.len() >= 6 && a.len() >= 5 && apart(a, b) <= (if b.len() >= 9 { 2 } else { 1 })) }
+
+/// The site these words name, all of them together.
+priv fn site_of(w: Vec<Word>) -> Option<u64> {
+    if w.is_empty() || w.len() > 3 { return .None }
+    let s = letters(key_of(w))
+    for exact in [true, false] {
+        for i in 0..SITES.len() { for n in SITES[i].also.split(" ") { if if exact { s == n } else { sounds(s, n) } { return .Some(i) } } }
+    }
+    .None
+}
+
+priv fn at_site(i: u64, q: str) -> Meant { .Page { url: "${SITES[i].find}${encoded(q, "-_.")}", said: "Searched ${SITES[i].name} for “$q”." } }
+priv fn on_web(q: str) -> Meant { .Web(q.clone()) }
+
+/// An address the way people say it: "github dot com slash explore".
+priv fn address_in(w: Vec<Word>) -> str {
+    let s = ""
+    for x in w { s.push(match x.key { "dot" => ".", "slash" => "/", "dash" | "hyphen" => "-", _ => x.key }) }
+    if s.starts_with("https://") || s.starts_with("http://") { return web_address(s) }
+    let host: str = s.split("/")[0].clone()
+    let bits: Vec<str> = host.split(".")
+    if bits.len() < 2 || !one_of(ENDINGS, bits[bits.len() - 1]) { return "" }
+    // A known name with a slip in it is that name.
+    for t in SITES { if t.home.contains(".${bits[bits.len() - 1]}") { for n in t.also.split(" ") { if n.len() >= 8 && bits[bits.len() - 2] != n && apart(bits[bits.len() - 2], n) == 1 { return web_address(s.replace(bits[bits.len() - 2], n)) } } } }
+    web_address(s)
+}
+
+const POLITE: Vec<str> = ["hey vein", "hey vain", "okay vein", "ok vein", "vein", "please", "okay", "ok", "um", "uh", "so", "hey", "can you", "could you", "would you", "will you", "i want to", "i want you to", "i'd like to", "i need to", "i need you to", "let's", "just"]
+/// The start of an order given while the words would otherwise be typed.
+const CALLS: Vec<str> = ["hey vein", "hey vain", "hey vane", "okay vein", "ok vein", "vein"]
+
+priv fn asked_words(said: str) -> Vec<Word> {
+    let w = words_in(said)
+    loop {
+        let n = begins_any(w, 0, POLITE)
+        if n == 0 || n == w.len() { break }
+        w = part(w, n, w.len())
+    }
+    while w.len() > 1 && (w[w.len() - 1].key == "please" || w[w.len() - 1].key == "thanks") { w = part(w, 0, w.len() - 1) }
+    w
+}
+
+/// Whether someone who is dictating spoke to Vein itself: "Hey Vein, go back".
+pub fn calls_vein(said: str) -> bool { let w = words_in(said); let n = begins_any(w, 0, CALLS); n > 0 && n < w.len() }
+
+priv fn order(k: str) -> Meant {
+    match k {
+        "cancel" | "never mind" | "nevermind" | "stop" | "stop listening" => .Nothing
+        "go back" | "back" | "previous page" => .Do(.Back)
+        "go forward" | "forward" | "next page" => .Do(.Forward)
+        "go up" | "up a folder" | "up one folder" | "parent folder" => .Do(.Up)
+        "refresh" | "reload" | "reload the page" | "refresh the page" | "reload this page" | "refresh this page" => .Do(.Refresh)
+        "new tab" | "open a new tab" | "open new tab" => .Do(.NewTab)
+        "close tab" | "close this tab" | "close the tab" => .Do(.CloseTab)
+        "next tab" | "switch tabs" => .Do(.NextTab)
+        "close this" | "close pane" | "close this pane" => .Do(.ClosePane)
+        "open a web page" | "open the browser" | "open browser" | "web browser" | "open the web browser" => .Do(.Web)
+        "split" | "split right" | "split the window" => .Do(.SplitRight)
+        "split down" => .Do(.SplitDown)
+        "list view" | "show as list" | "show as a list" => .Do(.AsList)
+        "grid view" | "show as grid" | "show as a grid" | "icon view" => .Do(.AsGrid)
+        "column view" | "show as columns" => .Do(.AsCols)
+        "show hidden files" | "hide hidden files" => .Do(.Hidden)
+        "hide sidebar" | "show sidebar" | "hide the sidebar" | "show the sidebar" => .Do(.Sidebar)
+        "dark mode" | "light mode" => .Do(.Light)
+        "change the colors" | "change colors" | "colors" => .Do(.Colors)
+        "what fills the disk" | "what fills my disk" | "show disk space" => .Do(.RoomDisk)
+        "what fills this folder" => .Do(.RoomHere)
+        "show history" | "show my history" => .Do(.Trail)
+        "select all" | "select everything" => .Do(.SelectAll)
+        "new folder" | "make a new folder" | "create a folder" | "create a new folder" => .Do(.NewFolder)
+        "new document" | "new word document" | "write a document" | "create a document" => .Do(.NewDoc)
+        "new spreadsheet" | "create a spreadsheet" | "make a spreadsheet" => .Do(.NewSheet)
+        "new presentation" | "create a presentation" | "make a presentation" => .Do(.NewSlides)
+        "rename" | "rename this" | "rename it" | "rename this file" => .Do(.Rename)
+        "delete this" | "delete it" | "delete this file" | "delete these" => .Do(.Delete)
+        "copy" | "copy this" | "copy it" => .Do(.Copy)
+        "paste" | "paste it" | "paste here" => .Do(.Paste)
+        "undo" | "undo that" => .Do(.Undo)
+        "redo" | "redo that" => .Do(.Redo)
+        "open" | "open this" | "open it" | "open this file" => .Do(.Open)
+        "play" | "pause" | "play this" | "play it" => .Do(.PlayPause)
+        "zoom in" | "bigger" | "make it bigger" => .Do(.ZoomIn)
+        "zoom out" | "smaller" | "make it smaller" => .Do(.ZoomOut)
+        "scroll down" | "page down" | "keep scrolling" | "down" => .Scroll(1)
+        "scroll up" | "page up" | "up" => .Scroll(0 - 1)
+        "scroll to the top" | "go to the top" | "top of the page" => .Scroll(0 - 1000)
+        "scroll to the bottom" | "go to the bottom" | "bottom of the page" => .Scroll(1000)
+        _ => .Unclear("")
+    }
+}
+
+const HERE: Vec<str> = ["on my computer", "on this computer", "on my mac", "on this mac", "on my pc", "on this pc", "on my laptop", "in my files", "in this folder", "in here", "on my desktop"]
+
+/// The words that tie a search to this computer, whatever verb comes first.
+priv fn is_mine(w: Vec<Word>) -> bool {
+    if w.is_empty() { return false }
+    if w[0].key == "my" || one_of("file files folder folders", w[0].key) || one_of("file files folder folders", w[w.len() - 1].key) { return true }
+    if w.len() > 1 && w[0].key == "the" && one_of("file files folder", w[1].key) { return true }
+    for i in 0..w.len() { if begins_any(w, i, HERE) > 0 { return true } }
+    false
+}
+priv fn names_files(w: Vec<Word>) -> bool {
+    if is_mine(w) { return true }
+    for x in w { if one_of("file files folder folders pdf pdfs document documents docs spreadsheet spreadsheets screenshot screenshots my", x.key) { return true } }
+    false
+}
+
+const TIMES: Vec<(str, str)> = [("today", "today"), ("yesterday", "yesterday"), ("this week", "this week"), ("last week", "last week"), ("the last week", "last week"), ("the past week", "last week"), ("this month", "this month"), ("last month", "last month"), ("the last month", "last month"), ("the past month", "last month"), ("this year", "this year"), ("last year", "last year"), ("recently", "this month"), ("lately", "this month")]
+
+/// A search of files: takes out when, what kind and where, and leaves the words to look for.
+priv fn files_for(w: Vec<Word>, near: Near) -> Meant {
+    let left: Vec<Word> = []
+    let when = ""
+    let place = ""
+    let i = 0u64
+    while i < w.len() {
+        let n = begins_any(w, i, HERE)
+        if n > 0 { if w[i + n - 1].key == "desktop" { place = "Desktop" }; i += n; continue }
+        // "from last month", "since yesterday", or the time alone.
+        let skip = if i + 1 < w.len() && one_of("from since of in", w[i].key) { 1u64 } else { 0 }
+        let got = 0u64
+        for t in TIMES { let m = begins(w, i + skip, t.0); if m > got { got = m; when = t.1.clone() } }
+        if got > 0 { i += skip + got; continue }
+        // "in downloads", "in my documents folder"
+        if one_of("in from inside", w[i].key) && i + 1 < w.len() {
+            let j = i + 1
+            if one_of("my the", w[j].key) && j + 1 < w.len() { j += 1 }
+            let hit = ""
+            for p in near.places { if letters(p) == letters(w[j].key) { hit = p.clone() } }
+            if hit != "" { place = hit; i = j + 1; if i < w.len() && w[i].key == "folder" { i += 1 }; continue }
+        }
+        left.push(Word { raw: w[i].raw.clone(), key: w[i].key.clone() })
+        i += 1
+    }
+    let want = ""
+    let kind_word = ""
+    let words: Vec<str> = []
+    for k in 0..left.len() {
+        let x = left[k].key.clone()
+        let about = k > 0 && one_of("file files folder one", left[k - 1].key)
+        if one_of("the my a an all any some file files me of", x) || x == "called" || x == "named" || (x == "call" && about) || (one_of("about with", x) && words.is_empty()) { continue }
+        let kind = match x {
+            "photo" | "photos" | "picture" | "pictures" | "image" | "images" | "screenshot" | "screenshots" => "image"
+            "video" | "videos" | "movie" | "movies" | "film" | "films" => "video"
+            "song" | "songs" | "music" | "recording" | "recordings" | "audio" => "audio"
+            "document" | "documents" | "doc" | "docs" | "pdf" | "pdfs" | "spreadsheet" | "spreadsheets" => "document"
+            "folder" | "folders" => "folder"
+            _ => ""
+        }
+        if kind == "" { words.push(left[k].raw.clone()); continue }
+        if want == "" { want = kind.clone(); kind_word = x.clone() }
+        // These two are in the names of the files themselves.
+        if x == "pdf" || x == "pdfs" { words.push("pdf") } else if x == "screenshot" || x == "screenshots" { words.push("screenshot") }
+    }
+    let query = ""
+    for s in words { if query != "" { query.push(" ") }; query.push(s) }
+    let bare = query == ""
+    if bare { query = if kind_word != "" { kind_word } else if when != "" { "files" } else { "" } }
+    if query == "" { return .Unclear(raw_of(w)) }
+    .Files { query, want, when, place, bare }
+}
+
+/// A file name without its ending, as letters.
+priv fn stem(n: str) -> str { let e = ext_of(n); letters(if e != "" && n.len() > e.len() + 1 { n[0..n.len() - e.len() - 1].clone() } else { n.clone() }) }
+
+/// Something in sight by that name: a place in the sidebar, or a file or folder here.
+priv fn in_sight(w: Vec<Word>, near: Near) -> Meant {
+    let v = part(w, 0, w.len())
+    while v.len() > 1 && one_of("the my this", v[0].key) { v = part(v, 1, v.len()) }
+    let full = letters(key_of(v))
+    while v.len() > 1 && one_of("folder file document", v[v.len() - 1].key) { v = part(v, 0, v.len() - 1) }
+    while v.len() > 1 && one_of("folder file called named", v[0].key) { v = part(v, 1, v.len()) }
+    let short = letters(key_of(v))
+    if short == "" { return .Nothing }
+    for p in near.places { if letters(p) == short || letters(p) == full { return .Place(p.clone()) } }
+    for n in near.names { if letters(n) == short || letters(n) == full { return .Enter(n.clone()) } }
+    for n in near.names { if stem(n) == short { return .Enter(n.clone()) } }
+    // One name that holds every word, and no other that does.
+    let found: Vec<str> = []
+    for n in near.names { let all = true; let l = letters(n); for x in v { if !l.contains(letters(x.key)) { all = false } }; if all { found.push(n.clone()) } }
+    if found.len() == 1 && short.len() >= 3 { return .Enter(found[0].clone()) }
+    for p in near.places { if short.len() >= 6 && apart(letters(p), short) == 1 { return .Place(p.clone()) } }
+    for n in near.names { if short.len() >= 6 && apart(stem(n), short) == 1 { return .Enter(n.clone()) } }
+    .Nothing
+}
+
+/// Things nobody keeps in a folder.
+priv fn is_worldly(w: Vec<Word>) -> bool {
+    for i in 0..w.len() { if one_of("weather news flight flights hotel hotels restaurant restaurants", w[i].key) || begins_any(w, i, ["near me", "nearby", "for sale"]) > 0 { return true } }
+    false
+}
+
+/// Takes "in a new tab" out of what was said, and tells whether it was there.
+pub fn new_tab_first(said: str) -> (str, bool) {
+    let w = asked_words(said)
+    let n = w.len()
+    let front = begins_any(w, 0, ["open a new tab and", "new tab and", "open new tab and", "in a new tab"])
+    if front > 0 && front < n { return (raw_of(part(w, front, n)), true) }
+    for back in [4u64, 3] { if n > back && begins_any(w, n - back, ["in a new tab", "in new tab"]) == back { return (raw_of(part(w, 0, n - back)), true) } }
+    (said.clone(), false)
+}
+
+const QUESTIONS: str = "what what's whats who who's whos when when's where where's wheres why how how's which is are does do did can will should weather"
+
+pub fn understand(said: str, near: Near) -> Meant {
+    let w = asked_words(said)
+    if w.is_empty() { return .Nothing }
+    let done = order(key_of(w))
+    if !(done is .Unclear(_)) { return done }
+    let all = raw_of(w)
+    let n = w.len()
+
+    // "Directions to the airport"
+    let way = begins_any(w, 0, ["directions to", "get directions to", "give me directions to", "show me directions to", "navigate to", "how do i get to", "how to get to"])
+    if way > 0 && way < n { let q = raw_of(part(w, way, n)); return .Page { url: "https://www.google.com/maps/dir/?api=1&destination=${encoded(q, "-_.")}", said: "Directions to $q." } }
+
+    // "Search YouTube for lo-fi beats", "search downloads for the budget"
+    let verb = begins_any(w, 0, ["search", "search on", "search in", "look on", "look in", "look up on", "check", "find on"])
+    if verb > 0 {
+        for i in verb + 1..n {
+            if w[i].key != "for" || i + 1 >= n { continue }
+            let who = part(w, verb, i)
+            let q = part(w, i + 1, n)
+            if one_of("the my", who[0].key) && who.len() > 1 { who = part(who, 1, who.len()) }
+            let k = key_of(who)
+            if one_of("web internet online", k) { return on_web(raw_of(q)) }
+            if site_of(who) is .Some(s) && SITES[s].find != "" { return at_site(s, raw_of(q)) }
+            if one_of("computer files mac pc", k) || k == "this folder" || k == "this computer" || k == "here" { return files_for(q, near) }
+            for p in near.places { if letters(p) == letters(k) || "${letters(p)}folder" == letters(k) {
+                let f = files_for(q, near)
+                return if f is .Files { query, want, when, place, bare } { .Files { query: query.clone(), want: want.clone(), when: when.clone(), place: p.clone(), bare } } else { f }
+            } }
+            break
+        }
+    }
+
+    // "… on Wikipedia", with or without a verb in front
+    if n > 2 && !one_of(QUESTIONS, w[0].key) {
+        for i in [n - 2, n - 3] {
+            if i == 0 || i >= n || !one_of("on in", w[i].key) { continue }
+            let tail = part(w, i + 1, n)
+            let front = begins_any(w, 0, ["search for", "search", "look up", "look for", "find", "find me", "show me", "google", "play", "watch"])
+            if front < i && site_of(tail) is .Some(s) && SITES[s].find != "" { return at_site(s, raw_of(part(w, front, i))) }
+        }
+    }
+
+    // "Go to github dot com", "open downloads"
+    let move_to = begins_any(w, 0, ["go to", "goto", "take me to", "visit", "bring up", "pull up", "navigate to", "open", "open up", "launch", "go into", "show me the website"])
+    if move_to > 0 && move_to < n {
+        let what = part(w, move_to, n)
+        // "Go to YouTube and search for cats"
+        for i in 1..what.len() {
+            let then = begins_any(what, i, ["and search for", "and search", "and look up", "and look for", "and find", "and play"])
+            if then > 0 && i + then < what.len() && site_of(part(what, 0, i)) is .Some(s) && SITES[s].find != "" { return at_site(s, raw_of(part(what, i + then, what.len()))) }
+        }
+        let seen = in_sight(what, near)
+        if !(seen is .Nothing) { return seen }
+        for from in [0u64, 1] {
+            if from >= what.len() || (from == 1 && what[0].key != "the") { continue }
+            let rest = part(what, from, what.len())
+            if rest.len() > 1 && one_of("website site page homepage", rest[rest.len() - 1].key) { rest = part(rest, 0, rest.len() - 1) }
+            let url = address_in(rest)
+            if url != "" { return .Page { url, said: "Opened ${host_of(url)}." } }
+            if site_of(rest) is .Some(s) { return .Page { url: SITES[s].home.clone(), said: "Opened ${SITES[s].name}." } }
+        }
+        if is_mine(what) { return files_for(what, near) }
+        let opens = w[0].key == "open" || w[0].key == "launch" || w[0].key == "go" && w[1].key == "into"
+        return if opens && !near.web { .Unclear(all) } else { on_web(raw_of(what)) }
+    }
+
+    // Words that name the web.
+    let web = begins_any(w, 0, ["google", "google for", "search the web for", "search the internet for", "search online for", "search google for", "web search for", "web search", "duckduckgo"])
+    if web > 0 && web < n { return if w[0].key == "google" { .Page { url: "https://www.google.com/search?q=${encoded(raw_of(part(w, web, n)), "-_.")}", said: "Searched Google for “${raw_of(part(w, web, n))}”." } } else { on_web(raw_of(part(w, web, n))) } }
+
+    // "Find" and "show me" mean files, unless a page is in front.
+    let find = begins_any(w, 0, ["find", "find me", "show me", "show", "locate", "where is", "where's", "where are", "where did i put", "where did i save", "look for", "get me", "give me"])
+    if find > 0 && find < n {
+        let what = part(w, find, n)
+        let asks = w[0].key.starts_with("where")
+        if is_worldly(what) && !is_mine(what) { return on_web(if asks { all } else { raw_of(what) }) }
+        if names_files(what) || begins(w, 0, "where did i") > 0 || (!asks && !near.web) { return files_for(what, near) }
+        return on_web(if asks { all } else { raw_of(what) })
+    }
+
+    // "Search for" means the web, unless it is about something of the person's own.
+    let search = begins_any(w, 0, ["search for", "search", "look up", "search up", "do a search for", "run a search for"])
+    if search > 0 && search < n {
+        let what = part(w, search, n)
+        return if is_mine(what) { files_for(what, near) } else { on_web(raw_of(what)) }
+    }
+
+    if n > 1 && one_of(QUESTIONS, w[0].key) && !is_mine(part(w, 1, n)) { return on_web(all) }
+
+    let url = address_in(w)
+    if url != "" { return .Page { url, said: "Opened ${host_of(url)}." } }
+    // "YouTube lo-fi beats": only for sites that are nothing else in English.
+    if site_of(part(w, 0, 1)) is .Some(s) {
+        if n == 1 { return .Page { url: SITES[s].home.clone(), said: "Opened ${SITES[s].name}." } }
+        if one_of("YouTube Wikipedia Reddit Gmail", SITES[s].name) { return at_site(s, raw_of(part(w, 1, n))) }
+    }
+    let seen = in_sight(w, near)
+    if n <= 3 && !(seen is .Nothing) { return seen }
+    if near.web { on_web(all) } else { .Unclear(all) }
+}

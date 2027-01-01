@@ -1,0 +1,1055 @@
+/// Editing files inside a pane.
+///
+/// The editor is one page (`editor/`), shown by the browser the web panes use. Each file being edited has a
+/// `Desk`: a page of its own, which outlives its pane until everything in it is saved. Vein hands the file over
+/// in pieces, and takes the changed file back the same way, so only Vein ever touches the disk. The page's title
+/// says whether something changed or waits to be taken; everything else is a question and an answer.
+namespace vein
+
+/// Larger files would take the page's whole memory.
+pub const MOST_EDIT: u64 = 209715200
+/// Models come as bare numbers, and a page holds more of those. Saving ends a little below this.
+pub const MOST_SCENE: u64 = 402653184
+/// What the files that lie beside a model and belong to it may add up to.
+const MOST_BESIDE: u64 = 536870912
+/// What earlier versions of edited files may take up in all.
+pub const MOST_KEPT: u64 = 4294967296
+/// A multiple of 3, so every piece but the last fills its base64 exactly; and of 4 on the way back.
+const PIECE_IN: u64 = 600000
+const PIECE_OUT: u64 = 491520
+const EDITOR_MARK: str = "VEINEDT1"
+
+@derive(Copy, Eq)
+enum Phase { Boot, Feed, Idle, Take, Beside }
+
+pub struct Desk {
+    /// The number of its page, for the browser.
+    pub id: u64
+    /// The pane it is in, or 0 once that is gone.
+    pub pane: u64
+    pub path: str
+    /// Size and time of the file when it was read or last saved.
+    pub stamp: str = ""
+    pub fixed: bool = false
+    phase: Phase = .Boot
+    open: bool = false
+    bytes: Vec<u8> = []
+    sent: u64 = 0
+    /// The file is still being turned into something the page can read.
+    pub cooking: bool = false
+    /// The page asked for files that lie beside this one: their names, and what is left to hand over.
+    need: bool = false
+    lacks: Vec<str> = []
+    given: u64 = 0
+    /// The question the page has not answered yet.
+    no: u64 = 0
+    waiting: bool = false
+    got: bool = false
+    reply: str = ""
+    since: u64 = 0
+    /// From the page's title.
+    pub ready: bool = false
+    pub failed: bool = false
+    pub dirty: bool = false
+    turn: u64 = 0
+    size: u64 = 0
+    bad: u64 = 0
+    /// What of that has been dealt with.
+    turn_seen: u64 = 0
+    bad_seen: u64 = 0
+    /// The changed file, on its way in. `to` is a name when it is a copy in another format.
+    named: bool = false
+    to: str = ""
+    /// That copy takes the place of the file from here on, because the file's own kind cannot hold what changed.
+    own: bool = false
+    /// The last file it became.
+    made: str = ""
+    into: Vec<u8> = []
+    /// Someone wants it saved, and since when the page has been asked.
+    pub want: bool = false
+    asked: u64 = 0
+    /// It closes as soon as nothing is unsaved.
+    pub leave: bool = false
+    looked: bool = false
+    drop: bool = false
+    /// Why the last try to save did not work.
+    pub stuck: str = ""
+    /// The last save someone asked for came to nothing.
+    missed: bool = false
+    /// When a person heard that it could not be saved on the way out. Closing Vein again soon leaves without it.
+    heard: u64 = 0
+    let_go: bool = false
+    warned: bool = false
+    /// The look its page was last told, as `App.page_look` writes it.
+    worn: str = ""
+    /// An agent changed something no person has said yes to.
+    pub by_agent: bool = false
+    /// What is unsaved in it also lies on the disk, for when Vein or the machine stops without warning.
+    draft: str = ""
+    noted: str = ""
+    /// It started from such a draft of an earlier run, which stays until a new one or a save takes its place.
+    pub back: bool = false
+    old: str = ""
+    order: str = ""
+    order_no: u64 = 0
+    order_sent: bool = false
+    order_at: u64 = 0
+    answer: str = ""
+    answer_no: u64 = 0
+    /// The file is only shown. Nothing is ever taken from such a page, and the next file shown takes its place.
+    pub look: bool = false
+    /// What the page was last told about that.
+    told: bool = false
+    /// It got another file while a question was still open.
+    anew: bool = false
+    /// Since when nobody sees it.
+    rest: u64 = 0
+}
+
+/// Unsaved work of a run that ended badly, waiting for its file to be edited again.
+pub struct Lost { pub path: str, pub stamp: str, pub file: str, pub by_agent: bool = false }
+
+pub struct Bench {
+    pub lost: Vec<Lost> = []
+    pub desks: Vec<Desk> = []
+    /// The name of the person here, for comments and tracked changes.
+    pub who: str = ""
+    /// The file the next `load` opens for editing.
+    pub next: str = ""
+    /// Vein's own program file, the folder for its settings, and the editor page once it is found.
+    pub me: str = ""
+    pub dir: str = ""
+    page: str = ""
+    pub shutting: bool = false
+}
+
+/// Files the editor has tools for. Everything that is text comes on top of these.
+const EDITS: str = "docx docm dotx xlsx xlsm xltx pptx pptm potx ppsx csv tsv md markdown mdx pdf svg png jpg jpeg jpe jfif gif bmp webp psd psb tif tiff tga qoi ppm pgm pbm pnm pam ico cur $SCENES"
+/// 3D files. The page turns those that cannot hold a change into a .glb beside them.
+const SCENES: str = "glb gltf vrm obj stl ply fbx blend"
+
+pub fn can_edit(name: str, kind: Kind) -> bool { kind is .Text | .Markdown | .Table | .Edit || " $EDITS ".contains(" ${ext_of(name)} ") }
+
+/// Files this page draws better than the system's own preview, and on every computer the same.
+const SHOWS: str = "docx docm dotx xlsx xlsm xltx pptx pptm potx ppsx odt ott ods ots odp otp vsdx vstx msg eml ttf otf woff woff2 svg avif ico exr jxl pbm pnm pam cur"
+/// These too, where the system cannot. A Mac draws them well by itself, with charts and all.
+const SHOWS_OLD: str = "doc dot xls xlt ppt pps pot rtf"
+/// Larger ones would keep someone who only looks around waiting.
+const MOST_SHOWN: u64 = 52428800
+/// How long the page for looking waits for the next file.
+const REST: u64 = 60000000000
+
+/// Files that are more than text, and so are nothing yet when they are empty.
+pub fn has_tools(name: str) -> bool { " $EDITS ".contains(" ${ext_of(name)} ") }
+
+pub fn Pane.can_edit(p: Pane) -> bool {
+    if p.kind is .Folder | .Web | .App | .Archive { return false }
+    can_edit(leaf_of(p.path()), p.kind) || (p.kind is .Binary && !p.doc.hex && !p.doc.lines.is_empty())
+}
+
+pub fn App.desk_ix(a: App, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..a.bench.desks.len() { if a.bench.desks[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn App.desk_of(a: App, p: Pane) -> Option<u64> { a.desk_ix(p.desk) }
+
+/// The number the system knows a pane's guest by.
+/// Chromium would show this. A file the system can show as well does not wait.
+pub fn Pane.waits_for_engine(p: Pane) -> bool { if p.kind is .Web | .Edit { p.state == STATE_NO_ENGINE } else { p.no_page && p.state == STATE_FAILED } }
+pub fn Pane.guest(p: Pane) -> u64 { if p.desk != 0 { p.desk } else { p.id } }
+
+pub fn App.unsaved(a: App, p: Pane) -> bool { if a.desk_of(p) is .Some(i) { a.bench.desks[i].dirty } else { false } }
+
+/// Size and time of a file, or nothing when it is not there.
+pub fn mark_of(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(s) { "${s.len}|${s.modified.ns}" } else { "" }
+}
+
+// ---- starting and stopping
+
+/// Turns editing on for the file in a pane, or for the one picked in a folder; and off again.
+pub fn toggle_edit(mut a: App, id: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { return }
+    if a.panes[k].kind is .Edit { stop_edit(mut a, id, false); return }
+    let s = subjects(a.panes[k])
+    if s.is_empty() { a.note = "Pick a file to edit."; return }
+    let path = s[0].clone()
+    if a.panes[k].kind is .Folder { if !can_edit(leaf_of(path), kind_of(leaf_of(path), false)) || !((try std.sys.Fs.stat(path)).ok() is .Some(i) && i.kind is .File) { a.note = "Vein cannot edit this kind of file yet."; return } }
+    else if !a.panes[k].can_edit() { a.note = "Vein cannot edit this kind of file yet."; return }
+    edit_at(mut a, id, path)
+}
+
+/// Opens `path` for editing: in this pane when it shows the file, else the way a folder opens files.
+pub fn edit_at(mut a: App, id: u64, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    // One file has one editor. A second one would only write over the first.
+    for t in 0..a.tabs.len() {
+        let all: Vec<u64> = []
+        Tree.leaves(a.tabs[t].tree, mut all)
+        for p in all { if a.pane_ix(p) is .Some(k) && a.panes[k].kind is .Edit && a.panes[k].path() == path { a.tab = t; a.tabs[t].focus = p; return } }
+    }
+    let .Some(k) = a.pane_ix(id) else { return }
+    let _ = a.shown.insert(path.clone())
+    a.bench.next = path.clone()
+    a.note = ""
+    // A pane of this tab that shows the file already is where it gets edited.
+    let at = if a.panes[k].path() == path { id } else { 0 }
+    for p in a.file_panes() { if at == 0 && a.pane_ix(p) is .Some(z) && a.panes[z].path() == path { at = p } }
+    if at != 0 { load(mut a, at); a.tabs[a.tab].focus = at }
+    else if a.beside && a.panes[k].kind is .Folder { let to = go_beside(mut a, id, path, false); a.tabs[a.tab].focus = to }
+    else { go(mut a, id, path) }
+    a.bench.next = ""
+}
+
+/// Back to looking at the file. What was changed is saved first, unless it is to be dropped.
+pub fn stop_edit(mut a: App, id: u64, dropped: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { return }
+    if a.desk_of(a.panes[k]) is .Some(i) { a.bench.desks[i].drop = dropped }
+    a.panes[k].editing = ""
+    load(mut a, id)
+}
+
+pub fn save_edit(mut a: App, id: u64) {
+    if a.pane_ix(id) is .Some(k) && a.desk_of(a.panes[k]) is .Some(i) { a.bench.desks[i].want = true; a.bench.desks[i].missed = false; a.bench.desks[i].by_agent = false }
+}
+
+/// Puts a desk into a pane. One that is still saving, or could not, is taken up again.
+pub fn sit_down(mut a: App, k: u64, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let id = a.panes[k].id
+    a.panes[k].kind = .Edit
+    a.panes[k].editing = path.clone()
+    a.panes[k].entries = []
+    a.panes[k].order = []
+    let scene = " $SCENES ".contains(" ${ext_of(leaf_of(path))} ")
+    let most = if scene { MOST_SCENE } else { MOST_EDIT }
+    if a.panes[k].size > most { a.panes[k].error = "This file is too large to edit here: ${size_text(a.panes[k].size)}. Up to ${size_text(most)} works."; return }
+    let mark = mark_of(path)
+    let at: Option<u64> = .None
+    for i in 0..a.bench.desks.len() {
+        let d = a.bench.desks[i]
+        // The page that showed the file becomes its editor, unless unsaved work or another page of it waits.
+        if d.look && (at is .Some(_) || a.lost_of(path) is .Some(_)) { continue }
+        if d.path == path && d.pane == 0 && d.stamp == mark && !d.drop { at = .Some(i) }
+    }
+    if at is .None {
+        let bytes: Vec<u8> = []
+        let found: Option<Lost> = .None
+        for j in 0..a.bench.lost.len() {
+            if a.bench.lost[j].path != path { continue }
+            if (try std.sys.Fs.read(a.bench.lost[j].file)).ok() is .Some(b) { bytes = b; found = .Some(a.bench.lost[j].clone()) }
+            let _ = (try a.bench.lost.remove(j)).ok()
+            break
+        }
+        // Only Vein reads Blender's files. It does so beside the window, and hands the page a scene.
+        let cooking = found is .None && ext_of(leaf_of(path)) == "blend"
+        if found is .None && !cooking { match try read_head(path, most) {
+            .Ok(b) => bytes = b
+            .Err(_) => { a.panes[k].error = "This file could not be read. Another program may be using it."; return }
+        } }
+        let n = a.next
+        a.next += 1
+        // A folder inside an archive is a copy, and nothing goes back into the archive.
+        a.bench.desks.push(Desk { id: n, pane: id, path: path.clone(), stamp: mark, bytes, fixed: a.pack_of(path) != "", cooking })
+        if cooking { a.trips.push(Trip { path: path.clone(), desk: n }) }
+        at = .Some(a.bench.desks.len() - 1)
+        if found is .Some(l) {
+            let i = a.bench.desks.len() - 1
+            // Whoever changed the file since then is noticed by its old size and time.
+            a.bench.desks[i].stamp = l.stamp.clone()
+            a.bench.desks[i].back = true
+            a.bench.desks[i].old = l.file.clone()
+            a.bench.desks[i].by_agent = l.by_agent
+        }
+    }
+    let .Some(i) = at else { return }
+    a.bench.desks[i].pane = id
+    a.bench.desks[i].leave = false
+    a.bench.desks[i].looked = false
+    a.bench.desks[i].stuck = ""
+    a.bench.desks[i].look = false
+    a.bench.desks[i].rest = 0
+    a.panes[k].desk = a.bench.desks[i].id
+    a.panes[k].session = a.native
+    a.panes[k].state = STATE_LOADING
+}
+
+/// Shows a file in a page of the editor that has no tools and saves nothing. False when the system should show it.
+pub fn look_at(mut a: App, k: u64, path: str) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let e = " ${ext_of(leaf_of(path))} "
+    let old = !(std.os.target() is .MacOs) && " $SHOWS_OLD ".contains(e)
+    if !(old || " $SHOWS ".contains(e)) || a.panes[k].size == 0 || a.panes[k].size > MOST_SHOWN { return false }
+    let mark = mark_of(path)
+    let id = a.panes[k].id
+    let at: Option<u64> = .None
+    for i in 0..a.bench.desks.len() { let d = a.bench.desks[i]; if d.look && d.pane == 0 && !d.drop && !d.leave { at = .Some(i) } }
+    if !(at is .Some(i) && a.bench.desks[i].path == path && a.bench.desks[i].stamp == mark && !a.bench.desks[i].failed) {
+        let bytes = match try read_head(path, MOST_SHOWN) { .Ok(b) => b, .Err(_) => { return false } }
+        if at is .Some(i) { a.bench.desks[i].show(path, mark, move bytes) }
+        else {
+            let n = a.next
+            a.next += 1
+            a.bench.desks.push(Desk { id: n, pane: id, path: path.clone(), stamp: mark, bytes, look: true })
+            at = .Some(a.bench.desks.len() - 1)
+        }
+    }
+    let .Some(i) = at else { return false }
+    a.bench.desks[i].fixed = a.pack_of(path) != ""
+    a.bench.desks[i].pane = id
+    a.bench.desks[i].rest = 0
+    a.panes[k].desk = a.bench.desks[i].id
+    a.panes[k].session = true
+    a.panes[k].state = STATE_LOADING
+    true
+}
+
+/// Another file for a page that only shows them.
+priv fn Desk.show(mut d: Desk, path: str, mark: str, move bytes: Vec<u8>) {
+    d.path = path.clone()
+    d.stamp = mark.clone()
+    d.bytes = bytes
+    d.sent = 0
+    d.phase = .Boot
+    d.anew = d.waiting
+    d.since = 0
+    d.ready = false
+    d.failed = false
+}
+
+/// The page cannot show this one, or there is no page: the system shows it instead.
+pub fn give_up_look(mut a: App, i: u64, gone: bool, no_engine: bool = false) {
+    let at = a.bench.desks[i].pane
+    a.bench.desks[i].pane = 0
+    if gone { a.bench.desks[i].drop = true; a.bench.desks[i].leave = true }
+    let .Some(k) = a.pane_ix(at) else { return }
+    a.panes[k].desk = 0
+    a.panes[k].error = ""
+    a.panes[k].no_page = no_engine
+    a.panes[k].session = true
+    a.panes[k].state = STATE_LOADING
+    a.jobs.push(.OpenSession { pane: at, kind: SESSION_PREVIEW, path: a.panes[k].path() })
+}
+
+/// The pane goes another way. The page stays until what was changed in it is on the disk.
+pub fn stand_up(mut a: App, k: u64) {
+    if a.desk_of(a.panes[k]) is .Some(i) && a.bench.desks[i].look {
+        // One such page is enough for whatever is looked at next.
+        let spare = false
+        for d in a.bench.desks { if d.look && d.pane == 0 && !d.drop { spare = true } }
+        a.bench.desks[i].pane = 0
+        if spare || a.panes[k].state is 4 | 7 { a.bench.desks[i].drop = true; a.bench.desks[i].leave = true }
+        a.panes[k].desk = 0
+        a.panes[k].session = false
+        return
+    }
+    if a.desk_of(a.panes[k]) is .Some(i) {
+        // A page that never started cannot be taken up again; the next one starts afresh. Changes of a page that broke lie aside already.
+        let broken = a.panes[k].state == STATE_FAILED && (!a.bench.desks[i].dirty || a.lost_of(a.bench.desks[i].path) is .Some(_))
+        if a.panes[k].state == STATE_NO_ENGINE || broken { a.bench.desks[i].drop = true }
+        a.bench.desks[i].pane = 0; a.bench.desks[i].leave = true; a.bench.desks[i].looked = false }
+    a.panes[k].desk = 0
+    a.panes[k].session = false
+}
+
+/// Files that moved take their desks along.
+pub fn move_desks(mut a: App, from: str, to: str) {
+    for i in 0..a.bench.desks.len() {
+        let at = a.bench.desks[i].path.clone()
+        if at == from || is_within(at, from) { a.bench.desks[i].path = "$to${at[from.len()..]}" }
+    }
+    for k in 0..a.panes.len() {
+        let at = a.panes[k].editing.clone()
+        if at != "" && (at == from || is_within(at, from)) { a.panes[k].editing = "$to${at[from.len()..]}" }
+    }
+    for j in 0..a.bench.lost.len() {
+        let at = a.bench.lost[j].path.clone()
+        if at == from || is_within(at, from) { a.bench.lost[j].path = "$to${at[from.len()..]}" }
+    }
+}
+
+/// Vein is about to close: every page saves first. False when nothing is open.
+pub fn close_up(mut a: App) -> bool {
+    let any = false
+    for i in 0..a.bench.desks.len() { a.bench.desks[i].leave = true; a.bench.desks[i].looked = false; a.bench.desks[i].stuck = ""; any = true }
+    a.bench.shutting = any
+    any
+}
+/// What still keeps Vein from closing, once `close_up` was called.
+pub fn App.closing(a: App) -> bool { for d in a.bench.desks { if d.stuck == "" { return true } }; false }
+
+pub fn App.at_work(a: App) -> bool {
+    for d in a.bench.desks { if d.waiting || d.want || d.phase != .Idle || d.order != "" || (d.leave && d.stuck == "") { return true } }
+    false
+}
+
+// ---- talking with the page
+
+/// The answer to a question, from `web_said`.
+pub fn Desk.hear(mut d: Desk, no: u64, json: str) {
+    if !d.waiting || no != d.no { return }
+    d.reply = page_value(json)
+    d.got = true
+}
+
+/// The script that hands the page one message, ready to stand inside JSON. The page answers in the same breath.
+pub fn hand_js(message: str) -> str {
+    quoted("(()=>{const i=document.getElementById('v-in'),o=document.getElementById('v-out');if(!i)return '';i.textContent=${quoted(message)};i.dispatchEvent(new Event('vein'));return o.textContent})()")
+}
+
+priv fn ask_desk(mut d: Desk, message: str, now: u64) needs { Native } { put_js(mut d, hand_js(message), now) }
+
+priv fn put_js(mut d: Desk, js: str, now: u64) needs { Native } {
+    d.no += 1
+    d.waiting = true
+    d.got = false
+    d.since = now
+    let b = std.bytes.of_str("{\"id\":${d.no},\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":$js,\"returnByValue\":true}}")
+    Native.web_ask(d.id, b.view_of())
+}
+
+/// A piece of the file. Base64 needs no quoting, so it goes between the two halves of the script as it is.
+priv fn put_piece(mut d: Desk, now: u64) needs { Native } {
+    let end = if d.sent + PIECE_IN < d.bytes.len() { d.sent + PIECE_IN } else { d.bytes.len() }
+    let whole = hand_js("{\"part\":\"@\"}")
+    let at = (try whole.find("@")).ok() ?? 0
+    let js: str = whole[0..at].clone()
+    js.push(std.enc.base64_str(d.bytes.view_of()[d.sent..end], .Standard))
+    js.push(whole[at + 1..])
+    d.sent = end
+    put_js(mut d, js, now)
+}
+
+/// `VE1 dirty=0 save=3 size=120 open=1 bad=0`
+pub fn Desk.read_title(mut d: Desk, title: str) {
+    if !title.starts_with("VE1 ") { return }
+    for w in title.split(" ") {
+        let .Some(i) = (try w.find("=")).ok() else { continue }
+        let n = w[i + 1..].parse_u64() ?? 0
+        match w[0..i] { "dirty" => d.dirty = n == 1, "save" => d.turn = n, "size" => d.size = n, "open" => { d.ready = n == 1; d.failed = n == 2 }, "bad" => d.bad = n, "need" => d.need = n == 1, _ => {} }
+    }
+}
+
+/// Every desk moves on by a step. True when the window should be drawn again.
+pub fn desks_turn(mut a: App) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    if a.bench.desks.is_empty() { return false }
+    let changed = false
+    let i = 0u64
+    while i < a.bench.desks.len() {
+        if desk_turn(mut a, i) { changed = true }
+        if a.bench.desks[i].id == 0 { let _ = (try a.bench.desks.remove(i)).ok() } else { i += 1 }
+    }
+    changed
+}
+
+priv fn shut_desk(mut a: App, i: u64) needs { std.sys.Fs, Native } {
+    let d = a.bench.desks[i]
+    if d.drop || (d.ready && !d.dirty) { drop_drafts(mut a, i) } else { set_aside(mut a, i) }
+    let id = a.bench.desks[i].id
+    if a.bench.desks[i].open { Native.close(id) }
+    a.bench.desks[i].id = 0
+    // Only on the way out does a desk close under its pane.
+    for k in 0..a.panes.len() { if a.panes[k].desk == id { a.panes[k].desk = 0; a.panes[k].session = false } }
+}
+
+/// It could not be saved. A page nobody sees any more waits until its file is edited again.
+priv fn no_luck(mut a: App, i: u64, now: u64, why: str) {
+    let again = a.bench.shutting && a.bench.desks[i].heard != 0 && now - a.bench.desks[i].heard < 120000000000
+    let d = a.bench.desks[i].clone_words()
+    a.bench.desks[i].want = false
+    a.bench.desks[i].asked = 0
+    a.bench.desks[i].missed = true
+    if a.bench.desks[i].leave && again { a.bench.desks[i].let_go = true; return }
+    if a.bench.desks[i].leave && a.bench.shutting { a.bench.desks[i].heard = now }
+    if a.bench.desks[i].leave { a.bench.desks[i].stuck = if why == "" { "it could not be saved" } else { why.clone() }; a.note = "${leaf_of(d)} still has unsaved changes. ${if why == "" { "It could not be saved." } else { why }} ${if a.bench.shutting { "Close Vein again to leave without them." } else { "Edit it again to see them." }}" }
+    else if why != "" { a.note = "Not saved. $why" }
+}
+priv fn Desk.clone_words(d: Desk) -> str { d.path.clone() }
+
+const SLOW: u64 = 90000000000
+
+priv fn desk_turn(mut a: App, i: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    let now = std.sys.Clock.now()
+    if !a.bench.desks[i].open {
+        if a.bench.desks[i].leave { shut_desk(mut a, i); return true }
+        if !a.native { return false }
+        let page = editor_page(mut a)
+        if page == "" {
+            if a.bench.desks[i].look { give_up_look(mut a, i, true); return true }
+            if a.pane_ix(a.bench.desks[i].pane) is .Some(k) { a.panes[k].error = "The editor is missing from this copy of Vein." }
+            a.bench.desks[i].open = false
+            a.bench.desks[i].leave = true
+            return true
+        }
+        a.bench.desks[i].open = true
+        let url = std.bytes.of_str("${file_address(page)}#vein-editor")
+        let _ = Native.open(a.bench.desks[i].id, SESSION_WEB, url.view_of())
+        return true
+    }
+    let id = a.bench.desks[i].id
+    let at = 0u64
+    let len = 0u64
+    let state = Native.state(id, mut at, mut len)
+    let was = (a.bench.desks[i].dirty, a.bench.desks[i].ready)
+    let info = {
+        let raw: buf<u8> = std.buf.filled<u8>(8192, 0)
+        let n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 8192); Native.web_info(id, mut room) }
+        std.text.from_utf8_lossy(std.buf.slice(raw, 0, n))
+    }
+    let words: Vec<str> = info.split("\n")
+    if words.len() > 3 {
+        a.bench.desks[i].read_title(words[1])
+        if state == STATE_FAILED && !a.bench.desks[i].look && a.pane_ix(a.bench.desks[i].pane) is .Some(k) { a.panes[k].error = words[3].clone() }
+    }
+    let changed = was != (a.bench.desks[i].dirty, a.bench.desks[i].ready)
+    if a.bench.desks[i].drop || a.bench.desks[i].let_go { shut_desk(mut a, i); return true }
+    if a.bench.desks[i].look {
+        if state == STATE_FAILED || state == STATE_NO_ENGINE { give_up_look(mut a, i, true, state == STATE_NO_ENGINE); return true }
+        if a.bench.desks[i].failed && a.bench.desks[i].phase == .Idle && !a.bench.desks[i].waiting && a.bench.desks[i].pane != 0 { give_up_look(mut a, i, false); return true }
+        if a.bench.desks[i].pane == 0 {
+            if a.bench.desks[i].rest == 0 { a.bench.desks[i].rest = now }
+            if a.bench.desks[i].leave || now - a.bench.desks[i].rest > REST { shut_desk(mut a, i); return true }
+        }
+    }
+    if state == STATE_FAILED || state == STATE_NO_ENGINE {
+        // Nobody is there to answer any more. What was put aside comes back when the file is edited again.
+        let held = set_aside(mut a, i)
+        if held { a.note = "The editor stopped. Edit ${leaf_of(a.bench.desks[i].path)} again to get your changes back." }
+        if a.bench.desks[i].leave { if a.bench.desks[i].dirty && !held && a.lost_of(a.bench.desks[i].path) is .None { a.note = "The editor stopped, so the last changes to ${leaf_of(a.bench.desks[i].path)} are lost." }; shut_desk(mut a, i); return true }
+        return changed
+    }
+    if state != STATE_READY && a.bench.desks[i].phase == .Boot { return changed }
+    if a.bench.desks[i].waiting {
+        if !a.bench.desks[i].got {
+            if now - a.bench.desks[i].since < SLOW { return changed }
+            if a.bench.desks[i].look { give_up_look(mut a, i, true); return true }
+            a.bench.desks[i].waiting = false
+            a.bench.desks[i].phase = if a.bench.desks[i].ready { .Idle } else { .Boot }
+            a.bench.desks[i].sent = 0
+            no_luck(mut a, i, now, "The editor does not answer.")
+            return true
+        }
+        a.bench.desks[i].waiting = false
+        if a.bench.desks[i].anew { a.bench.desks[i].anew = false; a.bench.desks[i].reply = ""; return true }
+        return answered(mut a, i, now) || changed
+    }
+    next_words(mut a, i, now) || changed
+}
+
+/// The page answered: on to the next piece, or to the end of it.
+priv fn answered(mut a: App, i: u64, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    let reply = std.mem.replace(mut a.bench.desks[i].reply, "")
+    match a.bench.desks[i].phase {
+        .Boot => {
+            // The page is there, but its scripts may not be.
+            if reply == "ok" { a.bench.desks[i].phase = .Feed; a.bench.desks[i].sent = 0; put_piece(mut a.bench.desks[i], now) }
+        }
+        .Feed => {
+            if a.bench.desks[i].sent < a.bench.desks[i].bytes.len() { put_piece(mut a.bench.desks[i], now); return false }
+            a.bench.desks[i].bytes = []
+            a.bench.desks[i].phase = .Idle
+            ask_desk(mut a.bench.desks[i], "{\"done\":1}", now)
+            if a.pane_ix(a.bench.desks[i].pane) is .Some(k) && a.focus() == a.panes[k].id && !a.bench.desks[i].look { Native.command(a.bench.desks[i].id, 17, 0) }
+            return true
+        }
+        .Take => {
+            if !a.bench.desks[i].named { a.bench.desks[i].named = true; a.bench.desks[i].own = reply.starts_with("/"); a.bench.desks[i].to = leaf_only(reply); a.bench.desks[i].into = []; a.bench.desks[i].sent = 0 }
+            else {
+                match try std.enc.base64_decode_vec(std.bytes.of_str(reply).view_of(), .Standard) { .Ok(b) => a.bench.desks[i].into.append_copy(b), .Err(_) => {} }
+                a.bench.desks[i].sent += PIECE_OUT
+            }
+            if a.bench.desks[i].sent < a.bench.desks[i].size { ask_desk(mut a.bench.desks[i], "{\"take\":${a.bench.desks[i].sent},\"most\":$PIECE_OUT}", now); return false }
+            let bytes = std.mem.replace(mut a.bench.desks[i].into, [])
+            let whole = a.bench.desks[i].size / 4 * 3
+            let short = bytes.len() + 2 < whole || bytes.len() > whole
+            if a.bench.desks[i].to == DRAFT {
+                a.bench.desks[i].turn_seen = a.bench.desks[i].turn
+                a.bench.desks[i].phase = .Idle
+                a.bench.desks[i].looked = false
+                let ok = !short && keep_draft(mut a, i, bytes)
+                ask_desk(mut a.bench.desks[i], "{\"saved\":$ok}", now)
+                return false
+            }
+            let why = if short { "It did not arrive whole. Try again." } else { put_down(mut a, i, bytes) }
+            a.bench.desks[i].turn_seen = a.bench.desks[i].turn
+            a.bench.desks[i].phase = .Idle
+            a.bench.desks[i].looked = false
+            if why == "" && a.bench.desks[i].own { a.bench.desks[i].own = false; goes_on(mut a, i) }
+            if why == "" { if a.bench.desks[i].to == "" { a.bench.desks[i].want = false; a.bench.desks[i].asked = 0; a.bench.desks[i].by_agent = false; a.bench.desks[i].back = false; a.bench.desks[i].heard = 0; drop_drafts(mut a, i) } else if a.bench.desks[i].leave { a.bench.desks[i].want = false; a.bench.desks[i].asked = 0 } } else { no_luck(mut a, i, now, why) }
+            ask_desk(mut a.bench.desks[i], "{\"saved\":${why == ""},\"why\":${quoted(why)},\"name\":${quoted(leaf_of(a.bench.desks[i].path))}}", now)
+            return true
+        }
+        .Beside => {
+            // The first answer is the list of names.
+            if reply.starts_with("[") { a.bench.desks[i].lacks = (try std.json.decode<Vec<str>>(reply)).ok() ?? []; a.bench.desks[i].bytes = []; a.bench.desks[i].sent = 0 }
+            hand_beside(mut a, i, now)
+        }
+        .Idle => {
+            if a.bench.desks[i].leave && !a.bench.desks[i].looked && (reply == "0" || reply == "1") { a.bench.desks[i].looked = true; a.bench.desks[i].dirty = reply == "1" }
+            if a.bench.desks[i].order_sent && reply != "" && reply != "ok" {
+                a.bench.desks[i].answer = reply
+                a.bench.desks[i].answer_no = a.bench.desks[i].order_no
+                a.bench.desks[i].order = ""
+                a.bench.desks[i].order_sent = false
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Nothing is under way: whatever comes first is asked now.
+priv fn next_words(mut a: App, i: u64, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    match a.bench.desks[i].phase {
+        .Boot => {
+            if a.bench.desks[i].leave { shut_desk(mut a, i); return true }
+            if a.bench.desks[i].cooking { return false }
+            if now - a.bench.desks[i].since < 50000000 { return false }
+            a.bench.desks[i].worn = a.page_look()
+            a.bench.desks[i].told = a.bench.desks[i].look
+            ask_desk(mut a.bench.desks[i], "{\"open\":{\"who\":${quoted(a.bench.who)},\"name\":${quoted(leaf_of(a.bench.desks[i].path))},${a.bench.desks[i].worn},\"readonly\":${a.bench.desks[i].fixed},\"look\":${a.bench.desks[i].look},\"back\":${a.bench.desks[i].back}}}", now)
+            return false
+        }
+        .Feed => { put_piece(mut a.bench.desks[i], now); return false }
+        .Take => { a.bench.desks[i].phase = .Idle; return false }
+        .Beside => { hand_beside(mut a, i, now); return false }
+        .Idle => {}
+    }
+    if a.bench.desks[i].need && !a.bench.desks[i].ready && !a.bench.desks[i].leave { a.bench.desks[i].need = false; a.bench.desks[i].phase = .Beside; a.bench.desks[i].lacks = []; a.bench.desks[i].given = 0; a.bench.desks[i].bytes = []; ask_desk(mut a.bench.desks[i], "{\"need\":1}", now); return false }
+    // The file is still being opened in there.
+    if !a.bench.desks[i].ready { if a.bench.desks[i].leave && a.bench.desks[i].failed { shut_desk(mut a, i); return true }; if !a.bench.desks[i].leave || now - a.bench.desks[i].since < SLOW { return false }; shut_desk(mut a, i); return true }
+    if a.bench.desks[i].told != a.bench.desks[i].look {
+        a.bench.desks[i].told = a.bench.desks[i].look
+        ask_desk(mut a.bench.desks[i], "{\"look\":${a.bench.desks[i].look}}", now)
+        if a.pane_ix(a.bench.desks[i].pane) is .Some(k) && a.focus() == a.panes[k].id { Native.command(a.bench.desks[i].id, 17, 0) }
+        return false
+    }
+    if a.bench.desks[i].turn > a.bench.desks[i].turn_seen {
+        a.bench.desks[i].phase = .Take
+        a.bench.desks[i].named = false
+        ask_desk(mut a.bench.desks[i], "{\"to\":1}", now)
+        return false
+    }
+    if a.bench.desks[i].bad > a.bench.desks[i].bad_seen {
+        a.bench.desks[i].bad_seen = a.bench.desks[i].bad
+        if a.bench.desks[i].want { no_luck(mut a, i, now, ""); return true }
+    }
+    if a.bench.desks[i].draft != "" { if a.bench.desks[i].dirty { note_draft(mut a, i) } else { drop_drafts(mut a, i) } }
+    let look = a.page_look()
+    if a.bench.desks[i].worn != look { a.bench.desks[i].worn = look; ask_desk(mut a.bench.desks[i], "{${a.bench.desks[i].worn}}", now); return false }
+    if a.bench.desks[i].order != "" {
+        if !a.bench.desks[i].order_sent { a.bench.desks[i].order_sent = true; a.bench.desks[i].order_at = now; ask_desk(mut a.bench.desks[i], "{\"who\":${quoted(a.agent.name)},\"order\":${a.bench.desks[i].order}}", now) }
+        else if now - a.bench.desks[i].since > 40000000 { ask_desk(mut a.bench.desks[i], "{\"answer\":1}", now) }
+        return false
+    }
+    if a.bench.desks[i].leave && a.bench.desks[i].stuck == "" {
+        if !a.bench.desks[i].looked { ask_desk(mut a.bench.desks[i], "{\"dirty\":1}", now); return false }
+        if !a.bench.desks[i].dirty { shut_desk(mut a, i); return true }
+        a.bench.desks[i].want = true
+    }
+    if a.bench.desks[i].want {
+        if a.bench.desks[i].fixed { no_luck(mut a, i, now, "Files inside an archive cannot be changed. Save a copy instead."); if a.bench.desks[i].leave { shut_desk(mut a, i) }; return true }
+        if a.bench.desks[i].asked == 0 { a.bench.desks[i].asked = now; ask_desk(mut a.bench.desks[i], "{\"save\":1,\"leave\":${a.bench.desks[i].leave}}", now); return false }
+        if now - a.bench.desks[i].asked > SLOW { no_luck(mut a, i, now, "Saving took too long."); return true }
+    }
+    false
+}
+
+// ---- work nobody saved yet
+
+/// What the page calls a file that is only put aside. No file can have this name.
+const DRAFT: str = "*"
+
+/// Drafts lie in this run's own folder. When a run ends badly the next one finds them (`vein_den`) here.
+priv fn App.lost_dir(a: App) -> str { if a.den == "" { "" } else { join(parent_of(parent_of(a.den)), "unsaved") } }
+
+priv fn Desk.about(d: Desk) -> str { "${d.path}\n${d.stamp}\n${d.by_agent}\n" }
+
+priv fn keep_draft(mut a: App, i: u64, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    if a.den == "" { return false }
+    let dir = join(a.den, "unsaved")
+    let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+    let to = join(dir, "${a.bench.desks[i].id}")
+    if (try std.sys.Fs.write_atomic(to, bytes.view_of())).ok() is .None { return false }
+    a.bench.desks[i].draft = to
+    note_draft(mut a, i)
+    if a.bench.desks[i].old != "" { toss(a.bench.desks[i].old); a.bench.desks[i].old = "" }
+    true
+}
+
+/// Which file a draft belongs to, also after that was moved.
+priv fn note_draft(mut a: App, i: u64) needs { std.sys.Fs } {
+    let words = a.bench.desks[i].about()
+    if words == a.bench.desks[i].noted { return }
+    if (try std.sys.Fs.write_atomic("${a.bench.desks[i].draft}.about", std.bytes.of_str(words).view_of())).ok() is .Some(_) { a.bench.desks[i].noted = words }
+}
+
+priv fn toss(file: str) needs { std.sys.Fs } { for f in [file.clone(), "$file.about"] { let _ = (try std.sys.Fs.remove(f)).ok() } }
+
+priv fn drop_drafts(mut a: App, i: u64) needs { std.sys.Fs } {
+    for f in [a.bench.desks[i].draft.clone(), a.bench.desks[i].old.clone()] { if f != "" { toss(f) } }
+    a.bench.desks[i].draft = ""
+    a.bench.desks[i].old = ""
+    a.bench.desks[i].noted = ""
+}
+
+/// The page is gone but its work is not: the draft goes to where the next edit of the file finds it.
+priv fn set_aside(mut a: App, i: u64) -> bool needs { std.sys.Fs } {
+    let d = a.bench.desks[i]
+    let file = d.draft.clone()
+    if file != "" {
+        let dir = join(a.lost_dir(), "${leaf_of(a.den)}-${d.id}")
+        let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+        let to = join(dir, "1")
+        if (try std.sys.Fs.rename("$file.about", "$to.about")).ok() is .None || (try std.sys.Fs.rename(file, to)).ok() is .None { return false }
+        file = to
+    } else { file = d.old.clone() }
+    if file == "" { return false }
+    a.bench.lost.push(Lost { path: d.path.clone(), stamp: d.stamp.clone(), file, by_agent: d.by_agent })
+    a.bench.desks[i].draft = ""
+    a.bench.desks[i].old = ""
+    a.bench.desks[i].noted = ""
+    true
+}
+
+/// Looks once, at the start, for what earlier runs could not save.
+pub fn find_lost(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let top = a.lost_dir()
+    if top == "" { return }
+    let all: Vec<(u64, Lost)> = []
+    for d in (try std.sys.Fs.list(top)).ok() ?? [] {
+        let dir = join(top, d.name)
+        let any = false
+        for f in (try std.sys.Fs.list(dir)).ok() ?? [] {
+            if !f.name.ends_with(".about") { continue }
+            let stem: str = f.name[0..f.name.len() - 6].clone()
+            let file = join(dir, stem)
+            let words: Vec<str> = ((try std.sys.Fs.read_text("$file.about")).ok() ?? "").split("\n")
+            let when = (try std.sys.Fs.stat(file)).ok()
+            if words.len() < 3 || when is .None { toss(file); continue }
+            any = true
+            let l = Lost { path: words[0].clone(), stamp: words[1].clone(), file: file.clone(), by_agent: words[2] == "true" }
+            if !taken(l.path) && taken(parent_of(l.path)) {
+                // Its file is gone, so nobody would ever edit it again: it becomes a file of its own.
+                let to = join(parent_of(l.path), free_name(parent_of(l.path), beside_name(if is_scene(read_part(file, 0, 4).view_of()) { scene_name(leaf_of(l.path)) } else { leaf_of(l.path) })))
+                if (try std.sys.Fs.copy_file(file, to)).ok() is .Some(_) { toss(file); a.note = "Vein stopped before ${leaf_of(l.path)} was saved. Your changes are in ${leaf_of(to)}." }
+                continue
+            }
+            all.push((if when is .Some(s) { s.modified.ns.to_u64() } else { 0 }, l))
+        }
+        if !any { let _ = (try std.sys.Fs.remove(dir)).ok() }
+    }
+    // The newest first, because that is the one an edit takes.
+    while !all.is_empty() {
+        let k = 0u64
+        for j in 0..all.len() { if all[j].0 > all[k].0 { k = j } }
+        // An older one of the same file was the start of the newer.
+        if a.lost_of(all[k].1.path) is .None { a.bench.lost.push(all[k].1.clone()) } else { toss(all[k].1.file) }
+        let _ = (try all.remove(k)).ok()
+    }
+    let n = a.bench.lost.len()
+    if n == 1 { a.note = "Vein stopped before ${leaf_of(a.bench.lost[0].path)} was saved. Edit it to get your changes back." }
+    if n > 1 { a.note = "Vein stopped before $n files were saved. Edit them to get your changes back, starting with ${leaf_of(a.bench.lost[0].path)}." }
+}
+
+pub fn App.lost_of(a: App, path: str) -> Option<u64> {
+    for j in 0..a.bench.lost.len() { if a.bench.lost[j].path == path { return .Some(j) } }
+    .None
+}
+
+// ---- the disk
+
+/// Writes over a file where it lies, so its tags, owner and dates of birth stay. A copy in `kept` brings it back
+/// when that goes wrong half way.
+priv fn write_over(path: str, bytes: Vec<u8>, kept: str) -> bool needs { std.sys.Fs } {
+    if kept == "" { return (try std.sys.Fs.write_atomic(path, bytes.view_of())).ok() is .Some(_) }
+    let fd = match try std.sys.Fs.open(path, .ReadWrite) { .Ok(f) => f, .Err(_) => { return false } }
+    let ok = true
+    let at = 0u64
+    while ok && at < bytes.len() {
+        match try std.sys.Fs.write_at(fd, at, bytes.view_of()[at..]) { .Ok(n) => { if n == 0 { ok = false }; at += n }, .Err(_) => ok = false }
+    }
+    if ok { ok = (try std.sys.Fs.truncate(fd, bytes.len())).ok() is .Some(_) }
+    if ok { ok = (try std.sys.Fs.sync(fd, .Stable)).ok() is .Some(_) }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok { let _ = (try std.sys.Fs.copy_file(kept, path)).ok() }
+    ok
+}
+
+/// Puts a file the page made on the disk. Returns why not, or nothing.
+///
+/// Over the file only when a person is there to see it, or an earlier version can be brought back. In every other
+/// case it becomes a second file beside the first, so nobody loses anything.
+pub fn put_down(mut a: App, i: u64, bytes: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let path = a.bench.desks[i].path.clone()
+    let dir = parent_of(path)
+    let leaving = a.bench.desks[i].leave
+    let copy = a.bench.desks[i].to.clone()
+    if copy == "" && is_scene(bytes.view_of()) && scene_name(leaf_of(path)) != leaf_of(path) {
+        // The page asks for a name of its own then, unless the file was given another ending meanwhile.
+        copy = scene_name(leaf_of(path))
+        a.bench.desks[i].to = copy.clone()
+        a.bench.desks[i].own = true
+    }
+    // On the way out the page gives a copy when the file itself cannot be written, as with a moving picture.
+    if leaving && copy != "" && !a.bench.desks[i].own { copy = beside_name(copy) }
+    let mark = mark_of(path)
+    let foreign = mark != "" && mark != a.bench.desks[i].stamp
+    if copy == "" {
+        // Thrown away while it was open: nothing brings it back but Undo.
+        if mark == "" && leaving { return "" }
+        if foreign && !leaving && !a.bench.desks[i].warned { a.bench.desks[i].warned = true; return "Another program changed this file since you opened it. Save again to put yours in its place." }
+        if leaving && (foreign || (a.bench.desks[i].by_agent && a.agent.careful)) { copy = beside_name(leaf_of(path)) }
+    }
+    let kept = if copy == "" && mark != "" { keep_version(a, path) } else { "" }
+    if copy == "" && mark != "" && kept == "" && leaving { copy = beside_name(leaf_of(path)) }
+    if copy != "" || mark == "" {
+        let name = free_name(dir, if copy != "" { copy } else { leaf_of(path) })
+        let to = join(dir, name)
+        if (try std.sys.Fs.write_atomic(to, bytes.view_of())).ok() is .None { return "This folder does not take new files." }
+        if a.bench.desks[i].to == "" && mark == "" { a.bench.desks[i].stamp = mark_of(path) }
+        refresh_folders(mut a)
+        a.bench.desks[i].made = to.clone()
+        record(mut a, .Made, [Step { from: "", to }])
+        a.note = "Saved as $name."
+        return ""
+    }
+    if !write_over(path, bytes, kept) {
+        if kept != "" { let _ = (try std.sys.Fs.remove(kept)).ok() }
+        return "This file cannot be changed. It may be locked, or in use by another program."
+    }
+    a.bench.desks[i].stamp = mark_of(path)
+    a.bench.desks[i].warned = false
+    record_edit(mut a, path, kept)
+    thin_kept(a)
+    a.note = if kept != "" { "Saved ${leaf_of(path)}. Undo in Vein brings the version before back." } else { "Saved ${leaf_of(path)}." }
+    refresh_folders(mut a)
+    show_again(mut a, path)
+    ""
+}
+
+/// The file could not hold what changed, so a new one beside it does, and is what is edited from now on. The old one stays as it was.
+pub fn goes_on(mut a: App, i: u64) needs { std.sys.Fs } {
+    let to = a.bench.desks[i].made.clone()
+    if to == "" { return }
+    a.note = "Saved as ${leaf_of(to)}. ${leaf_of(a.bench.desks[i].path)} is as it was."
+    a.bench.desks[i].path = to.clone()
+    a.bench.desks[i].stamp = mark_of(to)
+    a.bench.desks[i].warned = false
+    a.bench.desks[i].to = ""
+    if a.pane_ix(a.bench.desks[i].pane) is .Some(k) { a.panes[k].hist.visit(to); a.panes[k].editing = to }
+}
+
+/// A Blender file has been read.
+pub fn land_desk(mut a: App, move f: Fetched) {
+    let .Some(i) = a.desk_ix(f.trip.desk) else { return }
+    a.bench.desks[i].cooking = false
+    a.bench.desks[i].bytes = move f.scene
+}
+
+/// Where a file that a model names lies, or nothing. Only beside the model or deeper, never somewhere else on the computer.
+pub fn beside_path(path: str, name: str) -> str {
+    let n = name.replace("\\", "/")
+    while n.starts_with("./") { n = n[2..].clone() }
+    if n == "" || n.starts_with("/") || n.contains(":") { return "" }
+    for w in n.split("/") { if w == ".." || w == "" { return "" } }
+    join(parent_of(path), if std.os.target() is .Windows { n.replace("/", "\\") } else { n })
+}
+
+/// Hands the page the next piece of a file it asked for, or says that there is no more.
+priv fn hand_beside(mut a: App, i: u64, now: u64) needs { std.sys.Fs, Native } {
+    if a.bench.desks[i].sent < a.bench.desks[i].bytes.len() { put_piece(mut a.bench.desks[i], now); return }
+    if !a.bench.desks[i].bytes.is_empty() {
+        let name = (try a.bench.desks[i].lacks.remove(0)).ok() ?? ""
+        a.bench.desks[i].bytes = []
+        ask_desk(mut a.bench.desks[i], "{\"beside\":${quoted(name)}}", now)
+        return
+    }
+    while !a.bench.desks[i].lacks.is_empty() {
+        let at = beside_path(a.bench.desks[i].path, a.bench.desks[i].lacks[0])
+        let size = if at != "" && (try std.sys.Fs.stat(at)).ok() is .Some(s) && s.kind is .File { s.len } else { 0 }
+        if size > 0 && a.bench.desks[i].given + size <= MOST_BESIDE && (try read_head(at, MOST_BESIDE)).ok() is .Some(b) && !b.is_empty() {
+            a.bench.desks[i].given += b.len()
+            a.bench.desks[i].bytes = b
+            a.bench.desks[i].sent = 0
+            put_piece(mut a.bench.desks[i], now)
+            return
+        }
+        let _ = (try a.bench.desks[i].lacks.remove(0)).ok()
+    }
+    a.bench.desks[i].phase = .Idle
+    ask_desk(mut a.bench.desks[i], "{\"besides\":1}", now)
+}
+
+/// The page only names files. Whatever it says, they stay in the folder.
+pub fn leaf_only(name: str) -> str {
+    if name == DRAFT { return name.clone() }
+    let s = name.replace("/", " ").replace("\\", " ").replace(":", " ").trim()
+    if s == "." || s == ".." { "Copy" } else { s.clone() }
+}
+
+/// Whether these are the bytes of a .glb.
+fn is_scene(b: [u8]) -> bool { b.len() >= 4 && b[0] == 103 && b[1] == 108 && b[2] == 84 && b[3] == 70 }
+/// The name for a scene that came from this file. These kinds cannot hold one.
+fn scene_name(name: str) -> str {
+    let e = ext_of(name)
+    match e { "obj" | "stl" | "ply" | "fbx" | "blend" => "${name[0..name.len() - e.len() - 1]}.glb", _ => name.clone() }
+}
+
+fn beside_name(name: str) -> str {
+    let e = ext_of(name)
+    if e == "" { "$name (edited)" } else { "${name[0..name.len() - e.len() - 1]} (edited).$e" }
+}
+
+/// Panes that only look at a file show what is in it now.
+priv fn show_again(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    for id in pane_ids(a) {
+        let .Some(k) = a.pane_ix(id) else { continue }
+        if a.panes[k].path() == path && !(a.panes[k].kind is .Edit) { load(mut a, id) }
+        else if a.panes[k].big_path == path { drop_big(mut a, k) }
+    }
+}
+
+/// The oldest of the earlier versions go when they take up too much. Undo says so when it misses one.
+pub fn thin_kept(a: App) needs { std.sys.Fs } {
+    if a.kept == "" { return }
+    let all: Vec<(str, u64)> = []
+    let sum = 0u64
+    for d in (try std.sys.Fs.list(a.kept)).ok() ?? [] {
+        if !d.name.ends_with(".kept") { continue }
+        let n = if (try std.sys.Fs.stat(join(a.kept, d.name))).ok() is .Some(s) { s.len } else { 0 }
+        sum += n
+        all.push((d.name.clone(), n))
+    }
+    // They are named by the moment they were made.
+    while sum > MOST_KEPT && all.len() > 1 {
+        let first = 0u64
+        for j in 0..all.len() { if all[j].0 < all[first].0 { first = j } }
+        let _ = (try std.sys.Fs.remove(join(a.kept, all[first].0))).ok()
+        sum -= all[first].1
+        let _ = (try all.remove(first)).ok()
+    }
+}
+
+// ---- the page itself
+
+priv fn number_in(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) | (b[i + 2].to_u64() << 16) | (b[i + 3].to_u64() << 24) }
+
+/// The last bytes of a file, or fewer when it is shorter.
+priv fn read_part(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(path, .Read) { .Ok(f) => f, .Err(_) => { return [] } }
+    let out = std.bytes.Bytes.new()
+    while out.len() < len {
+        let want = len - out.len()
+        let n = (try std.sys.Fs.read_at(fd, at + out.len(), if want > 1048576 { 1048576 } else { want }, mut out)).ok() ?? 0
+        if n == 0 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out.view_of().to_vec()
+}
+
+/// The page rides in the program file, before the word table: page, its length in four bytes, then the mark.
+pub fn page_in(program: str) -> Vec<u8> needs { std.sys.Fs } {
+    let size = if (try std.sys.Fs.stat(program)).ok() is .Some(s) { s.len } else { 0 }
+    if size < 24 { return [] }
+    let end = size
+    let tail = read_part(program, size - 12, 12)
+    let table = std.bytes.of_str(MEANING_MARK)
+    if tail.len() == 12 && tail.view_of()[4..] == table.view_of() { let n = number_in(tail.view_of(), 0) + 12; if n + 12 > size { return [] }; end = size - n; tail = read_part(program, end - 12, 12) }
+    let mark = std.bytes.of_str(EDITOR_MARK)
+    if tail.len() != 12 || tail.view_of()[4..] != mark.view_of() { return [] }
+    let n = number_in(tail.view_of(), 0)
+    if n + 12 > end { return [] }
+    let out = read_part(program, end - 12 - n, n)
+    if out.len() == n { out } else { [] }
+}
+
+/// Where the page is. A Mac app and a test build have it as a file; Vein.exe writes it out beside its settings.
+priv fn editor_page(mut a: App) -> str needs { std.sys.Fs } {
+    if a.bench.page != "" { return a.bench.page.clone() }
+    let up = parent_of(a.bench.me)
+    for p in [join(join(parent_of(up), "Resources"), "editor.html"), join(up, "editor.html")] { if taken(p) { a.bench.page = p.clone(); return p.clone() } }
+    let page = page_in(a.bench.me)
+    if page.is_empty() || a.bench.dir == "" { return "" }
+    let to = join(a.bench.dir, "editor.html")
+    let old = (try std.sys.Fs.read(to)).ok() ?? []
+    if old != page {
+        let _ = (try std.sys.Fs.make_dir_all(a.bench.dir)).ok()
+        // Another Vein may have its page open; then that copy has to do.
+        if (try std.sys.Fs.write_atomic(to, page.view_of())).ok() is .None && old.is_empty() { return "" }
+    }
+    a.bench.page = to.clone()
+    to
+}
+
+// ---- agents
+
+/// What an agent sees of the editor in a pane.
+pub fn App.desk_words(a: App, p: Pane) -> str {
+    let .Some(i) = a.desk_of(p) else { return "" }
+    let d = a.bench.desks[i]
+    ",\"editing\":true,\"unsaved_changes\":${d.dirty}${if d.fixed { ",\"read_only\":true" } else { "" }}${if d.back { ",\"changes_from_before_vein_stopped\":true" } else { "" }}${if d.failed { ",\"problem\":\"The editor could not open this file.\"" } else { "" }}"
+}
+
+/// True for orders that only look.
+pub fn only_looks(order: std.json.Value) -> bool {
+    if order.get_view("tool") is .Some(t) { return (t.as_str() ?? "") == "" }
+    if order.get_view("find") is .Some(_) { return order.get_view("by") is .None }
+    let what = text_at(order, "do")
+    what == "read" || what == "pick"
+}
+
+/// One call of the `edit` tool, as far as it gets this turn.
+pub fn edit_call(mut a: App, k: u64, number: u64, args: std.json.Value, allowed: bool, sure: bool, step: u64, waited: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    // What is under way stays with its editor, also when the person or a file picker moves to another pane.
+    let k = k
+    for d in a.bench.desks { if d.order_no == number { if a.pane_ix(d.pane) is .Some(own) { k = own } } }
+    let id = a.panes[k].id
+    let path = text_at(args, "path")
+    if path != "" && !(a.panes[k].kind is .Edit && a.panes[k].path() == path) {
+        if step > (if allowed { 3 } else { 2 }) { return .Fail(if a.note != "" { a.note.clone() } else { "That file is not open for editing any more." }) }
+        let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { return .Fail("Nothing is at $path.") }
+        if !(s.kind is .File) { return .Fail("That is not a file.") }
+        if !can_edit(leaf_of(path), kind_of(leaf_of(path), false)) { return .Fail("Vein cannot edit this kind of file yet.") }
+        if a.covers(path) && !allowed && !a.agent.sees_covered { return .NeedYes { text: "edit a covered file", lines: [path] } }
+        edit_at(mut a, id, path)
+        return .Later
+    }
+    if !(a.panes[k].kind is .Edit) { return .Fail("That pane is not editing anything. Give a path, or act edit on it first.") }
+    if a.panes[k].error != "" { return .Fail(a.panes[k].error.clone()) }
+    if a.panes[k].state == STATE_NO_ENGINE { return .Fail("Chromium is not installed. act fetch_web asks the person for it.") }
+    let .Some(i) = a.desk_of(a.panes[k]) else { return .Fail("The editor is not running.") }
+    if a.covers(a.panes[k].path()) && !allowed && !a.agent.sees_covered { return .NeedYes { text: "edit a covered file", lines: [a.panes[k].path()] } }
+    if a.bench.desks[i].failed { return .Fail("The editor could not open this file.") }
+    if !a.bench.desks[i].ready { return if waited < 60000000000 { .Later } else { .Fail("The editor is still opening the file. Try again in a moment.") } }
+    if args.get_view("order") is .Some(o) && o.len() > 0 {
+        if a.bench.desks[i].answer_no == number {
+            let said = std.mem.replace(mut a.bench.desks[i].answer, "")
+            a.bench.desks[i].answer_no = 0
+            let v = (try std.json.Value.parse(said)).ok() ?? .Null
+            if text_at(v, "error") != "" { return .Fail(text_at(v, "error")) }
+            return .Done(said)
+        }
+        if a.bench.desks[i].order_no != number || a.bench.desks[i].order == "" {
+            if a.bench.desks[i].order != "" { return .Later }
+            if !only_looks(o) { a.bench.desks[i].by_agent = true }
+            a.bench.desks[i].order = o.encode()
+            a.bench.desks[i].order_no = number
+            a.bench.desks[i].order_sent = false
+        }
+        if waited > 100000000000 { a.bench.desks[i].order = ""; return .Fail("The editor did not answer.") }
+        return .Later
+    }
+    if args.get_view("save") is .Some(x) && (x.as_bool() ?? false) {
+        let name = leaf_of(a.bench.desks[i].path)
+        if a.bench.desks[i].order_no != number {
+            if !a.bench.desks[i].dirty { return .Done("Nothing has changed since it was last saved.") }
+            if !sure { return .NeedYes { text: "save the changes to $name", lines: [a.bench.desks[i].path.clone()] } }
+            a.bench.desks[i].order_no = number
+            a.note = ""
+            save_edit(mut a, id)
+            return .Later
+        }
+        if a.bench.desks[i].want && waited < 700000000000 { return .Later }
+        return if a.bench.desks[i].missed || a.bench.desks[i].want { .Fail(if a.note == "" { "It was not saved. The editor says why in its window. Saving a copy in another format may work." } else { a.note.clone() }) } else { .Done("Saved $name.") }
+    }
+    .Done(look_text(a, k, 0, 0))
+}

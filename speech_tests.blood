@@ -1,0 +1,106 @@
+namespace vein
+
+priv fn desk() -> Near { Near { web: false, names: ["Budget 2026.xlsx", "holiday photos", "notes.txt", "Trip plan.pdf"], places: ["Home", "Desktop", "Downloads", "Documents", "Pictures"] } }
+priv fn page() -> Near { let n = desk(); n.web = true; n.names = []; n }
+/// A meaning in one line, so a table of them can be read.
+priv fn in_short(m: Meant) -> str {
+    match m {
+        .Nothing => "nothing"
+        .Page { url, said: _ } => url.clone()
+        .Web(q) => web_search(q)
+        .Files { query, want, when, place, bare: _ } => "files|$query|$want|$when|$place"
+        .Enter(n) => "enter|$n"
+        .Place(n) => "place|$n"
+        .Do(act) => "do|${act.word()}"
+        .Scroll(n) => "scroll|$n"
+        .Unclear(s) => "unclear|$s"
+    }
+}
+priv fn meant_as(near: Near, list: Vec<(str, str)>) -> str {
+    for (said, want) in list { let got = in_short(understand(said, near)); if got != want { return "$said: got $got, not $want" } }
+    ""
+}
+
+test "searches the web when the words ask for it" {
+    let ddg = WEB_START
+    assert meant_as(desk(), [
+        ("Search for the best pizza in Denver.", "$ddg?q=the%20best%20pizza%20in%20Denver")
+        ("Please search how to tie a bow tie", "$ddg?q=how%20to%20tie%20a%20bow%20tie")
+        ("Hey Vein, look up the capital of Peru?", "$ddg?q=the%20capital%20of%20Peru")
+        ("What's the weather tomorrow?", "$ddg?q=What's%20the%20weather%20tomorrow".replace("'", "%27"))
+        ("Google cheap flights to Tokyo", "https://www.google.com/search?q=cheap%20flights%20to%20Tokyo")
+        ("Search YouTube for lo-fi beats", "https://www.youtube.com/results?search_query=lo-fi%20beats")
+        ("Search a tube for lo-fi beats.", "https://www.youtube.com/results?search_query=lo-fi%20beats")
+        ("Search you tube for cats", "https://www.youtube.com/results?search_query=cats")
+        ("Look up black holes on Wikippedia", "https://en.wikipedia.org/w/index.php?search=black%20holes")
+        ("Search Amazon for USB cables", "https://www.amazon.com/s?k=USB%20cables")
+        ("Go to YouTube and search for cats", "https://www.youtube.com/results?search_query=cats")
+        ("Find restaurants near me", "$ddg?q=restaurants%20near%20me")
+        ("Show me the weather in Denver", "$ddg?q=the%20weather%20in%20Denver")
+        ("What's the best show on Netflix", "$ddg?q=What%27s%20the%20best%20show%20on%20Netflix")
+        ("Directions to the airport", "https://www.google.com/maps/dir/?api=1&destination=the%20airport")
+        ("Search the web for my chemical romance", "$ddg?q=my%20chemical%20romance")
+    ]) == ""
+}
+
+test "goes to pages and opens what is in sight" {
+    assert meant_as(desk(), [
+        ("Go to github.com", "https://github.com")
+        ("Go to github dot com slash explore.", "https://github.com/explore")
+        ("OpenWikipedia.org", "https://wikipedia.org")
+        ("Open YouTube", "https://www.youtube.com/")
+        ("Take me to the BBC", "$WEB_START?q=the%20BBC")
+        ("Open downloads", "place|Downloads")
+        ("Open my downloads folder", "place|Downloads")
+        ("Open the budget", "enter|Budget 2026.xlsx")
+        ("Open notes.txt", "enter|notes.txt")
+        ("Open holiday photos", "enter|holiday photos")
+        ("Open the frobnicator", "unclear|Open the frobnicator")
+    ]) == ""
+}
+
+test "looks for the person's own things on this computer" {
+    assert meant_as(desk(), [
+        ("Find my tax PDFs from last month", "files|tax pdf|document|last month|")
+        ("Show me photos from this week", "files|photos|image|this week|")
+        ("Find the file called budget", "files|budget|||")
+        ("Search downloads for invoices", "files|invoices|||Downloads")
+        ("Find videos in my downloads folder", "files|videos|video||Downloads")
+        ("Search my files for the lease", "files|lease|||")
+        ("Where is my resume?", "files|resume|||")
+        ("Find beach", "files|beach|||")
+        ("Search my computer for passport", "files|passport|||")
+    ]) == ""
+    // A page in front: "find" is about the web, unless files are named.
+    assert meant_as(page(), [
+        ("Find running shoes", "$WEB_START?q=running%20shoes")
+        ("Find my tax documents", "files|tax|document||")
+        ("running shoes", "$WEB_START?q=running%20shoes")
+    ]) == ""
+    // In a folder, words that name nothing are never sent anywhere.
+    assert meant_as(desk(), [("running shoes", "unclear|running shoes")]) == ""
+}
+
+test "orders" {
+    assert meant_as(desk(), [
+        ("Go back.", "do|back"), ("New tab, please.", "do|new_tab"), ("Scroll down", "scroll|1"), ("Never mind.", "nothing"), ("", "nothing")
+        ("Undo that", "do|undo"), ("Delete this", "do|delete"), ("Um, zoom in", "do|zoom_in")
+    ]) == ""
+    assert new_tab_first("Search for cats in a new tab.") == ("Search for cats", true)
+    assert new_tab_first("Open a new tab and go to github.com").1
+    assert !new_tab_first("New tab").1
+    assert calls_vein("Hey Vein, go back.")
+    assert !calls_vein("The vein in my arm")
+    assert !calls_vein("Vein")
+}
+
+test "words typed where the cursor is" {
+    assert as_typed("Hello there.", "", .Text) == "Hello there."
+    assert as_typed("Hello there.", "x", .Text) == " Hello there."
+    assert as_typed("Running shoes.", "", .Name) == "Running shoes"
+    assert as_typed("Forty two.", "", .Line) == "Forty two"
+    assert as_typed("Ask for the rent on Monday.", "", .Line) == "Ask for the rent on Monday."
+    assert as_typed("One. New line. Two.", " ", .Text) == "One.\nTwo."
+    assert apart("wikippedia", "wikipedia") == 1
+    assert apart("cat", "elephant") == 3
+}

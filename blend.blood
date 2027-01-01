@@ -1,0 +1,909 @@
+/// Blender files, read without Blender. Every .blend brings a description of its own structures along, so one
+/// reader serves all versions: a field is looked up by its name, and one that is not there is simply empty.
+namespace vein
+
+const MOST_BLEND: u64 = 2147483648
+const OB: u32 = 0x424F
+const SCENE: u32 = 0x4353
+const GLOB: u32 = 0x424F4C47
+const DATA: u32 = 0x41544144
+const DNA: u32 = 0x31414E44
+const SHOT: u32 = 0x54534554
+/// Steps in any one list. Damaged files can run in circles.
+const MOST_LINKS: u64 = 400000
+
+struct BlendField { name: str, kind: u64, at: u64, size: u64, link: bool }
+struct BlendShape { kind: u64, fields: Vec<BlendField> = [] }
+@derive(Copy)
+struct BlendBlock { code: u32, shape: u64, old: u64, at: u64, len: u64, own: u64 = 0 }
+/// A structure lying somewhere in the file. At 0 there is none.
+@derive(Copy)
+struct Lump { at: u64 = 0, shape: u64 = 0, own: u64 = 0 }
+/// An address in the file, and the thing it was written for.
+@derive(Copy)
+struct Thread { old: u64 = 0, own: u64 = 0 }
+
+struct Blend {
+    b: [u8]
+    big: bool = false
+    /// Bytes in an address.
+    wide: u64 = 8
+    kinds: Vec<str> = []
+    sizes: Vec<u64> = []
+    shapes: Vec<BlendShape> = []
+    /// Which shape belongs to a kind.
+    shaped: Map<u64, u64> = Map.new()
+    blocks: Vec<BlendBlock> = []
+    /// Blocks by the address they had in Blender. Since Blender 5 each thing in a file counts its addresses anew.
+    homes: Map<(u64, u64), u64> = Map.new()
+}
+
+/// Packed files come as they are, others get unpacked first.
+pub fn blend_bytes(b: [u8]) -> Option<Vec<u8>> {
+    if b.len > 3 && b[0] == 0x1F && b[1] == 0x8B { return (try std.compress.gzip.decompress(b, MOST_BLEND)).ok() }
+    if b.len > 3 && le32(b, 0) == 0xFD2FB528 { return (try std.compress.zstd.decompress(b, MOST_BLEND)).ok() }
+    .None
+}
+
+fn is_blend(b: [u8]) -> bool { b.len > 24 && b[0] == 'B' && b[1] == 'L' && b[2] == 'E' && b[3] == 'N' && b[4] == 'D' && b[5] == 'E' && b[6] == 'R' }
+
+fn Blend.u16(f: Blend, at: u64) -> u32 { if f.big { be16(f.b, at) } else { le16(f.b, at) } }
+fn Blend.u32(f: Blend, at: u64) -> u32 { if f.big { be32(f.b, at) } else { le32(f.b, at) } }
+fn Blend.u64(f: Blend, at: u64) -> u64 { if f.big { f.u32(at).to_u64() * 4294967296 + f.u32(at + 4).to_u64() } else { f.u32(at + 4).to_u64() * 4294967296 + f.u32(at).to_u64() } }
+fn Blend.f32(f: Blend, at: u64) -> f32 { if at + 4 > f.b.len { 0.0 } else { sane(std.f32.from_bits(f.u32(at))) } }
+fn Blend.address(f: Blend, at: u64) -> u64 { if f.wide == 8 { f.u64(at) } else { f.u32(at).to_u64() } }
+
+/// The list of blocks and the description of the structures. `deep` false stops at the saved preview picture.
+fn open_blend(b: [u8]) -> Option<Blend> {
+    if !is_blend(b) { return .None }
+    let f = Blend { b }
+    // Since Blender 5 the head says how long it is, and block heads have room for more than 2 GB.
+    let long = b[7] == '1' && b[8] == '7'
+    let at = if long { 17u64 } else { 12 }
+    if !long { f.wide = if b[7] == '_' { 4 } else { 8 }; f.big = b[8] == 'V' }
+    let head = if long { 32u64 } else { 16 + f.wide }
+    let dna: Option<BlendBlock> = .None
+    let own = 0u64
+    while at + head <= b.len {
+        let k = BlendBlock { code: le32(b, at), shape: 0, old: 0, at: at + head, len: 0 }
+        if long { k.shape = f.u32(at + 4).to_u64(); k.old = f.u64(at + 8); k.len = f.u64(at + 16) }
+        else { k.len = f.u32(at + 4).to_u64(); k.old = f.address(at + 8); k.shape = f.u32(at + 8 + f.wide).to_u64() }
+        if k.code == 0x42444E45 || k.len > b.len || k.at + k.len > b.len { break }
+        if k.code == DNA { dna = .Some(k) }
+        if k.code != DATA { own += 1 }
+        if long && k.code == DATA { k.own = own }
+        if k.old != 0 && !f.homes.contains((k.own, k.old)) { let _ = f.homes.insert((k.own, k.old), f.blocks.len()) }
+        // What hangs on a thing looks for its own first.
+        if long { k.own = own }
+        f.blocks.push(k)
+        at = k.at + k.len
+    }
+    let .Some(d) = dna else { return .None }
+    if !read_dna(mut f, d) { return .None }
+    .Some(f)
+}
+
+fn read_dna(mut f: Blend, d: BlendBlock) -> bool {
+    let end = d.at + d.len
+    let at = d.at + 8
+    let names = blend_words(f, mut at, end)
+    at += 4
+    f.kinds = blend_words(f, mut at, end)
+    at += 4
+    for i in 0..f.kinds.len() { f.sizes.push(f.u16(at + i * 2).to_u64()) }
+    at = (at + f.kinds.len() * 2 - d.at + 3) / 4 * 4 + d.at + 4
+    let n = f.u32(at).to_u64()
+    at += 4
+    if names.is_empty() || n > 65536 { return false }
+    for i in 0..n {
+        if at + 4 > end { return false }
+        let s = BlendShape { kind: f.u16(at).to_u64() }
+        if s.kind >= f.kinds.len() { return false }
+        let many = f.u16(at + 2).to_u64()
+        at += 4
+        let off = 0u64
+        for _ in 0..many {
+            if at + 4 > end { return false }
+            let kind = f.u16(at).to_u64()
+            let name = f.u16(at + 2).to_u64()
+            at += 4
+            if kind >= f.kinds.len() || name >= names.len() { return false }
+            let (plain, link, times) = blend_name(names[name])
+            let size = (if link { f.wide } else { f.sizes[kind] }) * times
+            s.fields.push(BlendField { name: plain, kind, at: off, size, link })
+            off += size
+        }
+        let _ = f.shaped.insert(s.kind, i)
+        f.shapes.push(s)
+    }
+    true
+}
+
+fn blend_words(f: Blend, mut at: u64, end: u64) -> Vec<str> {
+    let n = f.u32(at).to_u64()
+    let from = at
+    at += 4
+    let out: Vec<str> = []
+    if n > 1000000 { return out }
+    for _ in 0..n {
+        let s = at
+        while at < end && f.b[at] != 0 { at += 1 }
+        if at >= end { return [] }
+        out.push(std.text.from_utf8_lossy(f.b[s..at]))
+        at += 1
+    }
+    at = from + (at - from + 3) / 4 * 4
+    out
+}
+
+/// `*next` is an address, `mat[4][4]` sixteen of a kind, `(*go)()` the address of a function.
+fn blend_name(t: str) -> (str, bool, u64) {
+    let b = std.bytes.of_str(t)
+    let from = 0u64
+    while from < b.len() && (b[from] == '*' || b[from] == '(') { from += 1 }
+    let to = from
+    while to < b.len() && b[to] != '[' && b[to] != ')' { to += 1 }
+    let times = 1u64
+    let i = to
+    while i < b.len() {
+        if b[i] == '[' { let n = 0u64; i += 1; while i < b.len() && is_digit(b[i]) && n < 1000000 { n = n * 10 + (b[i] - '0').to_u64(); i += 1 }; times *= n }
+        i += 1
+    }
+    (t[from..to].clone(), from > 0, times)
+}
+
+fn Blend.field(f: Blend, s: Lump, name: str) -> Option<BlendField> {
+    if s.at == 0 || s.shape >= f.shapes.len() { return .None }
+    for x in f.shapes[s.shape].fields { if x.name == name { return .Some(x.clone()) } }
+    .None
+}
+fn Blend.has(f: Blend, s: Lump, name: str) -> bool { f.field(s, name) is .Some(_) }
+
+/// Any whole number, whatever its size.
+fn Blend.whole(f: Blend, s: Lump, name: str) -> i64 {
+    let .Some(x) = f.field(s, name) else { return 0 }
+    let at = s.at + x.at
+    if x.link { return 0 }
+    match f.sizes[x.kind] {
+        1 => if at < f.b.len { f.b[at].to_i64() } else { 0 }
+        2 => { let v = f.u16(at).to_i64(); if v > 32767 { v - 65536 } else { v } }
+        4 => { let v = f.u32(at).to_i64(); if v > 2147483647 { v - 4294967296 } else { v } }
+        _ => 0
+    }
+}
+fn Blend.count(f: Blend, s: Lump, name: str) -> u64 { let v = f.whole(s, name); if v < 0 { 0 } else { v.to_u64() } }
+/// Numbers with a point, `n` of them, or nothing.
+fn Blend.reals(f: Blend, s: Lump, name: str, n: u64) -> Option<Vec<f32>> {
+    let .Some(x) = f.field(s, name) else { return .None }
+    if x.size < n * 4 || x.link { return .None }
+    let out: Vec<f32> = []
+    for i in 0..n { out.push(f.f32(s.at + x.at + i * 4)) }
+    .Some(out)
+}
+fn Blend.words(f: Blend, s: Lump, name: str) -> str { if f.field(s, name) is .Some(x) && !x.link { f.text_at(s.at + x.at, x.size) } else { "" } }
+fn Blend.text_at(f: Blend, at: u64, most: u64) -> str {
+    let n = at
+    while n < f.b.len && n < at + most && f.b[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(f.b[at..n])
+}
+/// A structure that lies inside another.
+fn Blend.part(f: Blend, s: Lump, name: str) -> Lump {
+    let .Some(x) = f.field(s, name) else { return Lump {} }
+    if x.link { return Lump {} }
+    Lump { at: s.at + x.at, shape: (try f.shaped.get(x.kind)).ok() ?? 0, own: s.own }
+}
+fn Blend.link(f: Blend, s: Lump, name: str) -> Thread { if f.field(s, name) is .Some(x) && x.link { Thread { old: f.address(s.at + x.at), own: s.own } } else { Thread {} } }
+/// The block an address leads to.
+fn Blend.home(f: Blend, w: Thread) -> Option<BlendBlock> {
+    if w.old == 0 { return .None }
+    if w.own != 0 && (try f.homes.get((w.own, w.old))).ok() is .Some(i) { return .Some(f.blocks[i]) }
+    if (try f.homes.get((0, w.old))).ok() is .Some(i) { .Some(f.blocks[i]) } else { .None }
+}
+fn Blend.go(f: Blend, w: Thread) -> Lump { if f.home(w) is .Some(k) { lump_of(k) } else { Lump {} } }
+fn lump_of(k: BlendBlock) -> Lump { Lump { at: k.at, shape: k.shape, own: k.own } }
+fn Blend.follow(f: Blend, s: Lump, name: str) -> Lump { f.go(f.link(s, name)) }
+/// Everything in a chain. The first thing in each link is the way to the next.
+fn Blend.chain(f: Blend, s: Lump, name: str) -> Vec<Lump> {
+    let out: Vec<Lump> = []
+    let l = f.part(s, name)
+    if l.at == 0 { return out }
+    let n = f.go(Thread { old: f.address(l.at), own: l.own })
+    while n.at != 0 && out.len() < MOST_LINKS { out.push(n); n = f.go(Thread { old: f.address(n.at), own: n.own }) }
+    out
+}
+
+// ---- the scene
+
+const STILL: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+
+/// What stands in a scene, before it is put together for looking at.
+pub struct Stage {
+    pub things: Vec<Thing> = []
+    pub paints: Vec<Coat> = []
+    /// Which paint a material became.
+    seen: Map<u64, u32> = Map.new()
+    /// How many corners its faces have.
+    size: u64 = 0
+}
+/// A mesh, a light, or an empty thing that others hang on. Sizes are in meters, and z points up.
+pub struct Thing {
+    pub name: str
+    /// The thing this one hangs on.
+    pub above: Option<u64> = .None
+    /// Its place in the world: three columns for right, back and up, and one for where it is.
+    pub place: [f32; 12]
+    /// Corners in the thing's own space, three numbers each.
+    pub at: Vec<f32> = []
+    /// Three corners a face, and the paint of each face in `Stage.paints`.
+    pub face: Vec<u32> = []
+    pub paint: Vec<u32> = []
+    pub light: Option<Lamp> = .None
+    /// Where it lies in the file.
+    home: u64 = 0
+}
+/// Colors are amounts of light, not what a screen wants.
+pub struct Coat { pub name: str = "", pub red: f32 = 0.622, pub green: f32 = 0.647, pub blue: f32 = 0.705, pub solid: f32 = 1.0, pub metal: f32 = 0.0, pub rough: f32 = 0.5 }
+/// `kind` is 0 for a bulb, 1 for the sun, 2 for a spot, 4 for a glowing plate. It shines down its own z.
+@derive(Copy)
+pub struct Lamp { pub kind: u64, pub red: f32, pub green: f32, pub blue: f32, pub power: f32 }
+
+/// Everything a .blend shows, thing by thing.
+pub fn blend_stage(b: [u8]) -> Option<Stage> {
+    if blend_bytes(b) is .Some(whole) { let .Some(f) = open_blend(whole.view_of()) else { return .None }; return .Some(stage_of(f)) }
+    let .Some(f) = open_blend(b) else { return .None }
+    .Some(stage_of(f))
+}
+
+fn stage_of(f: Blend) -> Stage {
+    let g = Stage {}
+    let scene = Lump {}
+    for k in f.blocks { if k.code == GLOB { scene = f.follow(lump_of(k), "curscene") } }
+    if scene.at == 0 { for k in f.blocks { if k.code == SCENE { scene = lump_of(k); break } } }
+    for o in seen_objects(f, scene) { add_object(f, o, STILL, 0, mut g) }
+    if g.size == 0 { for k in f.blocks { if k.code == OB { add_object(f, lump_of(k), STILL, 0, mut g) } } }
+    // What hangs on what, for things that stand here themselves.
+    let spots: Map<u64, u64> = Map.new()
+    for i in 0..g.things.len() { if g.things[i].home != 0 && !spots.contains(g.things[i].home) { let _ = spots.insert(g.things[i].home, i) } }
+    for k in f.blocks {
+        if k.code != OB { continue }
+        let up = f.follow(lump_of(k), "parent")
+        if (try spots.get(k.at)).ok() is .Some(i) && (try spots.get(up.at)).ok() is .Some(j) && i != j { g.things[i].above = .Some(j) }
+    }
+    g
+}
+
+fn read_blend(b: [u8], mut m: Model) {
+    let .Some(f) = open_blend(b) else { return }
+    let g = stage_of(f)
+    let tints: Vec<u32> = []
+    for p in g.paints { tints.push(tint_of(p.red, p.green, p.blue)) }
+    for t in g.things {
+        let first = (m.at.len() / 3).to_u32()
+        for i in 0..t.at.len() / 3 { let p = moved(t.place, t.at[i * 3], t.at[i * 3 + 1], t.at[i * 3 + 2]); for v in p { m.at.push(sane(v)) } }
+        for v in t.face { m.face.push(first + v) }
+        for p in t.paint { m.tint.push(tints[p.to_u64()]) }
+    }
+}
+
+/// What the scene shows. Things that are switched off there, or stand on a layer that is, are left out.
+fn seen_objects(f: Blend, scene: Lump) -> Vec<Lump> {
+    let out: Vec<Lump> = []
+    let layers = f.chain(scene, "view_layers")
+    if !layers.is_empty() {
+        for b in f.chain(layers[0], "object_bases") { let n = f.count(b, "flag"); if (n / 2) % 2 == 1 && (n / 256) % 2 == 0 { out.push(f.follow(b, "object")) } }
+        return out
+    }
+    let on = f.whole(scene, "lay")
+    for b in f.chain(scene, "base") { let o = f.follow(b, "object"); if (f.whole(b, "lay") & on) != 0 && f.count(o, "restrictflag") % 2 == 0 { out.push(o) } }
+    out
+}
+
+fn add_object(f: Blend, o: Lump, above: [f32; 12], deep: u64, mut g: Stage) {
+    if o.at == 0 || deep > 12 || g.size > MOST_FACES * 3 || g.things.len() > MOST_LINKS { return }
+    let kind = f.count(o, "type")
+    let t = Thing { name: f.name_of(o), place: times(above, set_of(f, o, 0)), home: if deep == 0 { o.at } else { 0 } }
+    let drawn = f.count(o, "dt")
+    // Bare wires and boxes mark helpers, such as what cuts a hole.
+    if kind == 1 && !(drawn == 1 || drawn == 2) { add_blend_mesh(f, o, mut t, mut g) }
+    if kind == 10 {
+        let l = f.follow(o, "data")
+        t.light = .Some(Lamp { kind: f.count(l, "type"), red: f.real(l, "r", 1.0), green: f.real(l, "g", 1.0), blue: f.real(l, "b", 1.0), power: f.real(l, "energy", 1.0) })
+    }
+    g.size += t.face.len()
+    let here = t.place
+    g.things.push(move t)
+    if (f.count(o, "transflag") & 256) == 0 { return }
+    let kit = f.follow(o, "dup_group")
+    if kit.at == 0 { return }
+    let off = f.reals(kit, "dupli_ofs", 3) ?? [0.0, 0.0, 0.0]
+    let back = STILL
+    for i in 0..3u64 { back[9 + i] = 0.0 - off[i] }
+    add_kit(f, kit, times(here, back), deep + 1, mut g)
+}
+
+fn add_kit(f: Blend, kit: Lump, here: [f32; 12], deep: u64, mut g: Stage) {
+    if deep > 12 { return }
+    for x in f.chain(kit, "gobject") { add_object(f, f.follow(x, "ob"), here, deep + 1, mut g) }
+    for x in f.chain(kit, "children") { add_kit(f, f.follow(x, "collection"), here, deep + 1, mut g) }
+}
+
+/// Four columns of four, as Blender keeps them.
+fn square(f: Blend, s: Lump, name: str) -> Option<[f32; 12]> {
+    let .Some(v) = f.reals(s, name, 16) else { return .None }
+    let o: [f32; 12] = [0.0; 12]
+    let any = false
+    for c in 0..4u64 { for r in 0..3u64 { o[c * 3 + r] = v[c * 4 + r]; if c < 3 && v[c * 4 + r] != 0.0 { any = true } } }
+    if any { .Some(o) } else { .None }
+}
+
+/// Where a thing stands in the world. Old files say it; newer ones only say how it was put there.
+fn set_of(f: Blend, o: Lump, deep: u64) -> [f32; 12] {
+    for name in ["obmat", "object_to_world"] { if square(f, o, name) is .Some(w) { return w } }
+    let own = own_place(f, o)
+    let up = f.follow(o, "parent")
+    if up.at == 0 || deep > 60 { return own }
+    let above = set_of(f, up, deep + 1)
+    if f.count(o, "partype") % 16 == 7 {
+        let name = f.words(o, "parsubstr")
+        for p in f.chain(f.follow(up, "pose"), "chanbase") {
+            if f.words(p, "name") != name { continue }
+            // What hangs on a bone hangs on its far end.
+            if square(f, p, "pose_mat") is .Some(w) && f.reals(p, "pose_tail", 3) is .Some(t) { let at = w; for i in 0..3u64 { at[9 + i] = t[i] }; above = times(above, at) }
+            break
+        }
+    }
+    if square(f, o, "parentinv") is .Some(w) { above = times(above, w) }
+    times(above, own)
+}
+
+fn own_place(f: Blend, o: Lump) -> [f32; 12] {
+    let zero: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let one: Vec<f32> = [1.0, 1.0, 1.0]
+    let at = f.reals(o, "loc", 3) ?? zero.clone()
+    let more = f.reals(o, "dloc", 3) ?? zero.clone()
+    let big = f.reals(o, "size", 3) ?? one.clone()
+    let by = f.reals(o, "dscale", 3) ?? one.clone()
+    let way = f.whole(o, "rotmode")
+    let spin = STILL
+    let extra = STILL
+    if way == 0 && f.has(o, "quat") && f.has(o, "rotmode") { spin = turned_by(f.reals(o, "quat", 4) ?? zero.clone()); extra = turned_by(f.reals(o, "dquat", 4) ?? zero.clone()) }
+    else if way < 0 {
+        let a = f.reals(o, "rotAxis", 3) ?? zero.clone()
+        let n = f.reals(o, "rotAngle", 1) ?? zero.clone()
+        let l = std.f32.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+        if l > 0.0 { let (s, c) = std.f32.sin_cos(n[0] * 0.5); spin = turned_by([c, a[0] / l * s, a[1] / l * s, a[2] / l * s]) }
+    }
+    else { spin = turned_in_order(f.reals(o, "rot", 3) ?? zero.clone(), way); extra = turned_in_order(f.reals(o, "drot", 3) ?? zero.clone(), way) }
+    let m = times(extra, spin)
+    for c in 0..3u64 { for r in 0..3u64 { m[c * 3 + r] *= big[c] * by[c] } }
+    for r in 0..3u64 { m[9 + r] = at[r] + more[r] }
+    m
+}
+
+/// A turn written as four numbers, the real one first.
+fn turned_by(q: Vec<f32>) -> [f32; 12] {
+    let l = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if l < 0.000001 { return STILL }
+    let w = q[0] / l; let x = q[1] / l; let y = q[2] / l; let z = q[3] / l
+    [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w), 2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w), 2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y), 0.0, 0.0, 0.0]
+}
+
+/// Three turns, one around each axis, in the order `way` names.
+fn turned_in_order(a: Vec<f32>, way: i64) -> [f32; 12] {
+    let order: [u64; 3] = match way { 2 => [0, 2, 1], 3 => [1, 0, 2], 4 => [1, 2, 0], 5 => [2, 0, 1], 6 => [2, 1, 0], _ => [0, 1, 2] }
+    let m = STILL
+    for k in order {
+        let (s, c) = std.f32.sin_cos(a[k])
+        let r = STILL
+        let p = (k + 1) % 3
+        let q = (k + 2) % 3
+        r[p * 3 + p] = c; r[p * 3 + q] = s; r[q * 3 + p] = 0.0 - s; r[q * 3 + q] = c
+        m = times(r, m)
+    }
+    m
+}
+
+/// The way back from `m`.
+fn undone(m: [f32; 12]) -> [f32; 12] {
+    let a = m[4] * m[8] - m[7] * m[5]; let b = m[7] * m[2] - m[1] * m[8]; let c = m[1] * m[5] - m[4] * m[2]
+    let d = m[0] * a + m[3] * b + m[6] * c
+    if d == 0.0 { return STILL }
+    let o: [f32; 12] = [a / d, b / d, c / d, (m[6] * m[5] - m[3] * m[8]) / d, (m[0] * m[8] - m[6] * m[2]) / d, (m[3] * m[2] - m[0] * m[5]) / d, (m[3] * m[7] - m[6] * m[4]) / d, (m[6] * m[1] - m[0] * m[7]) / d, (m[0] * m[4] - m[3] * m[1]) / d, 0.0, 0.0, 0.0]
+    for r in 0..3u64 { o[9 + r] = 0.0 - (o[r] * m[9] + o[3 + r] * m[10] + o[6 + r] * m[11]) }
+    o
+}
+fn moved(t: [f32; 12], x: f32, y: f32, z: f32) -> [f32; 3] { [t[0] * x + t[3] * y + t[6] * z + t[9], t[1] * x + t[4] * y + t[7] * z + t[10], t[2] * x + t[5] * y + t[8] * z + t[11]] }
+
+// ---- meshes
+
+/// Faces with any number of corners, as they are before they become triangles.
+struct Hull {
+    at: Vec<f32> = []
+    /// Where the corners of each face begin, and where the last ones end.
+    from: Vec<u32> = []
+    corner: Vec<u32> = []
+    paint: Vec<u32> = []
+}
+fn Hull.points(h: Hull) -> u64 { h.at.len() / 3 }
+fn Hull.faces(h: Hull) -> u64 { h.paint.len() }
+
+/// Where a list of values lies: from, and the step to the next.
+@derive(Copy)
+struct Strip { at: u64 = 0, step: u64 = 0, room: u64 = 0 }
+fn Blend.row(f: Blend, old: Thread, step: u64) -> Strip { if f.home(old) is .Some(k) { Strip { at: k.at, step, room: if step == 0 { 1 } else { k.len / step } } } else { Strip {} } }
+
+/// Values the newest files keep by name: first their own store, then the layers before it.
+fn named_row(f: Blend, mesh: Lump, layers: str, name: str, size: u64) -> Strip {
+    let store = f.part(mesh, "attribute_storage")
+    let first = f.link(store, "dna_attributes")
+    if f.home(first) is .Some(k) && k.shape < f.shapes.len() {
+        let step = f.sizes[f.shapes[k.shape].kind]
+        for i in 0..f.count(store, "dna_attributes_num") {
+            let a = Lump { at: k.at + i * step, shape: k.shape, own: k.own }
+            if a.at + step > k.at + k.len { break }
+            if f.home(f.link(a, "name")) is .Some(n) && f.text_at(n.at, n.len) == name {
+                // One value for all is kept as a single one.
+                let d = f.follow(a, "data")
+                let one = f.count(a, "storage_type") == 1 || f.count(d, "is_single") == 1
+                return f.row(f.link(d, "data"), if one { 0 } else { size })
+            }
+        }
+    }
+    layer_row(f, mesh, layers, name, -1, size)
+}
+fn layer_row(f: Blend, mesh: Lump, layers: str, name: str, kind: i64, size: u64) -> Strip {
+    let set = f.part(mesh, layers)
+    let .Some(k) = f.home(f.link(set, "layers")) else { return Strip {} }
+    if k.shape >= f.shapes.len() { return Strip {} }
+    let step = f.sizes[f.shapes[k.shape].kind]
+    for i in 0..f.count(set, "totlayer") {
+        let l = Lump { at: k.at + i * step, shape: k.shape, own: k.own }
+        if l.at + step > k.at + k.len { break }
+        if if kind >= 0 { f.whole(l, "type") == kind } else { f.words(l, "name") == name } { return f.row(f.link(l, "data"), size) }
+    }
+    Strip {}
+}
+/// A list of structures: the field `name` of each.
+fn field_row(f: Blend, old: Thread, kind: str, name: str) -> Strip {
+    let .Some(k) = f.home(old) else { return Strip {} }
+    // Some versions wrote such lists without saying what they hold.
+    let s = lump_of(k)
+    if !f.has(s, name) { for i in 0..f.shapes.len() { if f.kinds[f.shapes[i].kind] == kind { s.shape = i } } }
+    let .Some(x) = f.field(s, name) else { return Strip {} }
+    let step = f.sizes[f.shapes[s.shape].kind]
+    Strip { at: k.at + x.at, step, room: k.len / step }
+}
+
+fn add_blend_mesh(f: Blend, o: Lump, mut t: Thing, mut g: Stage) {
+    let mesh = f.follow(o, "data")
+    let h = read_hull(f, mesh)
+    if h.faces() == 0 { return }
+    change_hull(f, o, mut h)
+    let paints = paints_of(f, o, mesh, mut g)
+    let m = Model {}
+    for i in 0..h.faces() {
+        let k = h.paint[i].to_u64()
+        fan_hull(h, h.from[i].to_u64(), h.from[i + 1].to_u64(), 0, if k < paints.len() { paints[k] } else { paints[paints.len() - 1] }, mut m)
+        if m.tint.len() > MOST_FACES { break }
+    }
+    t.face = move m.face
+    t.paint = move m.tint
+    t.at = move h.at
+}
+
+/// A face as triangles. One that bends inward is cut up with care, as a fan would spill over its edge.
+fn fan_hull(h: Hull, a: u64, b: u64, first: u32, tint: u32, mut m: Model) {
+    let n = b - a
+    if n < 3 { return }
+    if n == 3 { for k in a..b { m.face.push(first + h.corner[k]) }; m.tint.push(tint); return }
+    let up: [f32; 3] = [0.0, 0.0, 0.0]
+    for k in 0..n {
+        let p = h.corner[a + k].to_u64() * 3
+        let q = h.corner[a + (k + 1) % n].to_u64() * 3
+        for c in 0..3u64 { up[c] += (h.at[p + (c + 1) % 3] - h.at[q + (c + 1) % 3]) * (h.at[p + (c + 2) % 3] + h.at[q + (c + 2) % 3]) }
+    }
+    let ring: Vec<u32> = []
+    for k in a..b { ring.push(h.corner[k]) }
+    let tries = 0u64
+    let i = 0u64
+    while ring.len() > 3 {
+        let l = ring.len()
+        let x = ring[(i + l - 1) % l]; let y = ring[i % l]; let z = ring[(i + 1) % l]
+        if (n > 64 || tries > l || clear_ear(h, ring, i % l, up)) {
+            m.face.push(first + x); m.face.push(first + y); m.face.push(first + z); m.tint.push(tint)
+            let _ = (try ring.remove(i % l)).ok()
+            tries = 0
+            // A fan from the first corner is what most faces need.
+            i = 1
+        } else { i += 1; tries += 1 }
+    }
+    for v in ring { m.face.push(first + v) }
+    m.tint.push(tint)
+}
+fn clear_ear(h: Hull, ring: Vec<u32>, i: u64, up: [f32; 3]) -> bool {
+    let l = ring.len()
+    let x = ring[(i + l - 1) % l]; let y = ring[i]; let z = ring[(i + 1) % l]
+    if leans(h, x, y, z, up) <= 0.0 { return false }
+    for v in ring {
+        if v == x || v == y || v == z { continue }
+        if leans(h, x, y, v, up) > 0.0 && leans(h, y, z, v, up) > 0.0 && leans(h, z, x, v, up) > 0.0 { return false }
+    }
+    true
+}
+/// Above zero when the way from `a` over `b` to `c` turns as the whole face does.
+fn leans(h: Hull, a: u32, b: u32, c: u32, up: [f32; 3]) -> f32 {
+    let p = a.to_u64() * 3; let q = b.to_u64() * 3; let r = c.to_u64() * 3
+    let ux = h.at[q] - h.at[p]; let uy = h.at[q + 1] - h.at[p + 1]; let uz = h.at[q + 2] - h.at[p + 2]
+    let vx = h.at[r] - h.at[p]; let vy = h.at[r + 1] - h.at[p + 1]; let vz = h.at[r + 2] - h.at[p + 2]
+    (uy * vz - uz * vy) * up[0] + (uz * vx - ux * vz) * up[1] + (ux * vy - uy * vx) * up[2]
+}
+
+fn read_hull(f: Blend, mesh: Lump) -> Hull {
+    let h = Hull {}
+    let n = f.count(mesh, "totvert")
+    let spots = named_row(f, mesh, "vdata", "position", 12)
+    if spots.at == 0 { spots = field_row(f, f.link(mesh, "mvert"), "MVert", "co") }
+    if spots.at == 0 { let l = layer_row(f, mesh, "vdata", "", 0, 1); if l.at != 0 { spots = field_row(f, layer_link(f, mesh, "vdata", 0), "MVert", "co") } }
+    if spots.at == 0 || n == 0 || n > spots.room || n > MOST_FACES * 3 { return h }
+    for i in 0..n { for c in 0..3u64 { h.at.push(f.f32(spots.at + i * spots.step + c * 4)) } }
+    let top = n.to_u32()
+    let faces = f.count(mesh, "totpoly")
+    let corners = f.count(mesh, "totloop")
+    let paint = named_row(f, mesh, "pdata", "material_index", 4)
+    h.from.push(0)
+    if faces > 0 {
+        let turn = named_row(f, mesh, "ldata", ".corner_vert", 4)
+        if turn.at == 0 { turn = field_row(f, f.link(mesh, "mloop"), "MLoop", "v") }
+        if turn.at == 0 { turn = field_row(f, layer_link(f, mesh, "ldata", 26), "MLoop", "v") }
+        if turn.at == 0 || corners > turn.room || faces > MOST_FACES * 2 { return Hull {} }
+        let starts = f.row(f.link(mesh, "poly_offset_indices"), 4)
+        let old = Strip {}
+        let long = Strip {}
+        let slot = Strip {}
+        if starts.at == 0 {
+            let l = f.link(mesh, "mpoly")
+            if f.home(l) is .None { l = layer_link(f, mesh, "pdata", 25) }
+            old = field_row(f, l, "MPoly", "loopstart"); long = field_row(f, l, "MPoly", "totloop"); slot = field_row(f, l, "MPoly", "mat_nr")
+            if old.at == 0 || faces > old.room { return Hull {} }
+        } else if faces + 1 > starts.room { return Hull {} }
+        for i in 0..faces {
+            let a = if starts.at != 0 { f.u32(starts.at + i * 4).to_u64() } else { f.u32(old.at + i * old.step).to_u64() }
+            let b = if starts.at != 0 { f.u32(starts.at + i * 4 + 4).to_u64() } else { a + f.u32(long.at + i * long.step).to_u64() }
+            if b <= a || b > corners { continue }
+            for k in a..b { let v = f.u32(turn.at + k * turn.step); h.corner.push(if v < top { v } else { 0 }) }
+            h.from.push(h.corner.len().to_u32())
+            h.paint.push(if paint.at != 0 && i < (if paint.step == 0 { faces } else { paint.room }) { f.u32(paint.at + i * paint.step) } else if slot.at != 0 { f.u16(slot.at + i * slot.step) } else { 0 })
+        }
+        return h
+    }
+    // Before 2.63 a face had three or four corners, and a fourth of 0 meant three.
+    let l = f.link(mesh, "mface")
+    let old = f.count(mesh, "totface")
+    let one = field_row(f, l, "MFace", "v1")
+    let two = field_row(f, l, "MFace", "v2")
+    let three = field_row(f, l, "MFace", "v3")
+    let four = field_row(f, l, "MFace", "v4")
+    let slot = field_row(f, l, "MFace", "mat_nr")
+    if one.at == 0 || old > one.room { return h }
+    let small = two.at - one.at == 2
+    for i in 0..old {
+        let v: [u32; 4] = [0, 0, 0, 0]
+        let k = 0u64
+        for r in [one, two, three, four] { v[k] = if small { f.u16(r.at + i * r.step) } else { f.u32(r.at + i * r.step) }; if v[k] >= top { v[k] = 0 }; k += 1 }
+        if v[2] == 0 && v[3] == 0 { continue }
+        for c in 0..(if v[3] == 0 { 3u64 } else { 4 }) { h.corner.push(v[c]) }
+        h.from.push(h.corner.len().to_u32())
+        h.paint.push(if slot.at == 0 { 0 } else if f.kinds_of(l, "mat_nr") == 1 { f.b[slot.at + i * slot.step].to_u32() } else { f.u16(slot.at + i * slot.step) })
+    }
+    h
+}
+/// How many bytes the field `name` has in the list at `old`.
+fn Blend.kinds_of(f: Blend, old: Thread, name: str) -> u64 { if f.field(f.go(old), name) is .Some(x) { x.size } else { 2 } }
+fn layer_link(f: Blend, mesh: Lump, layers: str, kind: i64) -> Thread {
+    let set = f.part(mesh, layers)
+    let .Some(k) = f.home(f.link(set, "layers")) else { return Thread {} }
+    if k.shape >= f.shapes.len() { return Thread {} }
+    let step = f.sizes[f.shapes[k.shape].kind]
+    for i in 0..f.count(set, "totlayer") { let l = Lump { at: k.at + i * step, shape: k.shape, own: k.own }; if l.at + step <= k.at + k.len && f.whole(l, "type") == kind { return f.link(l, "data") } }
+    Thread {}
+}
+
+// ---- colors
+
+/// The paint in each slot of a thing, its own before those of its mesh. There is always one.
+fn paints_of(f: Blend, o: Lump, mesh: Lump, mut g: Stage) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let own = f.row(f.link(o, "mat"), f.wide)
+    let bits = f.row(f.link(o, "matbits"), 1)
+    let all = f.row(f.link(mesh, "mat"), f.wide)
+    let n = if all.room > own.room { all.room } else { own.room }
+    for i in 0..(if n > 32768 { 32768 } else if n == 0 { 1 } else { n }) {
+        let mine = i < own.room && i < bits.room && f.b[bits.at + i] != 0
+        let at = if mine { own.at + i * f.wide } else if i < all.room { all.at + i * f.wide } else { 0 }
+        let s = if at == 0 { Lump {} } else { f.go(Thread { old: f.address(at), own: if mine { o.own } else { mesh.own } }) }
+        if (try g.seen.get(s.at)).ok() is .Some(k) { out.push(k); continue }
+        let _ = g.seen.insert(s.at, g.paints.len().to_u32())
+        out.push(g.paints.len().to_u32())
+        g.paints.push(coat_of(f, s))
+    }
+    out
+}
+/// What somebody called it. In the file, two letters for its kind stand before that.
+fn Blend.name_of(f: Blend, s: Lump) -> str { let n = f.words(f.part(s, "id"), "name"); if n.len() > 2 && n.byte(0) < 128 && n.byte(1) < 128 { n[2..].clone() } else { "" } }
+fn Blend.real(f: Blend, s: Lump, name: str, other: f32) -> f32 { if f.reals(s, name, 1) is .Some(v) { v[0] } else { other } }
+
+fn coat_of(f: Blend, s: Lump) -> Coat {
+    let p = Coat {}
+    if s.at == 0 { return p }
+    p.name = f.name_of(s)
+    p.red = f.real(s, "r", p.red); p.green = f.real(s, "g", p.green); p.blue = f.real(s, "b", p.blue)
+    p.metal = f.real(s, "metallic", p.metal); p.rough = f.real(s, "roughness", p.rough)
+    let tree = f.follow(s, "nodetree")
+    if tree.at == 0 || (f.count(s, "use_nodes") == 0 && f.has(s, "use_nodes")) { return p }
+    for want in ["ShaderNodeBsdfPrincipled", "ShaderNodeBsdfDiffuse", "ShaderNodeEmission", "ShaderNodeBsdfGlossy", "ShaderNodeBsdfGlass"] {
+        for n in f.chain(tree, "nodes") {
+            if f.words(n, "idname") != want { continue }
+            for i in f.chain(n, "inputs") {
+                // Where something is plugged in, the value behind it is not what one sees.
+                let v = f.follow(i, "default_value")
+                if v.at == 0 || f.link(i, "link").old != 0 { continue }
+                match f.words(i, "name") {
+                    "Base Color" | "Color" => if f.reals(v, "value", 3) is .Some(c) { p.red = c[0]; p.green = c[1]; p.blue = c[2] }
+                    "Metallic" => p.metal = f.real(v, "value", p.metal)
+                    "Roughness" => p.rough = f.real(v, "value", p.rough)
+                    "Alpha" => p.solid = f.real(v, "value", p.solid)
+                    _ => {}
+                }
+            }
+            return p
+        }
+    }
+    p
+}
+/// Light as it is counted, to a color as it is shown.
+fn tint_of(r: f32, g: f32, b: f32) -> u32 {
+    let t = 0u32
+    for v in [r, g, b] { t = t * 256 + (std.f32.sqrt(if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }) * 255.0).to_u32() }
+    t
+}
+
+// ---- what changes a mesh on its way to the screen
+
+/// The changes that make the most difference to what one sees: mirrored halves, rows of copies, rounding, and bones.
+fn change_hull(f: Blend, o: Lump, mut h: Hull) {
+    // Old files hang a body on its bones instead of saying that they change it.
+    if f.count(o, "partype") % 16 == 4 { pose_hull(f, o, f.follow(o, "parent"), mut h) }
+    for x in f.chain(o, "modifiers") {
+        if x.shape >= f.shapes.len() { continue }
+        let head = f.part(x, "modifier")
+        if f.count(head, "mode") % 2 == 0 { continue }
+        match f.kinds[f.shapes[x.shape].kind] {
+            "MirrorModifierData" => mirror_hull(f, o, x, mut h)
+            "ArmatureModifierData" => if f.count(x, "deformflag") % 2 == 1 { pose_hull(f, o, f.follow(x, "object"), mut h) }
+            "ArrayModifierData" => repeat_hull(f, x, mut h)
+            "SubsurfModifierData" => {
+                let n = f.count(x, "levels")
+                let round = f.count(x, "subdivType") == 0
+                let did = 0u64
+                while did < n && did < 6 && h.corner.len() < 1500000 { split_hull(mut h, round); did += 1 }
+                if round && did > 0 { settle_hull(mut h) }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mirror_hull(f: Blend, o: Lump, x: Lump, mut h: Hull) {
+    let bits = f.count(x, "flag")
+    let old = (bits & 56) == 0
+    let near = (f.reals(x, "tolerance", 1) ?? [0.001])[0]
+    let there = STILL
+    let back = STILL
+    let by = f.follow(x, "mirror_ob")
+    if by.at != 0 { there = times(undone(set_of(f, by, 0)), set_of(f, o, 0)); back = undone(there) }
+    for a in 0..3u64 {
+        if if old { f.count(x, "axis") != a } else { (bits & (8u64 << a.to_u32())) == 0 } { continue }
+        let n = h.points()
+        let twin: Vec<u32> = []
+        for i in 0..n {
+            let p = moved(there, h.at[i * 3], h.at[i * 3 + 1], h.at[i * 3 + 2])
+            p[a] = 0.0 - p[a]
+            let q = moved(back, p[0], p[1], p[2])
+            let d = 0.0f32
+            for c in 0..3u64 { d += (q[c] - h.at[i * 3 + c]) * (q[c] - h.at[i * 3 + c]) }
+            if (bits & 128) == 0 && d <= near * near { for c in 0..3u64 { h.at[i * 3 + c] = (h.at[i * 3 + c] + q[c]) * 0.5 }; twin.push(i.to_u32()) }
+            else { twin.push(h.points().to_u32()); for c in 0..3u64 { h.at.push(q[c]) } }
+        }
+        for i in 0..h.faces() {
+            let p = h.from[i].to_u64()
+            let q = h.from[i + 1].to_u64()
+            // A face that lies on the mirror is its own twin.
+            let same = true
+            for k in p..q { if twin[h.corner[k].to_u64()] != h.corner[k] { same = false } }
+            if same { continue }
+            for k in 0..q - p { h.corner.push(twin[h.corner[q - 1 - k].to_u64()]) }
+            h.from.push(h.corner.len().to_u32())
+            h.paint.push(h.paint[i])
+        }
+    }
+}
+
+/// Bones pull the points that belong to them from where they rested to where they are now.
+fn pose_hull(f: Blend, o: Lump, rig: Lump, mut h: Hull) {
+    if rig.at == 0 || f.count(rig, "type") != 25 { return }
+    let mesh = f.follow(o, "data")
+    let names = f.chain(mesh, "vertex_group_names")
+    if names.is_empty() { names = f.chain(o, "defbase") }
+    let list = layer_link(f, mesh, "vdata", 2)
+    if f.home(list) is .None { list = f.link(mesh, "dvert") }
+    let ties = field_row(f, list, "MDeformVert", "dw")
+    let many = field_row(f, list, "MDeformVert", "totweight")
+    // A mirrored or rounded mesh has more points than the file has ties.
+    if names.is_empty() || ties.at == 0 || ties.room != h.points() { return }
+    let rests: Map<str, [f32; 12]> = Map.new()
+    let bones = f.chain(f.follow(rig, "data"), "bonebase")
+    let i = 0u64
+    while i < bones.len() && i < MOST_LINKS {
+        if square(f, bones[i], "arm_mat") is .Some(w) { let _ = rests.insert(f.words(bones[i], "name"), w) }
+        for c in f.chain(bones[i], "childbase") { bones.push(c) }
+        i += 1
+    }
+    let moves: Map<str, [f32; 12]> = Map.new()
+    for p in f.chain(f.follow(rig, "pose"), "chanbase") {
+        let name = f.words(p, "name")
+        if (try rests.get(name)).ok() is .Some(w) && square(f, p, "pose_mat") is .Some(q) { let _ = moves.insert(name, times(q, undone(w))) }
+    }
+    let by: Vec<Option<[f32; 12]>> = []
+    for g in names { by.push((try moves.get(f.words(g, "name"))).ok()) }
+    let there = times(undone(set_of(f, rig, 0)), set_of(f, o, 0))
+    let back = undone(there)
+    for i in 0..h.points() {
+        let w = field_row(f, Thread { old: f.address(ties.at + i * ties.step), own: mesh.own }, "MDeformWeight", "def_nr")
+        if w.at == 0 { continue }
+        let p = moved(there, h.at[i * 3], h.at[i * 3 + 1], h.at[i * 3 + 2])
+        let sum: [f32; 3] = [0.0; 3]
+        let all = 0.0f32
+        let n = f.u32(many.at + i * many.step).to_u64()
+        for k in 0..(if n < w.room { n } else { w.room }) {
+            let g = f.u32(w.at + k * w.step).to_u64()
+            let much = f.f32(w.at + k * w.step + 4)
+            if g < by.len() && by[g] is .Some(t) && much > 0.0 { let q = moved(t, p[0], p[1], p[2]); for c in 0..3u64 { sum[c] += q[c] * much }; all += much }
+        }
+        if all > 0.0 { let q = moved(back, sum[0] / all, sum[1] / all, sum[2] / all); for c in 0..3u64 { h.at[i * 3 + c] = q[c] } }
+    }
+}
+
+fn repeat_hull(f: Blend, x: Lump, mut h: Hull) {
+    let way = f.count(x, "offset_type")
+    let step: [f32; 3] = [0.0; 3]
+    let lo: [f32; 3] = [1.0e30; 3]
+    let hi: [f32; 3] = [-1.0e30; 3]
+    for i in 0..h.at.len() { let v = h.at[i]; if v < lo[i % 3] { lo[i % 3] = v }; if v > hi[i % 3] { hi[i % 3] = v } }
+    let plain = f.reals(x, "offset", 3) ?? [0.0, 0.0, 0.0]
+    let share = f.reals(x, "scale", 3) ?? [0.0, 0.0, 0.0]
+    for c in 0..3u64 { if way % 2 == 1 { step[c] += plain[c] }; if (way / 2) % 2 == 1 { step[c] += share[c] * (hi[c] - lo[c]) } }
+    let long = std.f32.sqrt(step[0] * step[0] + step[1] * step[1] + step[2] * step[2])
+    let n = f.count(x, "count")
+    if f.count(x, "fit_type") == 1 { n = if long > 0.000001 { (sane((f.reals(x, "length", 1) ?? [0.0])[0]) / long + 0.0001).to_u64() + 1 } else { 1 } }
+    let points = h.points()
+    let faces = h.faces()
+    let most = MOST_FACES / (if faces == 0 { 1 } else { faces })
+    for k in 1..(if n > most { most } else if n == 0 { 1 } else { n }) {
+        for i in 0..points * 3 { h.at.push(h.at[i] + step[i % 3] * k.to_f32()) }
+        for i in 0..faces {
+            for c in h.from[i].to_u64()..h.from[i + 1].to_u64() { h.corner.push(h.corner[c] + (k * points).to_u32()) }
+            h.from.push(h.corner.len().to_u32())
+            h.paint.push(h.paint[i])
+        }
+    }
+}
+
+/// Edges, each once: the number of the edge that leaves every corner, the two ends, and how many faces meet there.
+struct Seams { of: Vec<u32> = [], ends: Vec<u32> = [], faces: Vec<u32> = [] }
+fn seams_of(h: Hull) -> Seams {
+    let s = Seams {}
+    // Edges hang on their lower end, one after the other.
+    let first: Vec<u32> = Vec.filled(h.points(), 0)
+    let next: Vec<u32> = []
+    for i in 0..h.faces() {
+        let a = h.from[i].to_u64()
+        let b = h.from[i + 1].to_u64()
+        for k in a..b {
+            let p = h.corner[k]
+            let q = h.corner[if k + 1 < b { k + 1 } else { a }]
+            let lo = if p < q { p } else { q }
+            let hi = if p < q { q } else { p }
+            let e = first[lo.to_u64()]
+            while e != 0 && s.ends[(e - 1).to_u64() * 2 + 1] != hi { e = next[(e - 1).to_u64()] }
+            if e == 0 { s.ends.push(lo); s.ends.push(hi); s.faces.push(0); next.push(first[lo.to_u64()]); e = s.faces.len().to_u32(); first[lo.to_u64()] = e }
+            s.faces[(e - 1).to_u64()] += 1
+            s.of.push(e - 1)
+        }
+    }
+    s
+}
+
+/// Every face becomes as many faces as it has corners, and with `round` everything moves as Catmull and Clark say.
+fn split_hull(mut h: Hull, round: bool) {
+    let s = seams_of(h)
+    let n = h.points()
+    let faces = h.faces()
+    let edges = s.faces.len()
+    let at: Vec<f32> = Vec.filled((n + edges + faces) * 3, 0.0)
+    let mid = n + edges
+    for i in 0..faces { let a = h.from[i].to_u64(); let b = h.from[i + 1].to_u64(); for k in a..b { for c in 0..3u64 { at[(mid + i) * 3 + c] += h.at[h.corner[k].to_u64() * 3 + c] / (b - a).to_f32() } } }
+    for e in 0..edges { for c in 0..3u64 { at[(n + e) * 3 + c] = (h.at[s.ends[e * 2].to_u64() * 3 + c] + h.at[s.ends[e * 2 + 1].to_u64() * 3 + c]) * 0.5 } }
+    if round {
+        // Around each point: faces, edges, and edges on a rim.
+        let met: Vec<u32> = Vec.filled(n, 0)
+        let lines: Vec<u32> = Vec.filled(n, 0)
+        let rims: Vec<u32> = Vec.filled(n, 0)
+        let f: Vec<f32> = Vec.filled(n * 3, 0.0)
+        let g: Vec<f32> = Vec.filled(n * 3, 0.0)
+        let r: Vec<f32> = Vec.filled(n * 3, 0.0)
+        for i in 0..faces { for k in h.from[i].to_u64()..h.from[i + 1].to_u64() { let v = h.corner[k].to_u64(); met[v] += 1; for c in 0..3u64 { f[v * 3 + c] += at[(mid + i) * 3 + c] } } }
+        for e in 0..edges { for j in 0..2u64 { let v = s.ends[e * 2 + j].to_u64(); lines[v] += 1; if s.faces[e] != 2 { rims[v] += 1 }; for c in 0..3u64 { g[v * 3 + c] += at[(n + e) * 3 + c]; if s.faces[e] != 2 { r[v * 3 + c] += at[(n + e) * 3 + c] } } } }
+        for v in 0..n { for c in 0..3u64 {
+            let p = h.at[v * 3 + c]
+            let k = met[v].to_f32()
+            at[v * 3 + c] = if met[v] == 0 { p } else if rims[v] == 2 { (p * 2.0 + r[v * 3 + c]) * 0.25 } else if rims[v] > 0 { p } else { (f[v * 3 + c] / k + 2.0 * g[v * 3 + c] / lines[v].to_f32() + (k - 3.0) * p) / k }
+        } }
+        let sum: Vec<f32> = Vec.filled(edges * 3, 0.0)
+        for i in 0..faces { for k in h.from[i].to_u64()..h.from[i + 1].to_u64() { let e = s.of[k].to_u64(); if s.faces[e] == 2 { for c in 0..3u64 { sum[e * 3 + c] += at[(mid + i) * 3 + c] } } } }
+        for e in 0..edges { if s.faces[e] == 2 { for c in 0..3u64 { at[(n + e) * 3 + c] = at[(n + e) * 3 + c] * 0.5 + sum[e * 3 + c] * 0.25 } } }
+    } else { for i in 0..n * 3 { at[i] = h.at[i] } }
+    let out = Hull { at, from: [0] }
+    for i in 0..faces {
+        let a = h.from[i].to_u64()
+        let b = h.from[i + 1].to_u64()
+        for k in a..b {
+            out.corner.push(h.corner[k]); out.corner.push(n.to_u32() + s.of[k]); out.corner.push((mid + i).to_u32()); out.corner.push(n.to_u32() + s.of[if k > a { k - 1 } else { b - 1 }])
+            out.from.push(out.corner.len().to_u32())
+            out.paint.push(h.paint[i])
+        }
+    }
+    h = out
+}
+
+/// Moves the points of a rounded mesh to where they would end after splitting for ever, as Blender does.
+fn settle_hull(mut h: Hull) {
+    let s = seams_of(h)
+    let n = h.points()
+    let lines: Vec<u32> = Vec.filled(n, 0)
+    let rims: Vec<u32> = Vec.filled(n, 0)
+    let g: Vec<f32> = Vec.filled(n * 3, 0.0)
+    let r: Vec<f32> = Vec.filled(n * 3, 0.0)
+    let f: Vec<f32> = Vec.filled(n * 3, 0.0)
+    for e in 0..s.faces.len() { for j in 0..2u64 { let v = s.ends[e * 2 + j].to_u64(); let w = s.ends[e * 2 + 1 - j].to_u64(); lines[v] += 1; if s.faces[e] != 2 { rims[v] += 1 }; for c in 0..3u64 { g[v * 3 + c] += h.at[w * 3 + c]; if s.faces[e] != 2 { r[v * 3 + c] += h.at[w * 3 + c] } } } }
+    for i in 0..h.faces() { let a = h.from[i].to_u64(); for k in 0..4u64 { let v = h.corner[a + k].to_u64(); let w = h.corner[a + (k + 2) % 4].to_u64(); for c in 0..3u64 { f[v * 3 + c] += h.at[w * 3 + c] } } }
+    for v in 0..n {
+        let k = lines[v].to_f32()
+        if lines[v] == 0 { continue }
+        for c in 0..3u64 { let p = h.at[v * 3 + c]; if rims[v] == 0 { h.at[v * 3 + c] = (k * k * p + 4.0 * g[v * 3 + c] + f[v * 3 + c]) / (k * (k + 5.0)) } else if rims[v] == 2 { h.at[v * 3 + c] = (4.0 * p + r[v * 3 + c]) / 6.0 } }
+    }
+}
+
+/// The small picture Blender keeps in its files.
+pub fn blend_picture(b: [u8]) -> Option<image.Image> {
+    if !is_blend(b) { return .None }
+    let long = b[7] == '1' && b[8] == '7'
+    let f = Blend { b, wide: if !long && b[7] == '_' { 4 } else { 8 }, big: !long && b[8] == 'V' }
+    let at = if long { 17u64 } else { 12 }
+    let head = if long { 32u64 } else { 16 + f.wide }
+    // It comes among the very first blocks.
+    for _ in 0..8u64 {
+        if at + head > b.len { return .None }
+        let len = if long { f.u64(at + 16) } else { f.u32(at + 4).to_u64() }
+        if len > b.len || at + head + len > b.len { return .None }
+        if le32(b, at) == SHOT {
+            let w = f.u32(at + head).to_u64()
+            let h = f.u32(at + head + 4).to_u64()
+            if w == 0 || h == 0 || w > 4096 || h > 4096 || 8 + w * h * 4 > len { return .None }
+            let out: Vec<u8> = []
+            for y in 0..h { out.push_bytes(b[at + head + 8 + (h - 1 - y) * w * 4..at + head + 8 + (h - y) * w * 4]) }
+            return .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out })
+        }
+        at += head + len
+    }
+    .None
+}

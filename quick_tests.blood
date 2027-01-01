@@ -1,0 +1,209 @@
+namespace vein
+
+priv fn hit(path: str, kind: Kind, score: f32) -> Hit { Hit { path: path.clone(), kind, score } }
+priv fn some() -> Quick { Quick { programs: [Program { name: "Visual Studio Code", path: "/A/Visual Studio Code.app" }, Program { name: "Calculator", path: "/A/Calculator.app" }, Program { name: "Calendar", path: "/A/Calendar.app" }] } }
+priv fn sum(t: str) -> str { if sum_of(t) is .Some(v) { number_text(v) } else { "none" } }
+
+test "a shortcut reads back as it was written, on both keyboards" {
+    for mac in [true, false] { for t in offered_chords(mac) {
+        let .Some(c) = read_chord(t, mac) else { assert false; return }
+        assert c.text(mac) == t
+        assert bad_chord(c, mac) == ""
+        assert key_code(c.key, mac) is .Some(_)
+    } }
+    assert first_chord(true) == "opt+space" && first_chord(false) == "alt+shift+space"
+    assert chord_name("ctrl+opt+space") == "Ctrl Option Space"
+    for bad in ["", "opt+", "space+a", "opt+nokey", "off"] { assert read_chord(bad, true) is .None }
+}
+
+test "keys have the numbers each system gives them" {
+    assert key_code("space", true) == .Some(49) && key_code("space", false) == .Some(0x20)
+    assert key_code("a", true) == .Some(0) && key_code("a", false) == .Some(0x41)
+    assert key_code("m", true) == .Some(46) && key_code("z", false) == .Some(0x5A)
+    assert key_code("9", true) == .Some(25) && key_code("9", false) == .Some(0x39)
+    assert key_code("f1", true) == .Some(122) && key_code("f12", false) == .Some(0x7B)
+    assert key_code("/", true) == .Some(44) && key_code("/", false) == .Some(0xBF)
+    let all: Vec<str> = CHORD_KEYS.split(" ")
+    assert all.len() == MAC_CODES.len() && all.len() == 49 + WIN_SIGNS.len()
+}
+
+test "on Windows Ctrl is Ctrl and Win is Win" {
+    // Blood calls Windows' Ctrl `cmd` and its Windows key `ctrl`.
+    let .Some(c) = read_chord("ctrl+alt+space", false) else { assert false; return }
+    assert c.mods.cmd && c.mods.opt && !c.mods.ctrl
+    let .Some(w) = read_chord("win+j", false) else { assert false; return }
+    assert w.mods.ctrl && !w.mods.cmd
+    let .Some(m) = read_chord("ctrl+space", true) else { assert false; return }
+    assert m.mods.ctrl && !m.mods.cmd
+}
+
+test "shortcuts that would break typing or copying are refused" {
+    for t in ["a", "shift+a", "space", "cmd+c", "cmd+v", "cmd+q"] {
+        let .Some(c) = read_chord(t, true) else { assert false; return }
+        assert bad_chord(c, true) != ""
+    }
+    for t in ["f5", "cmd+shift+c", "cmd+space", "opt+c"] {
+        let .Some(c) = read_chord(t, true) else { assert false; return }
+        assert bad_chord(c, true) == ""
+    }
+    // Talking to Vein has this one on both systems.
+    for mac in [true, false] {
+        let .Some(c) = read_chord(if mac { "cmd+shift+space" } else { "ctrl+shift+space" }, mac) else { assert false; return }
+        assert bad_chord(c, mac) != ""
+    }
+}
+
+test "pressed keys become a shortcut" {
+    // Option J on a Mac, where the key's own number counts; Alt Shift J on Windows.
+    assert pressed_chord(106, 38, 4, true) == read_chord("opt+j", true)
+    assert pressed_chord(106, 36, 6, false) == read_chord("alt+shift+j", false)
+    assert pressed_chord(32, 57, 5, false) == read_chord("ctrl+alt+space", false)
+    assert pressed_chord(63240, 0, 0, false) == read_chord("f5", false)
+    assert pressed_chord(63232, 126, 4, true) is .None
+}
+
+test "sums" {
+    for (t, want) in [("2+2", "4"), ("12*(3+4)", "84"), ("20% of 85", "17"), ("2^10", "1024"), ("2^3^2", "512"), ("-2^2", "-4"), ("10/4", "2.5"), ("1/3", "0.3333333333"), ("0.1+0.2", "0.3"), ("1,200 x 3", "3600"), ("7 - 10 =", "-3"), ("3 × 4 ÷ 2", "6"), ("1/1000", "0.001"), ("99999.5+0.5", "100000"), ("0-0", "0")] {
+        assert sum(t) == want
+    }
+    for t in ["", "42", "hello", "2024-01-05", "12/25/2024", "555-0100", "1/0", "2+", "(2+3", "3 budget + 4", "x", "1.2.3+1", "2**3"] { assert sum(t) == "none" }
+    // Deeper than anyone types, and it must not run out of stack.
+    let deep = ""
+    for _ in 0..190u64 { deep.push("(") }
+    assert sum("${deep}1+1") == "none"
+}
+
+test "programs are found by their start, their words and their initials" {
+    assert program_score("Calculator", "calc") > program_score("Visual Studio Code", "calc")
+    assert program_score("Visual Studio Code", "code") > 2.5
+    assert program_score("Visual Studio Code", "vsc") > 2.4
+    assert program_score("Safari", "safari") > program_score("Safari Technology Preview", "safari")
+    assert program_score("Calculator", "budget") == 0.0 && program_score("Calculator", " ") == 0.0
+}
+
+test "the best fit comes first and the web last" {
+    let c = offer_choices(some(), "cal", [hit("/h/calendar notes.txt", .Text, 2.0), hit("/h/A/Calendar.app", .App, 2.0)], false)
+    assert c[0].what is .Program && c[1].what is .Program && c[2].what is .File
+    assert c[c.len() - 1].what is .Web && c[c.len() - 1].path == web_search("cal")
+    // The same program from the list and from the search is one choice.
+    let q = some()
+    q.programs.push(Program { name: "Tool", path: "/h/Tool.app" })
+    let once = offer_choices(q, "tool", [hit("/h/Tool.app", .App, 2.0)], false)
+    assert once.len() == 2
+    let full: Vec<Hit> = []
+    for i in 0..20u64 { full.push(hit("/h/cal$i", .Text, 1.0)) }
+    let many = offer_choices(some(), "cal", full, false)
+    assert many.len() == QUICK_MOST && many[many.len() - 1].what is .Web
+}
+
+test "what is taken often comes sooner" {
+    let q = some()
+    let first = offer_choices(q, "cal", [], false)
+    let _ = q.used.insert(first[1].path.clone(), 3)
+    let then = offer_choices(q, "cal", [], false)
+    assert then[0].path == first[1].path
+    // Never so much that a poor fit hides a good one.
+    let _ = q.used.insert("/h/x", 1000)
+    assert offer_choices(q, "calculator", [hit("/h/x", .Text, 1.0)], false)[0].name == "Calculator"
+}
+
+test "addresses, sums and questions have their own answers" {
+    assert offer_choices(some(), "github.com", [], false)[0].path == "https://github.com"
+    assert typed_address("report.pdf") == "" && typed_address("notes.txt") == "" && typed_address("localhost:3000") == "http://localhost:3000"
+    let s = offer_choices(some(), "6*7", [], false)
+    assert s[0].what is .Sum && s[0].path == "42"
+    let q = offer_choices(some(), "weather in denver", [hit("/h/denver.txt", .Text, 0.7)], true)
+    assert q[0].what is .Web && q[1].what is .File
+    assert offer_choices(some(), "  ", [], false).is_empty()
+}
+
+test "whole sentences are understood as when they are spoken" {
+    let places: Vec<str> = ["Home", "Downloads"]
+    let w = wish_of("show me photos from last week", places)
+    assert w.want == "image" && w.when == "last week" && !w.web
+    assert wish_of("budget 2026", places).query == "budget 2026"
+    assert wish_of("what's the weather in Denver", places).web
+}
+
+test "taking a choice closes the bar and does the one thing it says" {
+    let a = App {}
+    a.quick = some()
+    a.quick.choices = [Choice { what: .File, name: "a.txt", path: "/h/a.txt", kind: .Text }, Choice { what: .File, name: "setup.exe", path: "/h/setup.exe", kind: .App }, Choice { what: .Sum, name: "= 4", path: "4" }, Choice { what: .Program, name: "Mail", path: "shell:AppsFolder\\Mail" }]
+    bar_press(mut a, .Take { how: 1 })
+    assert a.quick.todo == [Errand.Hide, Errand.Open { path: "/h/a.txt", around: true }]
+    a.quick.todo = []
+    // Something that runs never starts from here past Vein's own question.
+    bar_press(mut a, .Down)
+    bar_press(mut a, .Take { how: 2 })
+    assert a.quick.todo == [Errand.Hide, Errand.Open { path: "/h/setup.exe", around: false }]
+    a.quick.todo = []
+    bar_press(mut a, .Click(2))
+    assert a.quick.todo == [Errand.Hide, Errand.Copy { text: "4" }]
+    a.quick.todo = []
+    bar_press(mut a, .Down)
+    bar_press(mut a, .Take { how: 1 })
+    assert a.quick.todo == [Errand.Hide, Errand.Launch { path: "shell:AppsFolder\\Mail" }]
+    assert (a.quick.used.get("/h/a.txt") ?? 0) == 1 && !a.quick.used.contains("4")
+    bar_press(mut a, .Down)
+    assert a.quick.at == 0
+    bar_press(mut a, .Up)
+    assert a.quick.at == 3
+}
+
+test "the bar's settings survive a restart" {
+    let a = App {}
+    a.quick.key = "cmd+space"
+    a.quick.stay = true
+    a.quick.owes = true
+    let _ = a.quick.used.insert("/h/a file.txt", 4)
+    let b = App {}
+    read_settings(mut b, settings_text(a))
+    assert b.quick.key == "cmd+space" && b.quick.stay && b.quick.owes && (b.quick.used.get("/h/a file.txt") ?? 0) == 4
+}
+
+test "a file made since the index is found, and nothing twice" {
+    provide { std.sys.Host, Arrivals } {
+        let base = "/tmp/vein-quick-test"
+        let _ = (try std.sys.Fs.remove_tree(base)).ok()
+        let _ = (try std.sys.Fs.make_dir_all("$base/in")).ok()
+        let _ = (try std.sys.Fs.write("$base/old.txt", std.bytes.of_str("x"))).ok()
+        let m = Meaning {}
+        let ix = Index.of(base)
+        ix.add("$base/old.txt", .Text, m)
+        ix.next_folder = 1
+        let _ = (try std.sys.Fs.write("$base/new.txt", std.bytes.of_str("x"))).ok()
+        let dirs: Vec<str> = [base]
+        ix.catch_up(dirs, m)
+        ix.catch_up(dirs, m)
+        let names: Vec<str> = []
+        for i in ix.items { names.push(leaf_of(i.path)) }
+        names.sort_by { x, y => if x < y { .Less } else { .Greater } }
+        assert names == ["in", "new.txt", "old.txt"]
+    }
+}
+
+test "programs come from their folders, and Windows' list is read" {
+    provide { std.sys.Host, Arrivals } {
+        let base = "/tmp/vein-programs-test"
+        for d in ["Mail.app", "Utilities/Terminal.app", ".Hidden.app", "Uninstall Mail.app"] { let _ = (try std.sys.Fs.make_dir_all("$base/$d")).ok() }
+        let out: Vec<Program> = []
+        let had: Set<str> = Set.new()
+        programs_in(base, "app", 1, mut out, mut had)
+        assert out.len() == 2
+    }
+    let w = read_programs("Paint|shell:AppsFolder\\Paint!App\nUninstall X|y\nPaint|z\n\nbroken")
+    assert w.len() == 1 && w[0].path == "shell:AppsFolder\\Paint!App"
+}
+
+test "the file for sign-in opens the app, hidden, wherever it lies" {
+    let t = sign_in_file("/Users/x/My & Apps/Vein.app/Contents/MacOS/Vein")
+    assert t.contains("<string>/usr/bin/open</string>") && t.contains("<string>/Users/x/My &amp; Apps/Vein.app</string>") && t.contains("--quiet")
+    assert sign_in_file("/opt/vein").contains("<string>/opt/vein</string><string>--quiet</string>")
+}
+
+test "the preview breaks lines between words" {
+    assert broken_lines("a made-up note about the lighthouse", 12, 9) == ["a made-up", "note about", "the", "lighthouse"]
+    assert broken_lines("\n\none\n\ntwo", 12, 9) == ["one", "", "two"]
+    assert broken_lines("one two three four", 5, 2).len() == 2
+    assert broken_lines("incomprehensibilities ok", 8, 9) == ["incomprehensibilities", "ok"]
+}

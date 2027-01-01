@@ -1,0 +1,426 @@
+namespace vein
+
+priv fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// A window on a folder with one file in it, open for editing.
+priv fn study(dir: str) -> App needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let _ = (try std.sys.Fs.write(join(dir, "a.txt"), b("one"))).ok()
+    let a = App { sort: LIKE_A_BOOK }
+    a.kept = join(join(dir, "own"), "versions")
+    start(mut a, dir)
+    begin(mut a)
+    click(mut a, .Go { pane: 0, path: join(dir, "a.txt") })
+    click(mut a, .Do(.Edit))
+    a
+}
+
+test "saving goes over the file and undo brings it back" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = join(t.path(), "a.txt")
+        let a = study(t.path())
+        assert a.panes[0].kind is .Edit && a.bench.desks.len() == 1
+        assert put_down(mut a, 0, b("two, longer")) == ""
+        assert says(f) == "two, longer"
+        assert put_down(mut a, 0, b("3")) == ""
+        assert says(f) == "3"
+        // Loading again what is there anyway leaves the page alone.
+        let was = a.panes[0].desk
+        click(mut a, .Do(.Refresh))
+        assert a.panes[0].desk == was
+        click(mut a, .Do(.Undo))
+        assert says(f) == "two, longer"
+        // The page showed what is no longer there, so it starts over.
+        assert a.panes[0].kind is .Edit && a.panes[0].desk != was
+        click(mut a, .Do(.Undo))
+        assert says(f) == "one"
+        click(mut a, .Do(.Redo))
+        assert says(f) == "two, longer"
+    }
+}
+
+test "a new document opens for writing" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = study(t.path())
+        click(mut a, .Do(.Edit))
+        click(mut a, .Go { pane: 0, path: t.path().clone() })
+        click(mut a, .Do(.NewDoc))
+        assert a.draft == "New document.docx"
+        click(mut a, .Do(.Confirm))
+        let k = a.pane_ix(a.focus()) ?? 99
+        assert a.panes[k].kind is .Edit && a.panes[k].path() == join(t.path(), "New document.docx") && a.ask is .None
+        click(mut a, .Focus(a.panes[0].id))
+        click(mut a, .Do(.NewFile))
+        click(mut a, .Do(.Confirm))
+        assert a.panes[a.pane_ix(a.focus()) ?? 99].kind is .Folder
+    }
+}
+
+test "a file someone else changed is not written over without a word" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = join(t.path(), "a.txt")
+        let a = study(t.path())
+        std.sys.Fs.write(f, b("theirs"))?
+        assert put_down(mut a, 0, b("mine")).contains("Another program")
+        assert says(f) == "theirs"
+        assert put_down(mut a, 0, b("mine")) == ""
+        assert says(f) == "mine"
+        // With the pane gone there is nobody to ask, so both stay.
+        std.sys.Fs.write(f, b("theirs again"))?
+        click(mut a, .Do(.Up))
+        assert a.bench.desks[0].leave && a.bench.desks[0].pane == 0
+        assert put_down(mut a, 0, b("my last words")) == ""
+        assert says(f) == "theirs again"
+        assert says(join(t.path(), "a (edited).txt")) == "my last words"
+    }
+}
+
+test "what an agent wrote goes beside the file until a person agrees" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = join(t.path(), "a.txt")
+        let a = study(t.path())
+        a.bench.desks[0].by_agent = true
+        a.bench.desks[0].dirty = true
+        assert risk_of(a, .Save) != "" && risk_of(a, .Edit) != "" && risk_of(a, .Revert) != ""
+        click(mut a, .Do(.Up))
+        assert put_down(mut a, 0, b("agent")) == ""
+        assert says(f) == "one" && says(join(t.path(), "a (edited).txt")) == "agent"
+        for (o, looks) in [("{\"do\":\"read\"}", true), ("{\"do\":\"write\",\"text\":\"x\"}", false), ("{\"tool\":\"\"}", true), ("{\"tool\":\"Bold\"}", false), ("{\"find\":\"x\"}", true), ("{\"find\":\"x\",\"by\":\"y\"}", false)] {
+            assert only_looks((try std.json.Value.parse(o)).ok() ?? .Null) == looks
+        }
+    }
+}
+
+test "a renamed file keeps its editor, a thrown away one is not brought back" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = study(t.path())
+        let desk = a.panes[0].desk
+        assert rename_path(mut a, join(t.path(), "a.txt"), "b.txt") == ""
+        assert a.panes[0].desk == desk && a.panes[0].path() == join(t.path(), "b.txt")
+        assert put_down(mut a, 0, b("two")) == ""
+        assert says(join(t.path(), "b.txt")) == "two" && !taken(join(t.path(), "a.txt"))
+        std.sys.Fs.remove(join(t.path(), "b.txt"))?
+        a.bench.desks[0].leave = true
+        assert put_down(mut a, 0, b("three")) == ""
+        assert !taken(join(t.path(), "b.txt"))
+    }
+}
+
+test "one file has one editor, and an unsaved one is taken up again" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = join(t.path(), "a.txt")
+        let a = study(t.path())
+        let first = a.panes[0].id
+        click(mut a, .Do(.SplitRight))
+        assert a.focus() != first
+        edit_at(mut a, a.focus(), f)
+        assert a.focus() == first && a.bench.desks.len() == 1
+        let desk = a.panes[0].desk
+        click(mut a, .Do(.Up))
+        click(mut a, .Go { pane: 0, path: f.clone() })
+        assert !(a.panes[0].kind is .Edit)
+        click(mut a, .Do(.Edit))
+        assert a.panes[0].desk == desk && !a.bench.desks[0].leave
+        click(mut a, .Do(.Revert))
+        assert a.bench.desks[0].leave && !(a.panes[0].kind is .Edit)
+    }
+}
+
+test "copies in another format get a free name" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = study(t.path())
+        for want in ["a.md", "a (2).md"] {
+            a.bench.desks[0].to = "a.md"
+            assert put_down(mut a, 0, b("# one")) == ""
+            assert says(join(t.path(), want)) == "# one"
+        }
+        assert says(join(t.path(), "a.txt")) == "one"
+    }
+}
+
+test "a copy made on the way out does not pass for the file" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = study(t.path())
+        a.bench.desks[0].leave = true
+        a.bench.desks[0].to = "a.png"
+        assert put_down(mut a, 0, b("still")) == ""
+        assert says(join(t.path(), "a (edited).png")) == "still"
+        assert says(join(t.path(), "a.txt")) == "one"
+    }
+}
+
+test "a second close leaves what cannot be saved, a late one asks again" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = study(t.path())
+        let now = 1000000000000u64
+        for (wait, go) in [(0u64, false), (300000000000, false), (301000000000, true)] {
+            assert close_up(mut a)
+            no_luck(mut a, 0, now + wait, "No.")
+            assert a.bench.desks[0].let_go == go
+            if !go { assert !a.closing() && a.note.contains("Close Vein again") }
+            a.bench.shutting = false
+        }
+    }
+}
+
+test "the page's title and the page inside the program file" {
+    provide { std.sys.Host, Arrivals } {
+        let d = Desk { id: 1, pane: 1, path: "" }
+        d.read_title("VE1 dirty=1 save=4 size=120 open=1 bad=2")
+        assert d.dirty && d.ready && !d.failed
+        d.read_title("Something else")
+        assert d.dirty
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = join(t.path(), "program")
+        let table = "0123\u{04}\u{00}\u{00}\u{00}$MEANING_MARK"
+        let page = "<p>hello</p>\u{0C}\u{00}\u{00}\u{00}VEINEDT1"
+        std.sys.Fs.write(f, b("a program and its library$page$table"))?
+        assert std.text.from_utf8_lossy(page_in(f)) == "<p>hello</p>"
+        std.sys.Fs.write(f, b("a program and its library$page"))?
+        assert std.text.from_utf8_lossy(page_in(f)) == "<p>hello</p>"
+        std.sys.Fs.write(f, b("a program and its library$table"))?
+        assert page_in(f).is_empty()
+    }
+}
+
+test "a message for the page survives both kinds of quoting" {
+    let line = "{\"expression\":${hand_js("{\"open\":{\"name\":\"it's \\\"a\\\" \\\\ file.txt\"}}")}}"
+    let v = (try std.json.Value.parse(line)).ok() ?? .Null
+    assert text_at(v, "expression").contains("i.textContent=\"{\\\"open\\\":{\\\"name\\\":\\\"it's ")
+    assert !line.contains("\n")
+}
+
+test "which files have a pencil" {
+    for (n, yes) in [("a.docx", true), ("a.XLSX", true), ("a.pptx", true), ("a.ppt", false), ("a.pdf", true), ("a.svg", true), ("a.psd", true), ("a.tiff", true), ("a.TGA", true), ("a.qoi", true), ("a.pbm", true), ("a.ico", true), ("a.cur", true), ("a.exr", false), ("a.rs", true), ("a.csv", true), ("a.mp4", false), ("a.doc", false), ("a.exe", false), ("a.zip", false), ("a.glb", true), ("a.OBJ", true), ("a.blend", true), ("a.fbx", true)] {
+        assert can_edit(n, kind_of(n, false)) == yes
+    }
+}
+
+test "what a run could not save comes back when the file is edited" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = join(t.path(), "a.txt")
+        let lost = join(join(join(t.path(), "own"), "unsaved"), "run1")
+        std.sys.Fs.make_dir_all(lost)?
+        let next = study(t.path())
+        std.sys.Fs.write(join(lost, "1"), b("one and more"))?
+        std.sys.Fs.write(join(lost, "1.about"), b("$f\n${mark_of(f)}\nfalse\n"))?
+        std.sys.Fs.write(join(lost, "2"), b("of a file that is gone"))?
+        std.sys.Fs.write(join(lost, "2.about"), b("${join(t.path(), "gone.txt")}\n1|1\nfalse\n"))?
+        std.sys.Fs.write(join(lost, "3"), b("glTF and more"))?
+        std.sys.Fs.write(join(lost, "3.about"), b("${join(t.path(), "yard.blend")}\n1|1\nfalse\n"))?
+        next.den = join(join(join(t.path(), "own"), "unpacked"), "run2")
+        find_lost(mut next)
+        assert says(join(t.path(), "yard (edited).glb")) == "glTF and more"
+        assert next.bench.lost.len() == 1
+        assert says(join(t.path(), "gone (edited).txt")) == "of a file that is gone"
+        // It is open already. Off and on again finds the draft.
+        next.bench.desks = []
+        next.panes[0].desk = 0
+        click(mut next, .Do(.Refresh))
+        assert next.bench.desks.len() == 1 && next.bench.lost.is_empty()
+        assert next.bench.desks[0].back && next.bench.desks[0].bytes == b("one and more")
+        // A new draft takes the place of the old one, and a save the place of both.
+        assert keep_draft(mut next, 0, b("one and much more"))
+        assert !taken(join(lost, "1")) && says(next.bench.desks[0].draft) == "one and much more"
+        let at = next.bench.desks[0].draft.clone()
+        assert put_down(mut next, 0, b("one and much more")) == "" && says(f) == "one and much more"
+        drop_drafts(mut next, 0)
+        assert !taken(at) && !taken("$at.about")
+        // The page breaks: its last draft waits for the next edit.
+        assert keep_draft(mut next, 0, b("later")) && set_aside(mut next, 0)
+        assert next.bench.lost.len() == 1 && says(next.bench.lost[0].file) == "later"
+    }
+}
+
+test "the page cannot name a file outside its folder" {
+    for (name, want) in [("a.md", "a.md"), ("../../x.sh", ".. .. x.sh"), ("..\\..\\x.exe", ".. .. x.exe"), ("C:\\x", "C  x"), ("a.txt:hidden", "a.txt hidden"), ("..", "Copy"), ("/..", "Copy"), ("", "")] { assert leaf_only(name) == want }
+}
+
+test "a file shown beside the grid is edited where it stands" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK, w: 1240.0, h: 800.0, wing: true, even: true }
+        let path = (try std.sys.Fs.resolve("tabs_tests.blood")).ok() ?? ""
+        start(mut a, parent_of(path))
+        let side = a.focus()
+        let shown = go_beside(mut a, side, path, false)
+        a.note = "Back at something."
+        edit_at(mut a, side, path)
+        let .Some(k) = a.pane_ix(shown) else { assert false; return }
+        assert a.focus() == shown && a.file_panes().len() == 1 && a.note != "Back at something."
+        assert a.panes[k].kind is .Edit
+    }
+}
+
+test "a file waiting for Chromium opens afresh once it is there" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK, w: 1240.0, h: 800.0, native: true }
+        let path = (try std.sys.Fs.resolve("tabs_tests.blood")).ok() ?? ""
+        start(mut a, path)
+        let id = a.focus()
+        edit_at(mut a, id, path)
+        let was = a.panes[0].desk
+        a.panes[0].state = STATE_NO_ENGINE
+        web_arrived(mut a)
+        assert was != 0 && a.panes[0].desk != 0 && a.panes[0].desk != was
+        assert a.panes[0].kind is .Edit && a.panes[0].state == STATE_LOADING
+    }
+}
+
+test "a file only Chromium can show offers it, and shows itself once it is there" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK, w: 1240.0, h: 800.0, native: true }
+        let path = join((try std.sys.Fs.resolve(".")).ok() ?? "", "vein-offer-test.eml")
+        let _ = (try std.sys.Fs.write(path, std.bytes.of_str("Subject: Words\n\nHello"))).ok()
+        start(mut a, path)
+        let id = a.focus()
+        let .Some(k) = a.pane_ix(id) else { assert false; return }
+        assert a.panes[k].kind is .Document && a.panes[k].desk != 0
+        a.jobs = []
+        give_up_look(mut a, 0, true, true)
+        // The system is asked first, and only when it has nothing either is the download offered.
+        assert a.jobs.len() == 1 && a.panes[k].desk == 0 && !a.panes[k].waits_for_engine()
+        a.panes[k].state = STATE_FAILED
+        assert a.panes[k].waits_for_engine()
+        web_arrived(mut a)
+        assert !a.panes[k].waits_for_engine() && a.panes[k].desk != 0 && a.panes[k].state == STATE_LOADING
+        // A page that stumbled over one file is no reason to fetch anything.
+        give_up_look(mut a, a.bench.desks.len() - 1, false)
+        a.panes[k].state = STATE_FAILED
+        assert !a.panes[k].waits_for_engine()
+        let _ = (try std.sys.Fs.remove(path)).ok()
+    }
+}
+
+test "an empty white preview is not shown" {
+    let page: Vec<u8> = []
+    for _ in 0..4096 { page.push(255) }
+    assert all_white(page)
+    for i in 0..3u64 { page[2048 + i] = 20 }
+    assert !all_white(page)
+}
+
+test "an Office file shows in a page that never saves and becomes its editor" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        for n in ["a.docx", "b.xlsx"] { let _ = (try std.sys.Fs.write(join(t.path(), n), b("PK\u{3}\u{4} $n"))).ok() }
+        let a = App { sort: LIKE_A_BOOK }
+        a.native = true
+        start(mut a, t.path())
+        begin(mut a)
+        click(mut a, .Go { pane: 0, path: join(t.path(), "a.docx") })
+        assert a.panes[0].kind is .Document && a.bench.desks.len() == 1 && a.bench.desks[0].look
+        let page = a.panes[0].desk
+        assert page != 0 && a.panes[0].editing == "" && a.panes[0].can_edit()
+        // The next file takes the same page over.
+        click(mut a, .Go { pane: 0, path: join(t.path(), "b.xlsx") })
+        assert a.panes[0].desk == page && a.bench.desks.len() == 1 && a.bench.desks[0].path == join(t.path(), "b.xlsx")
+        // Editing goes on in it.
+        click(mut a, .Do(.Edit))
+        assert a.panes[0].kind is .Edit && a.panes[0].desk == page && !a.bench.desks[0].look
+        // Leaving a folder of files keeps one page for the next, and nothing to save.
+        click(mut a, .Do(.Edit))
+        assert a.panes[0].kind is .Document && a.bench.desks.len() == 2 && a.panes[0].desk != page
+        click(mut a, .Go { pane: 0, path: t.path() })
+        assert a.panes[0].desk == 0 && !a.panes[0].session && says(join(t.path(), "b.xlsx")) == "PK\u{3}\u{4} b.xlsx"
+        for d in a.bench.desks { assert d.pane == 0 && !d.dirty }
+    }
+}
+
+test "covered files and other documents stay with the system" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let _ = (try std.sys.Fs.write(join(t.path(), "a.docx"), b("PK\u{3}\u{4} a"))).ok()
+        let _ = (try std.sys.Fs.write(join(t.path(), "b.pdf"), b("%PDF-1.4 b"))).ok()
+        let a = App { sort: LIKE_A_BOOK }
+        a.native = true
+        start(mut a, t.path())
+        begin(mut a)
+        click(mut a, .Go { pane: 0, path: join(t.path(), "b.pdf") })
+        assert a.panes[0].session && a.bench.desks.is_empty()
+        a.blur = true
+        click(mut a, .Go { pane: 0, path: join(t.path(), "a.docx") })
+        a.shown = Set.new()
+        click(mut a, .Do(.Refresh))
+        assert a.covers(join(t.path(), "a.docx")) && a.panes[0].desk == 0 && !a.panes[0].session
+    }
+}
+
+test "Vein rests beside a page that is there, and keeps looking at a film" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { sort: LIKE_A_BOOK, w: 1240.0, h: 800.0 }
+        start(mut a, (try std.sys.Fs.resolve(".")).ok() ?? "")
+        a.panes[0].session = true
+        a.panes[0].kind = .Edit
+        a.panes[0].state = STATE_LOADING
+        assert playing(a)
+        a.panes[0].state = STATE_READY
+        assert !playing(a)
+        a.panes[0].kind = .Video
+        assert playing(a)
+    }
+}
+
+test "a model that cannot hold a change goes on as a new file beside it" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = study(t.path())
+        a.bench.desks[0].to = "a.glb"
+        assert put_down(mut a, 0, b("glTF")) == ""
+        goes_on(mut a, 0)
+        let to = join(t.path(), "a.glb")
+        assert says(join(t.path(), "a.txt")) == "one" && says(to) == "glTF"
+        assert a.bench.desks[0].path == to && a.panes[0].path() == to && a.panes[0].editing == to
+        // The next save goes over the new file, and the page stays.
+        let was = a.panes[0].desk
+        assert put_down(mut a, 0, b("glTF2")) == ""
+        click(mut a, .Do(.Refresh))
+        assert says(to) == "glTF2" && a.panes[0].desk == was && says(join(t.path(), "a.txt")) == "one"
+    }
+}
+
+test "a model gets files beside it, and none from elsewhere" {
+    assert beside_path("/a/b/c.gltf", "c.bin") == "/a/b/c.bin" && beside_path("/a/b/c.obj", ".\\maps\\x y.png") == "/a/b/maps/x y.png"
+    for bad in ["../c.bin", "maps/../../x", "/etc/passwd", "C:\\x.png", "", "file:x", "a//b"] { assert beside_path("/a/b/c.gltf", bad) == "" }
+}
+
+test "a scene never goes over a file that cannot hold one" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = study(t.path())
+        for e in ["obj", "STL", "ply", "fbx", "blend"] { for leave in [false, true] {
+            let f = join(t.path(), "$e$leave.$e")
+            std.sys.Fs.write(f, b("orig"))?
+            a.bench.desks[0].path = f.clone()
+            a.bench.desks[0].stamp = mark_of(f)
+            a.bench.desks[0].to = ""
+            a.bench.desks[0].leave = leave
+            assert put_down(mut a, 0, b("glTF")) == "" && a.bench.desks[0].own
+            goes_on(mut a, 0)
+            assert says(f) == "orig" && says(join(t.path(), "$e$leave.glb")) == "glTF" && a.bench.desks[0].path.ends_with(".glb")
+        } }
+    }
+}

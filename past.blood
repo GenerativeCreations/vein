@@ -1,0 +1,479 @@
+/// Everything done in Vein, as a tree: places gone to, panes opened and closed, files moved, renamed,
+/// copied, made and thrown away. Going back and then doing something new starts a branch, so nothing
+/// that was done is ever lost from it. Undo and redo walk the tree one step at a time.
+namespace vein
+
+/// Most steps remembered.
+pub const PAST_CAP: u64 = 2000
+/// No step: above the first one, or below the last.
+pub const NOWHERE: u64 = 0xffff_ffff
+
+/// One file that a step touched: where it was, where it went, and where it lies in the trash.
+pub struct Step { pub from: str, pub to: str, pub bin: str = "" }
+
+@derive(Copy, Eq, Show)
+pub enum Did { Began, Went, Opened, Closed, Moved, Renamed, Copied, Made, Trashed, Edited, Arranged }
+
+/// What was on screen after a step.
+pub struct Look { pub tabs: Vec<Tab> = [], pub tab: u64 = 0, pub spots: Vec<Spot> = [] }
+pub struct Spot { pub pane: u64, pub path: str }
+
+pub struct Node {
+    pub up: u64 = NOWHERE
+    /// The step that redo takes from here: the one done last.
+    pub next: u64 = NOWHERE
+    pub did: Did = .Began
+    pub what: str = ""
+    pub steps: Vec<Step> = []
+    pub view: Look = Look {}
+    /// Seconds since 1970, and the same for the list.
+    pub when: str = ""
+    pub at: u64 = 0
+}
+
+pub struct Past {
+    pub nodes: Vec<Node> = []
+    pub now: u64 = NOWHERE
+    /// Where undo or redo is heading, and whether files are on their way for it.
+    pub goal: u64 = NOWHERE
+    pub busy: bool = false
+    pub far: bool = false
+    /// The view the last look saw.
+    pub seen: Look = Look {}
+    /// When the last step was taken, on the same clock as the loop.
+    pub fresh: u64 = 0
+    pub dirty: bool = false
+}
+
+pub fn Did.on_files(d: Did) -> bool { d is .Moved | .Renamed | .Copied | .Made | .Trashed | .Edited }
+
+// ---- what is on screen
+
+pub fn App.shot(a: App) -> Look {
+    let s = Look { tabs: a.tabs.clone(), tab: a.tab }
+    for p in a.panes { s.spots.push(Spot { pane: p.id, path: p.path() }) }
+    s
+}
+
+pub fn Look.path(s: Look, pane: u64) -> str { for p in s.spots { if p.pane == pane { return p.path.clone() } }; "" }
+
+/// The same panes in the same places. How wide they are and which one is active does not count.
+pub fn Look.same(s: Look, o: Look) -> bool {
+    if s.tab != o.tab || s.tabs.len() != o.tabs.len() || s.spots.len() != o.spots.len() { return false }
+    if !arranged(s, o) { return false }
+    for p in s.spots { if o.path(p.pane) != p.path { return false } }
+    true
+}
+
+priv fn arranged(s: Look, o: Look) -> bool {
+    if s.tabs.len() != o.tabs.len() { return false }
+    for i in 0..s.tabs.len() { if s.tabs[i].group != o.tabs[i].group || shape(s.tabs[i].tree) != shape(o.tabs[i].tree) { return false } }
+    true
+}
+
+priv fn shape(t: Tree) -> str {
+    match t {
+        .Leaf { pane } => "$pane"
+        .Split { across, a, b, .. } => "(${shape(a)}${if across { "|" } else { "-" }}${shape(b)})"
+    }
+}
+
+/// What changed between two views, and the place it is about.
+priv fn change(old: Look, new: Look) -> (Did, str) {
+    for p in new.spots { if old.path(p.pane) == "" { return (Did.Opened, p.path.clone()) } }
+    for p in old.spots { if new.path(p.pane) == "" { return (Did.Closed, p.path.clone()) } }
+    for p in new.spots { if old.path(p.pane) != p.path { return (Did.Went, p.path.clone()) } }
+    if !arranged(old, new) { return (Did.Arranged, "") }
+    (Did.Went, if new.tab < new.tabs.len() { new.path(new.tabs[new.tab].focus) } else { "" })
+}
+
+// ---- writing it down
+
+priv fn add(mut a: App, move n: Node) needs { std.sys.Clock } {
+    let ix = a.past.nodes.len()
+    n.up = a.past.now
+    n.at = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    n.when = when_text(std.sys.Clock.wall())
+    n.view = a.shot()
+    a.past.seen = a.shot()
+    a.past.nodes.push(move n)
+    if a.past.now != NOWHERE { a.past.nodes[a.past.now].next = ix }
+    a.past.now = ix
+    a.past.fresh = std.sys.Clock.now()
+    a.past.dirty = true
+    if a.past.nodes.len() > PAST_CAP { trim(mut a.past) }
+}
+
+/// Forgets the oldest quarter. A step whose parent goes becomes a beginning.
+pub fn trim(mut p: Past) {
+    let cut = PAST_CAP / 4
+    let kept: Vec<Node> = []
+    for i in cut..p.nodes.len() {
+        let n = p.nodes[i].clone()
+        n.up = if n.up == NOWHERE || n.up < cut { NOWHERE } else { n.up - cut }
+        n.next = if n.next == NOWHERE || n.next < cut { NOWHERE } else { n.next - cut }
+        kept.push(n)
+    }
+    p.nodes = kept
+    p.now -= cut
+}
+
+/// Called once Vein is up: a new visit goes on where the last one ended.
+pub fn begin(mut a: App) needs { std.sys.Clock } { add(mut a, Node { did: .Began, what: "Opened Vein" }) }
+
+/// Looks for a change of place and writes it down.
+pub fn note_view(mut a: App) needs { std.sys.Clock } {
+    if a.past.now == NOWHERE || a.past.goal != NOWHERE { return }
+    let v = a.shot()
+    if v.same(a.past.seen) { still(mut a); return }
+    let (did, what) = change(a.past.seen, v)
+    let n = a.past.now
+    // Paging through the files of a folder is one step, not one for each file.
+    if did == .Went && a.past.nodes[n].did == .Went && a.past.nodes[n].next == NOWHERE && std.sys.Clock.now() - a.past.fresh < 700000000
+        && parent_of(what) == parent_of(a.past.nodes[n].what) && !is_web(what) && v.spots.len() == a.past.seen.spots.len() {
+        a.past.nodes[n].what = what
+        a.past.fresh = std.sys.Clock.now()
+        still(mut a)
+        return
+    }
+    add(mut a, Node { did, what })
+}
+
+/// The view changed, but nobody went anywhere: a page moved by itself, or a pane followed a renamed file.
+pub fn still(mut a: App) {
+    if a.past.now == NOWHERE { return }
+    let v = a.shot()
+    a.past.seen = v.clone()
+    a.past.nodes[a.past.now].view = v
+    a.past.dirty = true
+}
+
+/// Writes down something done to files. Undo's own work is not a new step.
+pub fn record(mut a: App, did: Did, steps: Vec<Step>) needs { std.sys.Clock } {
+    if steps.is_empty() || a.past.now == NOWHERE { return }
+    add(mut a, Node { did, steps: steps.clone() })
+}
+
+pub fn Node.said(n: Node) -> str {
+    let all = n.steps.len()
+    let one = if all == 1 { leaf_of(if n.did is .Trashed { n.steps[0].from } else { n.steps[0].to }) } else { count_text(all) }
+    let there = if all > 0 { leaf_of(parent_of(n.steps[0].to)) } else { "" }
+    let place = if is_web(n.what) { host_of(n.what) } else { leaf_of(n.what) }
+    match n.did {
+        .Began => "Opened Vein"
+        .Went => "Went to $place", .Opened => "Opened $place", .Closed => "Closed $place"
+        .Moved => "Moved $one to $there"
+        .Renamed => if all == 1 { "Renamed ${leaf_of(n.steps[0].from)} to $one" } else { "Renamed $one" }
+        .Copied => "Copied $one to $there", .Made => "Made $one"
+        .Trashed => "Moved $one to the trash", .Edited => "Changed $one"
+        .Arranged => "Arranged the tabs and panes"
+    }
+}
+
+/// What undoing it does, once it is done.
+priv fn Node.unsaid(n: Node) -> str {
+    let all = n.steps.len()
+    let one = if all == 1 { leaf_of(n.steps[0].from) } else { count_text(all) }
+    match n.did {
+        .Moved => "Put $one back in ${leaf_of(parent_of(n.steps[0].from))}."
+        .Renamed => "Named it $one again."
+        .Copied => if all == 1 { "Moved the copy ${leaf_of(n.steps[0].to)} to the trash." } else { "Moved the ${count_text(all)} copied to the trash." }
+        .Made => "Moved ${leaf_of(n.steps[0].to)} to the trash."
+        .Trashed => "Took $one out of the trash."
+        .Edited => "Brought back $one as it was before."
+        _ => ""
+    }
+}
+
+pub fn count_changes(n: u64) -> str { if n == 1 { "1 file change" } else { "$n file changes" } }
+
+// ---- walking
+
+/// The steps from the beginning to `ix`, the last one first.
+priv fn Past.line(p: Past, ix: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = ix
+    while i != NOWHERE && i < p.nodes.len() && out.len() <= p.nodes.len() { out.push(i); i = p.nodes[i].up }
+    out
+}
+
+/// Every step on the way: those up to now, and those redo would take.
+pub fn Past.on_line(p: Past) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for i in p.line(p.now) { let _ = out.insert(i) }
+    let i = p.now
+    while i != NOWHERE && i < p.nodes.len() && p.nodes[i].next != NOWHERE { i = p.nodes[i].next; if !out.insert(i) { break } }
+    out
+}
+
+/// Files looked at, the latest first.
+pub fn Past.files(p: Past) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in 0..p.nodes.len() {
+        let n = p.nodes[p.nodes.len() - 1 - j]
+        if n.did is .Went | .Opened && !is_web(n.what) { out.push(n.what.clone()) } else if n.did is .Edited { out.push(n.steps[0].to.clone()) }
+    }
+    out
+}
+
+/// The next step towards `goal`: which one, and whether it is done again or taken back.
+priv fn Past.toward(p: Past, goal: u64) -> Option<(u64, bool)> {
+    if goal == p.now || goal >= p.nodes.len() { return .None }
+    let way = p.line(goal)
+    for k in 0..way.len() { if way[k] == p.now { return .Some((way[k - 1], true)) } }
+    if p.now == NOWHERE { return .None }
+    // The history before a beginning was forgotten, so there is no way back past it.
+    if p.nodes[p.now].up == NOWHERE { return .None }
+    .Some((p.now, false))
+}
+
+/// The steps with files between now and `goal`, in the words of the list.
+pub fn App.crossing(a: App, goal: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let mine = a.past.line(a.past.now)
+    let theirs = a.past.line(goal)
+    for i in mine { if !theirs.contains(i) && a.past.nodes[i].did.on_files() { out.push(a.past.nodes[i].said()) } }
+    for i in theirs { if !mine.contains(i) && a.past.nodes[i].did.on_files() { out.push(a.past.nodes[i].said()) } }
+    out
+}
+
+pub fn undo(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if a.past.now == NOWHERE || a.past.nodes[a.past.now].up == NOWHERE { a.note = "There is nothing to undo."; return }
+    set_out(mut a, a.past.nodes[a.past.now].up, false)
+}
+
+pub fn redo(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if a.past.now == NOWHERE || a.past.nodes[a.past.now].next == NOWHERE { a.note = "There is nothing to do again."; return }
+    set_out(mut a, a.past.nodes[a.past.now].next, false)
+}
+
+pub fn set_out(mut a: App, goal: u64, far: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if a.past.goal != NOWHERE || goal >= a.past.nodes.len() || goal == a.past.now { return }
+    // A program that runs in a pane may hold unsaved work, so going back never closes one.
+    let to = a.past.nodes[goal].view
+    for p in a.panes {
+        if p.session && p.kind is .App && to.path(p.id) != p.path() { a.note = "${leaf_of(p.path())} is running. Close it first."; return }
+    }
+    a.past.goal = goal
+    a.past.far = far
+    a.note = ""
+    walk(mut a)
+}
+
+/// Goes on towards the goal until it is there or has to wait for files.
+pub fn walk(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    while a.past.goal != NOWHERE && !a.past.busy {
+        let .Some((ix, forward)) = a.past.toward(a.past.goal) else { arrive(mut a); return }
+        let n = a.past.nodes[ix].clone()
+        if !n.did.on_files() { step_done(mut a, ix, forward); continue }
+        if !a.hauls.is_empty() { a.note = "Files are still being copied. Wait for that, or cancel it."; stop_here(mut a); return }
+        a.past.busy = true
+        if n.did is .Renamed { rename_again(mut a, ix, forward) } else if n.did is .Moved { shift(mut a, ix, forward) } else if n.did is .Edited { swap(mut a, ix, forward) } else { a.jobs.push(.TakeBack { step: ix, forward }) }
+    }
+}
+
+priv fn step_done(mut a: App, ix: u64, forward: bool) {
+    let up = a.past.nodes[ix].up
+    a.past.now = if forward { ix } else { up }
+    if up != NOWHERE { a.past.nodes[up].next = ix }
+    a.past.dirty = true
+}
+
+/// Moves the files of a step again, or back. Nothing is written over.
+priv fn shift(mut a: App, ix: u64, forward: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let left: Vec<Step> = []
+    let done: Vec<Step> = []
+    let bad: Vec<str> = []
+    let steps = a.past.nodes[ix].steps.clone()
+    for j in 0..steps.len() {
+        let s = steps[if forward { j } else { steps.len() - 1 - j }].clone()
+        let from = if forward { s.from.clone() } else { s.to.clone() }
+        let to = if forward { s.to.clone() } else { s.from.clone() }
+        if !taken(from) || taken(to) { bad.push(leaf_of(from)) }
+        else if (try std.sys.Fs.rename(from, to)) is .Ok(_) { done.push(s); follow(mut a, from, to) }
+        else { left.push(Step { from, to }) }
+    }
+    // On another drive it has to be copied, and that is not done while the window waits.
+    if !left.is_empty() { a.hauls.push(Haul { moving: true, left, steps: done, bad: bad.len(), node: ix, forward }); return }
+    took(mut a, ix, forward, done, bad.len())
+}
+
+/// Puts the other version of an edited file in its place, and keeps the one that was there.
+priv fn swap(mut a: App, ix: u64, forward: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let done: Vec<Step> = []
+    let bad = 0u64
+    for s in a.past.nodes[ix].steps.clone() {
+        let now = keep_version(a, s.to)
+        if now == "" || !taken(s.bin) || (try std.sys.Fs.copy_file(s.bin, s.to)) is .Err(_) { bad += 1; continue }
+        let _ = (try std.sys.Fs.remove(s.bin)).ok()
+        done.push(Step { from: s.from.clone(), to: s.to.clone(), bin: now })
+        for id in pane_ids(a) { if a.pane_ix(id) is .Some(k) && a.panes[k].path() == s.to { load(mut a, id) } }
+    }
+    took(mut a, ix, forward, done, bad)
+}
+
+/// Puts a copy of a file aside before it is written over. Answers where, or nothing when it could not.
+pub fn keep_version(a: App, path: str) -> str needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if a.kept == "" { return "" }
+    let _ = (try std.sys.Fs.make_dir_all(a.kept)).ok()
+    let n = std.sys.Clock.wall().ns
+    while taken(join(a.kept, "$n.kept")) { n += 1 }
+    let to = join(a.kept, "$n.kept")
+    if (try std.sys.Fs.copy_file(path, to)) is .Ok(_) { to } else { "" }
+}
+
+/// Writes down that a file was changed. `kept` is what `keep_version` answered before the change.
+pub fn record_edit(mut a: App, path: str, kept: str) needs { std.sys.Clock } {
+    if kept != "" { record(mut a, .Edited, [Step { from: path.clone(), to: path.clone(), bin: kept.clone() }]) }
+}
+
+/// Panes and tags go along with a file that got a new path.
+pub fn follow(mut a: App, from: str, to: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    carry_tags(mut a.tags, from, to)
+    move_desks(mut a, from, to)
+    for id in pane_ids(a) {
+        let .Some(k) = a.pane_ix(id) else { continue }
+        let at = a.panes[k].path()
+        if at == from || is_within(at, from) { go(mut a, id, "$to${at[from.len()..]}") }
+    }
+}
+
+/// The files of a step were moved, thrown away or brought back; `done` holds those that worked.
+pub fn took(mut a: App, ix: u64, forward: bool, done: Vec<Step>, bad: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    a.past.busy = false
+    refresh_folders(mut a)
+    if done.is_empty() && forward {
+        a.note = "That can't be done again: the files are not where they were, or a name is in use."
+        stop_here(mut a)
+        return
+    }
+    if !done.is_empty() { a.past.nodes[ix].steps = done.clone() }
+    let words = if forward { "${a.past.nodes[ix].said()}." } else { a.past.nodes[ix].unsaid() }
+    step_done(mut a, ix, forward)
+    // A step that can't be taken back is passed over, or it would stand in the way of all before it.
+    if bad > 0 {
+        a.note = if done.is_empty() { "${a.past.nodes[ix].said()}: that can't be undone any more, because the files are not where they were or a name is in use." } else { "$words ${count_text(bad)} could not be done." }
+        stop_here(mut a)
+    } else { a.note = words }
+}
+
+priv fn stop_here(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } { a.past.goal = a.past.now; a.past.far = false; arrive(mut a) }
+
+priv fn arrive(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    a.past.goal = NOWHERE
+    let want = a.past.nodes[a.past.now].view.clone()
+    if want.same(a.shot()) { still(mut a); return }
+    let before = a.shot()
+    put_view(mut a, move want)
+    let (_, what) = change(before, a.shot())
+    let words = if what == "" { "Put the tabs and panes back." } else { "Back at ${if is_web(what) { host_of(what) } else { leaf_of(what) }}." }
+    a.note = if a.note == "" || a.past.far { words } else { a.note.clone() }
+    a.past.seen = a.shot()
+}
+
+/// Shows the panes of an earlier moment again.
+priv fn put_view(mut a: App, move v: Look) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    if v.tabs.is_empty() { return }
+    for id in pane_ids(a) { if v.path(id) == "" { drop_pane(mut a, id) } }
+    for s in v.spots { if s.pane >= a.next { a.next = s.pane + 1 } }
+    for t in v.tabs { let top = top_id(t.tree); if top >= a.next { a.next = top + 1 }; if t.group >= a.next { a.next = t.group + 1 } }
+    for s in v.spots {
+        match a.pane_ix(s.pane) {
+            .Some(k) => {
+                let was = a.panes[k].path()
+                if was == s.path { continue }
+                if parent_of(was) == s.path { a.panes[k].land_on = leaf_of(was) }
+                a.panes[k].hist.near(s.path)
+            }
+            .None => a.panes.push(Pane { id: s.pane, hist: History.start(s.path), grid: a.grid, sort: a.sort })
+        }
+        load(mut a, s.pane)
+    }
+    a.tab = if v.tab < v.tabs.len() { v.tab } else { 0 }
+    a.tabs = v.tabs
+}
+
+priv fn top_id(t: Tree) -> u64 {
+    match t {
+        .Leaf { pane } => pane
+        .Split { id, a, b, .. } => { let x = top_id(a); let y = top_id(b); let m = if x > y { x } else { y }; if m > id { m } else { id } }
+    }
+}
+
+/// The first number no step has used, so a new pane is never taken for an old one.
+pub fn Past.free_id(p: Past) -> u64 {
+    let top = 0u64
+    for n in p.nodes {
+        for s in n.view.spots { if s.pane > top { top = s.pane } }
+        for t in n.view.tabs { let m = top_id(t.tree); if m > top { top = m }; if t.group > top { top = t.group } }
+    }
+    top + 1
+}
+
+// ---- kept between visits: one line of JSON for each step
+
+pub fn past_text(a: App) -> str {
+    let out = "{\"vein\":1,\"now\":${a.past.now}}\n"
+    for n in a.past.nodes {
+        let steps = ""
+        for s in n.steps { if steps != "" { steps.push(",") }; steps.push("[${quoted(s.from)},${quoted(s.to)},${quoted(s.bin)}]") }
+        let spots = ""
+        // A folder an archive was opened to is gone by then; the archive itself is not.
+        for s in n.view.spots { if spots != "" { spots.push(",") }; spots.push("[${s.pane},${quoted(if is_web(s.path) { s.path } else { a.source(s.path) })}]") }
+        let tabs = ""
+        for t in n.view.tabs { if tabs != "" { tabs.push(",") }; tabs.push("[${t.focus},${tree_text(t.tree)},${t.group}]") }
+        out.push("{\"up\":${n.up},\"next\":${n.next},\"did\":${did_code(n.did)},\"what\":${quoted(n.what)},\"when\":${quoted(n.when)},\"at\":${n.at},\"steps\":[$steps],\"tab\":${n.view.tab},\"tabs\":[$tabs],\"spots\":[$spots]}\n")
+    }
+    out
+}
+
+priv fn tree_text(t: Tree) -> str {
+    match t {
+        .Leaf { pane } => "[$pane]"
+        .Split { id, across, ratio, a, b } => "[$id,${if across { "1" } else { "0" }},$ratio,${tree_text(a)},${tree_text(b)}]"
+    }
+}
+
+const DIDS: Vec<Did> = [.Began, .Went, .Opened, .Closed, .Moved, .Renamed, .Copied, .Made, .Trashed, .Edited, .Arranged]
+priv fn did_code(d: Did) -> u64 { for i in 0..DIDS.len() { if DIDS[i] == d { return i } }; 0 }
+
+priv fn whole(v: std.json.Value, i: u64) -> u64 { if v.at_view(i) is .Some(x) { (x.as_f64() ?? 0.0).to_u64() } else { 0 } }
+priv fn words(v: std.json.Value, i: u64) -> str { if v.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn read_tree(v: std.json.Value) -> Tree {
+    if v.len() < 5 { return .Leaf { pane: whole(v, 0) } }
+    let ratio = if v.at_view(2) is .Some(r) { (r.as_f64() ?? 0.5).to_f32() } else { 0.5 }
+    let a = if v.at_view(3) is .Some(x) { read_tree(x) } else { Tree.Leaf { pane: 0 } }
+    let b = if v.at_view(4) is .Some(x) { read_tree(x) } else { Tree.Leaf { pane: 0 } }
+    .Split { id: whole(v, 0), across: whole(v, 1) == 1, ratio, a, b }
+}
+
+/// Reads the history back. A damaged file is no history, never half of one.
+pub fn read_past(text: str) -> Past {
+    let p = Past {}
+    let now = NOWHERE
+    for line in text.split("\n") {
+        if line == "" { continue }
+        let .Some(v) = (try std.json.Value.parse(line)).ok() else { return Past {} }
+        if number_at(v, "vein") is .Some(_) { now = (number_at(v, "now") ?? 0.0).to_u64(); continue }
+        let code = (number_at(v, "did") ?? 0.0).to_u64()
+        if code >= DIDS.len() { return Past {} }
+        let n = Node { up: (number_at(v, "up") ?? 0.0).to_u64(), next: (number_at(v, "next") ?? 0.0).to_u64(), did: DIDS[code], what: text_at(v, "what"), when: text_at(v, "when"), at: (number_at(v, "at") ?? 0.0).to_u64() }
+        n.view.tab = (number_at(v, "tab") ?? 0.0).to_u64()
+        if v.get_view("steps") is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(s) { n.steps.push(Step { from: words(s, 0), to: words(s, 1), bin: words(s, 2) }) } } }
+        if v.get_view("spots") is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(s) { n.view.spots.push(Spot { pane: whole(s, 0), path: words(s, 1) }) } } }
+        if v.get_view("tabs") is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(t) { if t.at_view(1) is .Some(tree) { n.view.tabs.push(Tab { focus: whole(t, 0), tree: read_tree(tree), group: whole(t, 2) }) } } } }
+        p.nodes.push(n)
+    }
+    // Every link has to lead to an earlier step, and every pane shown has to be there.
+    for i in 0..p.nodes.len() {
+        let n = p.nodes[i].clone()
+        if n.up != NOWHERE && n.up >= i { return Past {} }
+        if n.next != NOWHERE && (n.next <= i || n.next >= p.nodes.len() || p.nodes[n.next].up != i) { p.nodes[i].next = NOWHERE }
+        if n.did.on_files() && n.steps.is_empty() { return Past {} }
+        for t in n.view.tabs { let all: Vec<u64> = []; Tree.leaves(t.tree, mut all); all.push(t.focus); for id in all { if n.view.path(id) == "" { return Past {} } } }
+    }
+    if now >= p.nodes.len() { return Past {} }
+    p.now = now
+    p
+}

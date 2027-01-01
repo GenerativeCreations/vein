@@ -1,0 +1,313 @@
+namespace vein
+
+/// Files made one after another can share an instant, so tests that count rows go by name, folders on top.
+pub const LIKE_A_BOOK: Sorting = Sorting { by: .Name, folders_first: true }
+
+test "names sort the way people count" {
+    assert natural_order("shot 2.png", "shot 10.png") < 0
+    assert natural_order("Beta", "alpha") > 0
+    assert natural_order("a", "A") == 0
+    assert natural_order("a", "ab") < 0
+}
+
+test "kinds come from the file name" {
+    assert kind_of("Clip.MP4", false) is .Video
+    assert kind_of("notes.md", false) is .Markdown
+    assert kind_of("Makefile", false) is .Text
+    assert kind_of(".gitignore", false) is .Text
+    assert kind_of("mystery", false) is .Binary
+    assert kind_of("photos.png", true) is .Folder
+}
+
+test "sizes read well" {
+    assert size_in(12, 1024) == "12 B"
+    assert size_in(1536, 1024) == "1.5 KB"
+    assert size_in(52428800, 1024) == "50 MB"
+    assert load_text(2198602504) == "2.2 GB"
+    assert load_text(1500) == "1.5 KB"
+}
+
+test "a folder knows what is inside it" {
+    assert is_within("/a/b/c", "/a/b")
+    assert is_within("/a/b", "/a/b")
+    assert !is_within("/a/bc", "/a/b")
+    assert is_within("/a", "/")
+}
+
+test "folders come first and hidden files stay out" {
+    let es: Vec<Entry> = [
+        Entry { name: "b.txt", folder: false, hidden: false, size: 5 }
+        Entry { name: "z", folder: true, hidden: false }
+        Entry { name: ".x", folder: false, hidden: true }
+        Entry { name: "a.txt", folder: false, hidden: false, size: 9 }
+    ]
+    let top = Sorting { by: .Name, folders_first: true }
+    assert arrange(es, top, false, "") == [1, 3, 0]
+    assert arrange(es, Sorting { back: true, ..top }, false, "") == [1, 0, 3]
+    assert arrange(es, Sorting { by: .Size, ..top }, true, "") == [1, 3, 0, 2]
+    assert arrange(es, top, false, "B.") == [0]
+    // Without that, a folder is one of the others.
+    assert arrange(es, BY_NAME, false, "") == [3, 0, 1]
+}
+
+test "renames and free names on a real folder" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        std.sys.Fs.create_dir(join(dir, "src"))?
+        std.sys.Fs.write(join(join(dir, "src"), "a.txt"), std.bytes.of_str("hi"))?
+        assert free_name(join(dir, "src"), "a.txt") == "a (2).txt"
+        assert free_name(join(dir, "src"), "b.txt") == "b.txt"
+        std.sys.Fs.rename(join(dir, "src"), join(dir, "moved"))?
+        assert !taken(join(dir, "src"))
+        assert list_folder(dir)?.len() == 1
+    }
+}
+
+test "refuses names that Windows would change or keep" {
+    for n in ["", " ", ".", "..", "a/b", "a:b", "end.", "end ", "CON", "con.txt", "Lpt1.log"] { assert bad_name(n) != "" }
+    for n in ["a", ".hidden", "com", "com0x", "console.txt", "日本.txt", "a.b.c"] { assert bad_name(n) == "" }
+}
+
+test "renaming never writes over a file whose name differs only in case" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        std.sys.Fs.write(join(dir, "a.txt"), std.bytes.of_str("one"))?
+        let a = App {}
+        // Macs and Windows usually take both spellings for one file. Then only its name changes.
+        if taken(join(dir, "A.txt")) {
+            assert rename_path(mut a, join(dir, "a.txt"), "A.txt") == ""
+            let now = std.sys.Fs.list(dir)?
+            assert now.len() == 1 && now[0].name == "A.txt"
+            assert std.sys.Fs.read_text(join(dir, "A.txt"))? == "one"
+            return
+        }
+        std.sys.Fs.write(join(dir, "A.txt"), std.bytes.of_str("two"))?
+        assert rename_path(mut a, join(dir, "a.txt"), "A.txt") != ""
+        assert std.sys.Fs.read_text(join(dir, "A.txt"))? == "two"
+    }
+}
+
+test "broken documents are told apart before another program sees them" {
+    assert document_fault("docx", []) == "This file is empty."
+    assert document_fault("docx", [80, 75, 3, 4]) == ""
+    assert document_fault("docx", [1, 2, 3, 4]) != ""
+    assert document_fault("xlsx", [0xD0, 0xCF, 0x11, 0xE0]).contains("password")
+    assert document_fault("pdf", [10, 37, 80, 68, 70, 45]) == ""
+    assert document_fault("pdf", [80, 75, 3, 4]) != ""
+    assert document_fault("rtf", [1]) == ""
+}
+
+test "a file is handed over only when it fits what was asked for" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App {}
+        start(mut a, "/")
+        let k = 0u64
+        a.panes[k].kind = .Folder
+        a.panes[k].entries = [Entry { name: "one.txt", folder: false, hidden: false }, Entry { name: "two.txt", folder: false, hidden: false }, Entry { name: "Box", folder: true, hidden: false }]
+        a.panes[k].order = [0, 1, 2]
+        begin_give(mut a, Give { want: .Files, who: "Paint" })
+        assert a.give.on && a.give.pane == a.panes[k].id
+        a.panes[k].picked = Set.new()
+        assert given(a).is_empty()
+        let _ = a.panes[k].picked.insert("one.txt")
+        assert given(a).len() == 1
+        let _ = a.panes[k].picked.insert("two.txt")
+        assert given(a).len() == 2
+        a.give.want = .File
+        assert given(a).is_empty()
+        a.give.want = .Files
+        let _ = a.panes[k].picked.insert("Box")
+        assert given(a).is_empty()
+        a.give.want = .Save
+        assert given(a) == [a.panes[k].path()]
+        end_give(mut a)
+        assert !a.give.on && given(a).is_empty()
+    }
+}
+
+test "a folder shows its first file, the arrows move on from it, and opening keeps the list" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App {}
+        a.w = 1240.0
+        a.h = 800.0
+        start(mut a, "/")
+        a.panes[0].kind = .Folder
+        a.panes[0].entries = [Entry { name: "one.txt", folder: false, hidden: false }, Entry { name: "two.txt", folder: false, hidden: false }]
+        a.panes[0].order = [0, 1]
+        let id = a.panes[0].id
+        assert a.panes[0].big_ix() is .Some(0)
+        assert a.panes[0].chosen().is_empty()
+        let c = on(mut a, .Do(.CursorDown), ui.Cmds.new())
+        assert a.panes[0].big_ix() is .Some(1)
+        let d = on(mut a, .Do(.Open), ui.Cmds.new())
+        assert a.panes.len() == 2
+        assert a.panes[0].kind is .Folder && a.panes[1].path() == "/two.txt"
+        assert a.focus() == id
+        let r = a.rect_of(id)
+        assert a.panes[0].strip_w(r) > 0.0
+        // Moving the line: the previews take what they are given, both sides stay usable, and the next folder keeps it.
+        let m = on(mut a, .StripAt(0.5), ui.Cmds.new())
+        let got = a.panes[0].strip_w(r) - r.w * 0.5
+        assert got < 1.0 && got > -1.0
+        let m2 = on(mut a, .StripAt(0.01), ui.Cmds.new())
+        assert a.panes[0].strip_w(r) >= 150.0
+        let m3 = on(mut a, .StripAt(5.0), ui.Cmds.new())
+        assert r.w - a.panes[0].strip_w(r) >= 220.0
+        let fresh_one = add_pane(mut a, "/")
+        assert a.panes[2].strip_at > 0.8
+        let gone = (try a.panes.remove(2)).ok()
+        let m4 = on(mut a, .StripAt(0.0), ui.Cmds.new())
+        let e = on(mut a, .Do(.CursorUp), ui.Cmds.new())
+        let f = on(mut a, .Do(.Open), ui.Cmds.new())
+        assert a.panes.len() == 2 && a.panes[1].path() == "/one.txt"
+    }
+}
+
+test "the sidebar and the columns take the width they are dragged to" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { w: 1400.0, h: 800.0 }
+        start(mut a, "/")
+        let id = a.focus()
+        let was = a.stage().w
+        let c1 = on(mut a, .SideAt(300.0), ui.Cmds.new())
+        assert a.side_w() == 300.0 && a.stage().w < was
+        let c2 = on(mut a, .SideAt(2.0), ui.Cmds.new())
+        assert a.side_w() == 120.0
+        a.panes[0].in_cols = true
+        a.panes[0].cols = [Col { dir: "/a", on: "", rows: [] }, Col { dir: "/b", on: "", rows: [] }]
+        let r = a.rect_of(id)
+        assert a.panes[0].cols_n(r) == 2
+        // The second line goes to 700: both columns are 350 then, and both are still there, also once it is let go.
+        let c3 = on(mut a, .ColAt { pane: id, n: 2, to: 700.0, done: false }, ui.Cmds.new())
+        assert a.panes[0].cols_n(r) == 2 && a.panes[0].col_w == 350.0
+        let c4 = on(mut a, .ColAt { pane: id, n: 2, to: 9000.0, done: true }, ui.Cmds.new())
+        assert a.panes[0].cols_n(r) == 2 && r.w - a.panes[0].cols_w(r) >= 240.0
+        let c5 = on(mut a, .ColAt { pane: id, n: 1, to: 0.0, done: true }, ui.Cmds.new())
+        assert a.col_w == 110.0
+    }
+}
+
+fn made(name: str, folder: bool, at: i64, day: str, size: u64) -> Entry { Entry { name: name.clone(), folder, hidden: false, added: at, added_when: day.clone(), modified: 100 - at, when: day.clone(), size } }
+fn names_in(es: Vec<Entry>, how: Sorting) -> str { let out: Vec<str> = []; for i in arrange(es, how, false, "") { out.push(es[i].name.clone()) }; commas(out) }
+
+test "what came last is on top, folders too" {
+    let es: Vec<Entry> = [made("a.txt", false, 1, "2026-12-30 09:00", 1), made("new", true, 9, "2026-12-31 10:00", 0), made("b.txt", false, 5, "2026-12-30 23:00", 1)]
+    assert names_in(es, Sorting {}) == "new,b.txt,a.txt"
+    assert names_in(es, Sorting { back: true }) == "a.txt,b.txt,new"
+    assert names_in(es, Sorting { by: .Modified }) == "a.txt,b.txt,new"
+}
+
+test "a second order works within one day, one type and one size unit" {
+    let es: Vec<Entry> = [made("c.jpg", false, 1, "2026-12-30 09:00", 2000), made("b.pdf", false, 9, "2026-12-31 10:00", 9000), made("a.jpg", false, 5, "2026-12-31 08:00", 5000000), made("d.pdf", false, 2, "2026-12-30 10:00", 3000)]
+    assert names_in(es, Sorting { then: .Some(.Name) }) == "a.jpg,b.pdf,c.jpg,d.pdf"
+    assert names_in(es, Sorting { then: .Some(.Name), then_back: true }) == "b.pdf,a.jpg,d.pdf,c.jpg"
+    assert names_in(es, Sorting { back: true, then: .Some(.Name) }) == "c.jpg,d.pdf,a.jpg,b.pdf"
+    assert names_in(es, Sorting { by: .Type, then: .Some(.Added) }) == "a.jpg,c.jpg,b.pdf,d.pdf"
+    assert names_in(es, Sorting { by: .Size, then: .Some(.Name) }) == "a.jpg,b.pdf,c.jpg,d.pdf"
+    // Names leave nothing for a second order, and no order is its own second.
+    assert names_in(es, Sorting { by: .Name, then: .Some(.Added) }) == "a.jpg,b.pdf,c.jpg,d.pdf"
+    assert (Sorting { then: .Some(.Added) }).second() is .None
+}
+
+test "a click on a heading picks it, then turns it around" {
+    let s = (Sorting {}).first_by(.Name)
+    assert s.by is .Name && !s.back
+    assert s.first_by(.Name).back
+    assert (Sorting { then: .Some(.Name) }).first_by(.Name) == BY_NAME
+    let t = (Sorting {}).then_by(.Name)
+    assert t.by is .Added && t.then == .Some(.Name) && t.then_by(.Name).then_back
+}
+
+test "an order is kept in the settings, and a broken one is the usual one" {
+    for s in [Sorting {}, BY_NAME, Sorting { by: .Type, back: true, then: .Some(.Added), then_back: true, folders_first: true }, Sorting { by: .Size, then: .Some(.Name) }] { assert read_sorting(sorting_text(s)) == s }
+    assert read_sorting("") == (Sorting {}) && read_sorting("shoe size,, back") == (Sorting {})
+    let a = App {}
+    assert !settings_text(a).contains("sort=")
+    a.sort = Sorting { by: .Name, folders_first: true }
+    let b = App {}
+    read_settings(mut b, settings_text(a))
+    assert b.sort == a.sort
+}
+
+test "folders open newest first, and an order can be made the usual one" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        for n in ["b.txt", "a.txt", "c.txt"] {
+            std.sys.Fs.write(join(dir, n), std.bytes.of_str(n))?
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        let a = App { w: 900.0, h: 600.0 }
+        start(mut a, dir)
+        let id = a.focus()
+        assert shown_in(a, 0) == "c.txt,a.txt,b.txt"
+        let _ = on(mut a, .Pick { pane: id, ix: 1, add: false, range: false, twice: false, x: 0.0, y: 0.0 }, ui.Cmds.new())
+        let _ = on(mut a, .Sort { pane: id, by: .Name, then: false }, ui.Cmds.new())
+        assert shown_in(a, 0) == "a.txt,b.txt,c.txt"
+        assert a.panes[0].cursor == 0 && a.panes[0].picked.contains("a.txt")
+        assert a.sort == (Sorting {})
+        let _ = on(mut a, .OrderAll(id), ui.Cmds.new())
+        assert a.sort.by is .Name
+        start(mut a, dir)
+        assert shown_in(a, 1) == "a.txt,b.txt,c.txt"
+        // A file that comes in moves the others, not what the keyboard is on.
+        let back = a.focus()
+        let _ = on(mut a, .Order { pane: back, to: Sorting {} }, ui.Cmds.new())
+        let _ = on(mut a, .Pick { pane: back, ix: 1, add: false, range: false, twice: false, x: 0.0, y: 0.0 }, ui.Cmds.new())
+        std.sys.Clock.sleep(std.time.millis(20))
+        std.sys.Fs.write(join(dir, "d.txt"), std.bytes.of_str("d"))?
+        refresh_folders(mut a)
+        assert shown_in(a, 1) == "d.txt,c.txt,a.txt,b.txt"
+        assert a.panes[1].cursor == 2
+    }
+}
+fn shown_in(a: App, k: u64) -> str { let out: Vec<str> = []; for i in a.panes[k].order { out.push(a.panes[k].entries[i].name.clone()) }; commas(out) }
+
+test "an archive has an order of its own, and leaves the folder's alone" {
+    let p = Pane { id: 1, hist: History.start("/x"), packed: true }
+    assert p.sorting() == BY_NAME
+    provide { std.sys.Host, Arrivals } {
+        let a = App { panes: [move p], tabs: [Tab { tree: .Leaf { pane: 1 }, focus: 1 }] }
+        let _ = on(mut a, .Order { pane: 1, to: Sorting { by: .Name, folders_first: true } }, ui.Cmds.new())
+        assert a.panes[0].sorting().folders_first && a.panes[0].sort == (Sorting {})
+        a.menu = Menu { open: true, pane: 1, about: .Order }
+        for it in many_items(a) { assert it.name != "Date added" && !it.name.contains("every folder") }
+    }
+}
+
+test "folders are one type and files without an ending another" {
+    let es: Vec<Entry> = [made("build", true, 1, "", 0), made("LICENSE", false, 1, "", 1), made("src", true, 1, "", 0), made("a.old", false, 1, "", 1)]
+    assert names_in(es, Sorting { by: .Type }) == "build,src,LICENSE,a.old"
+}
+
+test "a folder that fills up leaves the picks and the view alone, and pictures follow the list" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir: str = t.path().clone()
+        for i in 0..40u64 { std.sys.Fs.write(join(dir, "f$i.txt"), std.bytes.of_str("x"))? }
+        std.sys.Clock.sleep(std.time.millis(20))
+        let a = App { w: 900.0, h: 400.0 }
+        start(mut a, dir)
+        let id = a.focus()
+        let _ = on(mut a, .Pick { pane: id, ix: 20, add: false, range: false, twice: false, x: 0.0, y: 0.0 }, ui.Cmds.new())
+        let _ = on(mut a, .Pick { pane: id, ix: 24, add: false, range: true, twice: false, x: 0.0, y: 0.0 }, ui.Cmds.new())
+        a.panes[0].y = 10.0 * ROW_H
+        for n in ["new1", "new2", "new3"] { std.sys.Fs.write(join(dir, n), std.bytes.of_str("x"))? }
+        refresh_folders(mut a)
+        assert a.panes[0].anchor == 23 && a.panes[0].cursor == 27 && a.panes[0].picked.len() == 5
+        assert a.panes[0].nudge == 3.0 * ROW_H
+        // By name in this pane only. A file opened beside it still goes on to the next name.
+        let _ = on(mut a, .Order { pane: id, to: BY_NAME }, ui.Cmds.new())
+        let to = add_pane(mut a, join(dir, "f1.txt"))
+        a.tabs[0].tree = .Split { id: 99, across: true, ratio: 0.5, a: .Leaf { pane: id }, b: .Leaf { pane: to } }
+        a.tabs[0].focus = to
+        let _ = on(mut a, .Do(.CursorRight), ui.Cmds.new())
+        assert leaf_of(a.panes[1].path()) == "f2.txt"
+    }
+}

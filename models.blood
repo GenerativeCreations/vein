@@ -1,0 +1,442 @@
+/// 3D models: STL, OBJ, PLY, glTF and GLB, drawn by Vein itself and turned with the mouse or the arrow keys.
+namespace vein
+
+const MOST_FACES: u64 = 24000000
+/// Side of the square picture a model is drawn in.
+pub const MODEL_SIDE: u64 = 1100
+
+pub struct Model {
+    /// Corners, three numbers each, scaled to fit a ball of size 1 around the middle.
+    pub at: Vec<f32> = []
+    /// Which way each corner faces.
+    pub up: Vec<f32> = []
+    /// Three corners a face, and its colour.
+    pub face: Vec<u32> = []
+    pub tint: Vec<u32> = []
+}
+
+/// How a model is held.
+@derive(Copy)
+pub struct Pose {
+    pub turn: f32 = 0.6
+    pub tilt: f32 = 0.35
+    pub near: f32 = 1.0
+    /// Where a drag began.
+    pub turn0: f32 = 0.0
+    pub tilt0: f32 = 0.0
+}
+
+const GREY: u32 = 0xC9CDD6
+
+/// The model in `b`, or nothing. `dir` is where it lies, for the files that go with it.
+pub fn read_model(b: [u8], ext: str, dir: str) -> Option<Model> needs { std.sys.Fs } {
+    let m = Model {}
+    // Printers, scanners and Blender call height z.
+    let tall = ext == "stl" || ext == "blend"
+    if blend_bytes(b) is .Some(whole) && is_blend(whole.view_of()) { read_blend(whole.view_of(), mut m) }
+    else if is_blend(b) { read_blend(b, mut m) }
+    else if is_fbx(b) || ext == "fbx" { tall = read_fbx(b, mut m) }
+    else if b.len > 11 && b[0] == 'g' && b[1] == 'l' && b[2] == 'T' && b[3] == 'F' { read_glb(b, dir, mut m) }
+    else if ext == "gltf" { read_gltf(std.text.from_utf8_lossy(b), [], dir, mut m) }
+    else if b.len > 3 && b[0] == 'p' && b[1] == 'l' && b[2] == 'y' { read_ply(b, mut m) }
+    else if ext == "stl" { read_stl(b, mut m) }
+    else { read_obj(b, mut m) }
+    if m.face.len() < 3 || m.at.len() < 9 { return .None }
+    let n = (m.at.len() / 3).to_u32()
+    for i in m.face { if i >= n { return .None } }
+    if tall { for i in 0..m.at.len() / 3 { let y = m.at[i * 3 + 1]; m.at[i * 3 + 1] = m.at[i * 3 + 2]; m.at[i * 3 + 2] = 0.0 - y } }
+    fit_model(mut m)
+    .Some(m)
+}
+
+fn f32_at(b: [u8], at: u64) -> f32 { if at + 4 > b.len { 0.0 } else { sane(std.f32.from_bits(le32(b, at))) } }
+/// Not-a-number and endless values would spoil every sum they enter.
+fn sane(v: f32) -> f32 { if v > -1.0e18 && v < 1.0e18 { v } else { 0.0 } }
+
+fn read_stl(b: [u8], mut m: Model) {
+    let n = le32(b, 80).to_u64()
+    if b.len >= 84 && n > 0 && n <= MOST_FACES && 84 + n * 50 <= b.len && (84 + n * 50 == b.len || !(b[0] == 's' && b[1] == 'o')) {
+        for i in 0..n {
+            for k in 0..9u64 { m.at.push(f32_at(b, 84 + i * 50 + 12 + k * 4)) }
+            for k in 0..3u64 { m.face.push((i * 3 + k).to_u32()) }
+            m.tint.push(GREY)
+        }
+        return
+    }
+    let r = Words { b, at: 0 }
+    loop {
+        let w = r.next()
+        if w.1 == 0 { break }
+        if same(b, w, "vertex") { for _ in 0..3u64 { m.at.push(r.number()) } }
+        if m.at.len() > MOST_FACES * 9 { break }
+    }
+    for i in 0..m.at.len() / 9 { for k in 0..3u64 { m.face.push((i * 3 + k).to_u32()) }; m.tint.push(GREY) }
+}
+
+/// Reads words and numbers without making a string of each.
+struct Words { b: [u8], at: u64 }
+
+fn Words.next(mut w: Words) -> (u64, u64) {
+    while w.at < w.b.len && w.b[w.at] <= ' ' { w.at += 1 }
+    let from = w.at
+    while w.at < w.b.len && w.b[w.at] > ' ' { w.at += 1 }
+    (from, w.at - from)
+}
+fn Words.number(mut w: Words) -> f32 { let s = w.next(); read_number(w.b[s.0..s.0 + s.1]) }
+/// The next word, unless the line ends first.
+fn Words.in_line(mut w: Words) -> (u64, u64) {
+    while w.at < w.b.len && w.b[w.at] <= ' ' { if w.b[w.at] == '\n' { return (w.at, 0) }; w.at += 1 }
+    w.next()
+}
+fn Words.skip_line(mut w: Words) { while w.at < w.b.len && w.b[w.at] != '\n' { w.at += 1 }; if w.at < w.b.len { w.at += 1 } }
+
+fn same(b: [u8], w: (u64, u64), t: str) -> bool {
+    if w.1 != t.len() { return false }
+    for i in 0..w.1 { if b[w.0 + i] != t.byte(i) { return false } }
+    true
+}
+fn read_number(b: [u8]) -> f32 { let v = (try std.num.parse_f64_bytes(b)).ok() ?? 0.0; if v > -1.0e18 && v < 1.0e18 { v.to_f32() } else { 0.0 } }
+
+fn read_obj(b: [u8], mut m: Model) {
+    let r = Words { b, at: 0 }
+    let tint = GREY
+    while r.at < b.len && m.tint.len() < MOST_FACES {
+        let w = r.in_line()
+        if same(b, w, "v") { for _ in 0..3u64 { let n = r.in_line(); m.at.push(if n.1 == 0 { 0.0 } else { read_number(b[n.0..n.0 + n.1]) }) } }
+        else if same(b, w, "f") {
+            let have = (m.at.len() / 3).to_i64()
+            let ring: Vec<u32> = []
+            loop {
+                let n = r.in_line()
+                if n.1 == 0 { break }
+                let i = n.0
+                let less = b[i] == '-'
+                if less { i += 1 }
+                let v = 0i64
+                while i < n.0 + n.1 && is_digit(b[i]) && v < 1000000000 { v = v * 10 + (b[i] - '0').to_i64(); i += 1 }
+                let ix = if less { have - v } else { v - 1 }
+                ring.push(if ix < 0 || ix >= have { 0 } else { ix.to_u32() })
+            }
+            fan(mut m, ring, tint)
+        }
+        r.skip_line()
+    }
+}
+
+/// A face with many corners as a fan of triangles.
+fn fan(mut m: Model, ring: Vec<u32>, tint: u32) {
+    for i in 2..ring.len() { m.face.push(ring[0]); m.face.push(ring[i - 1]); m.face.push(ring[i]); m.tint.push(tint) }
+}
+
+fn read_ply(b: [u8], mut m: Model) {
+    let r = Words { b, at: 0 }
+    let how = 0u32
+    let points = 0u64
+    let faces = 0u64
+    let on = 0u32
+    // Sizes of a corner's numbers, in order, and where x, y and z are among them.
+    let kinds: Vec<u64> = []
+    let spots = [99u64, 99, 99]
+    let list = [0u64, 0]
+    let before = 0u64
+    loop {
+        let w = r.in_line()
+        if w.1 == 0 && r.at >= b.len { return }
+        if same(b, w, "end_header") { r.skip_line(); break }
+        if same(b, w, "format") { let f = r.next(); how = if same(b, f, "ascii") { 1 } else if same(b, f, "binary_little_endian") { 2 } else { 3 } }
+        if same(b, w, "element") {
+            let f = r.next()
+            let n = r.number()
+            on = if same(b, f, "vertex") { points = n.to_u64(); 1 } else if same(b, f, "face") { faces = n.to_u64(); 2 } else { if points == 0 { return }; 3 }
+        }
+        if same(b, w, "property") {
+            let t = r.next()
+            if on == 1 {
+                let name = r.next()
+                for k in 0..3u64 { if same(b, name, (["x", "y", "z"])[k]) { spots[k] = kinds.len() } }
+                kinds.push(ply_kind(b, t))
+            } else if on == 2 && same(b, t, "list") && list[0] == 0 { let c = r.next(); let i = r.next(); list[0] = ply_kind(b, c); list[1] = ply_kind(b, i) }
+            else if on == 2 && list[0] == 0 { before += ply_kind(b, t) % 10 }
+        }
+        r.skip_line()
+    }
+    if points > MOST_FACES * 3 || faces > MOST_FACES || spots[2] == 99 || how == 0 { return }
+    let at = r.at
+    for _ in 0..points {
+        let v = [0.0f32, 0.0, 0.0]
+        for k in 0..kinds.len() {
+            let n: f32 = 0.0
+            if how == 1 { if r.at >= b.len { return }; n = r.number() } else { if at + kinds[k] % 10 > b.len { return }; n = ply_number(b, at, kinds[k], how == 3); at += kinds[k] % 10 }
+            for j in 0..3u64 { if spots[j] == k { v[j] = n } }
+        }
+        for j in 0..3u64 { m.at.push(v[j]) }
+    }
+    if list[0] == 0 { return }
+    for _ in 0..faces {
+        let ring: Vec<u32> = []
+        if how == 1 {
+            if r.at >= b.len { break }
+            let n = r.number().to_u64()
+            if n > 1000 { break }
+            for _ in 0..n { ring.push(r.number().to_u32()) }
+            r.skip_line()
+        } else {
+            at += before
+            if at + list[0] % 10 > b.len { break }
+            let n = ply_number(b, at, list[0], how == 3).to_u64()
+            at += list[0] % 10
+            if n > 1000 || at + n * (list[1] % 10) > b.len { break }
+            for _ in 0..n { ring.push(ply_whole(b, at, list[1], how == 3)); at += list[1] % 10 }
+        }
+        fan(mut m, ring, GREY)
+    }
+}
+
+/// The size of a number in bytes, plus ten when it has a point.
+fn ply_kind(b: [u8], w: (u64, u64)) -> u64 {
+    if same(b, w, "float") || same(b, w, "float32") { 14 } else if same(b, w, "double") || same(b, w, "float64") { 18 }
+    else if same(b, w, "char") || same(b, w, "uchar") || same(b, w, "int8") || same(b, w, "uint8") { 1 }
+    else if same(b, w, "short") || same(b, w, "ushort") || same(b, w, "int16") || same(b, w, "uint16") { 2 } else { 4 }
+}
+fn ply_whole(b: [u8], at: u64, kind: u64, big: bool) -> u32 { match kind { 1 => b[at].to_u32(), 2 => if big { be16(b, at) } else { le16(b, at) }, _ => if big { be32(b, at) } else { le32(b, at) } } }
+fn ply_number(b: [u8], at: u64, kind: u64, big: bool) -> f32 {
+    if kind == 14 { return sane(std.f32.from_bits(if big { be32(b, at) } else { le32(b, at) })) }
+    if kind == 18 {
+        let lo = (if big { be32(b, at + 4) } else { le32(b, at) }).to_u64()
+        let hi = (if big { be32(b, at) } else { le32(b, at + 4) }).to_u64()
+        let v = std.f64.from_bits(hi * 4294967296 + lo)
+        return if v > -1.0e18 && v < 1.0e18 { v.to_f32() } else { 0.0 }
+    }
+    ply_whole(b, at, kind, big).to_f32()
+}
+
+// ---- glTF
+
+@derive(std.Json)
+struct GltfBuffer { uri: str = "" }
+@derive(std.Json)
+struct GltfView { buffer: u64 = 0, byteOffset: u64 = 0, byteStride: u64 = 0 }
+@derive(std.Json)
+struct GltfList { bufferView: Option<u64> = .None, byteOffset: u64 = 0, componentType: u64 = 0, count: u64 = 0 }
+@derive(std.Json)
+struct GltfSpots { POSITION: Option<u64> = .None }
+@derive(std.Json)
+struct GltfPart { attributes: GltfSpots = GltfSpots {}, indices: Option<u64> = .None, material: Option<u64> = .None, mode: u64 = 4 }
+@derive(std.Json)
+struct GltfMesh { primitives: Vec<GltfPart> = [] }
+@derive(std.Json)
+struct GltfPaint { baseColorFactor: Vec<f64> = [] }
+@derive(std.Json)
+struct GltfStuff { pbrMetallicRoughness: GltfPaint = GltfPaint {} }
+@derive(std.Json)
+struct GltfNode { mesh: Option<u64> = .None, children: Vec<u64> = [], matrix: Vec<f64> = [], translation: Vec<f64> = [], rotation: Vec<f64> = [], scale: Vec<f64> = [] }
+@derive(std.Json)
+struct GltfScene { nodes: Vec<u64> = [] }
+@derive(std.Json)
+struct Gltf { buffers: Vec<GltfBuffer> = [], bufferViews: Vec<GltfView> = [], accessors: Vec<GltfList> = [], meshes: Vec<GltfMesh> = [], materials: Vec<GltfStuff> = [], nodes: Vec<GltfNode> = [], scenes: Vec<GltfScene> = [], scene: u64 = 0 }
+
+fn read_glb(b: [u8], dir: str, mut m: Model) needs { std.sys.Fs } {
+    let n = le32(b, 12).to_u64()
+    if b.len < 20 || 20 + n > b.len { return }
+    let from = 20 + n + 8
+    let size = le32(b, 20 + n).to_u64()
+    let rest: Vec<u8> = if from <= b.len && from + size <= b.len { b[from..from + size].to_vec() } else { [] }
+    read_gltf(std.text.from_utf8_lossy(b[20..20 + n]), rest, dir, mut m)
+}
+
+fn read_gltf(text: str, own: Vec<u8>, dir: str, mut m: Model) needs { std.sys.Fs } {
+    let .Some(g) = (try std.json.decode<Gltf>(text)).ok() else { return }
+    let data: Vec<Vec<u8>> = []
+    for x in g.buffers {
+        if x.uri == "" { data.push(own.clone()); continue }
+        if x.uri.starts_with("data:") {
+            let at = (try x.uri.find(",")).ok() ?? 0
+            let raw = std.bytes.of_str(x.uri[at + 1..])
+            data.push((try std.enc.base64_decode_vec(raw.view_of(), .Standard)).ok() ?? [])
+            continue
+        }
+        // Only a file lying beside the model, never one somewhere else on the computer.
+        let name = unescaped(x.uri)
+        if name.contains("..") || name.starts_with("/") || name.contains(":") || name.contains("\\") { data.push([]) } else { data.push((try read_head(join(dir, name), 1073741824)).ok() ?? []) }
+    }
+    let still: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    if g.scene < g.scenes.len() { for i in g.scenes[g.scene].nodes { add_node(g, data, i, still, 0, mut m) } }
+    else { for i in 0..g.meshes.len() { add_mesh(g, data, i, still, mut m) } }
+}
+
+/// Three columns that turn and stretch, then one that moves.
+fn times(p: [f32; 12], q: [f32; 12]) -> [f32; 12] {
+    let o: [f32; 12] = [0.0; 12]
+    for c in 0..4u64 { for r in 0..3u64 {
+        o[c * 3 + r] = p[r] * q[c * 3] + p[3 + r] * q[c * 3 + 1] + p[6 + r] * q[c * 3 + 2] + (if c == 3 { p[9 + r] } else { 0.0 })
+    } }
+    o
+}
+
+fn add_node(g: Gltf, data: Vec<Vec<u8>>, i: u64, above: [f32; 12], deep: u64, mut m: Model) {
+    if i >= g.nodes.len() || deep > 40 || m.tint.len() > MOST_FACES { return }
+    let own: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    if g.nodes[i].matrix.len() == 16 { for c in 0..4u64 { for r in 0..3u64 { own[c * 3 + r] = g.nodes[i].matrix[c * 4 + r].to_f32() } } }
+    else {
+        if g.nodes[i].rotation.len() == 4 {
+            let x = g.nodes[i].rotation[0].to_f32(); let y = g.nodes[i].rotation[1].to_f32(); let z = g.nodes[i].rotation[2].to_f32(); let w = g.nodes[i].rotation[3].to_f32()
+            own = [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w), 2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w), 2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y), 0.0, 0.0, 0.0]
+        }
+        if g.nodes[i].scale.len() == 3 { for c in 0..3u64 { for r in 0..3u64 { own[c * 3 + r] *= g.nodes[i].scale[c].to_f32() } } }
+        if g.nodes[i].translation.len() == 3 { for r in 0..3u64 { own[9 + r] = g.nodes[i].translation[r].to_f32() } }
+    }
+    let here = times(above, own)
+    if g.nodes[i].mesh is .Some(k) { add_mesh(g, data, k, here, mut m) }
+    for c in g.nodes[i].children { add_node(g, data, c, here, deep + 1, mut m) }
+}
+
+/// Where a list of numbers starts, the step from one to the next, and which file it is in.
+fn list_at(g: Gltf, data: Vec<Vec<u8>>, i: u64, size: u64) -> Option<(u64, u64, u64)> {
+    if i >= g.accessors.len() { return .None }
+    let .Some(k) = g.accessors[i].bufferView else { return .None }
+    if k >= g.bufferViews.len() || g.bufferViews[k].buffer >= data.len() { return .None }
+    let step = if g.bufferViews[k].byteStride > 0 { g.bufferViews[k].byteStride } else { size }
+    let from = g.bufferViews[k].byteOffset + g.accessors[i].byteOffset
+    let n = g.accessors[i].count
+    if n == 0 || n > MOST_FACES * 3 || step > 4096 || from > 4294967296 || from + (n - 1) * step + size > data[g.bufferViews[k].buffer].len() { return .None }
+    .Some((g.bufferViews[k].buffer, from, step))
+}
+
+fn add_mesh(g: Gltf, data: Vec<Vec<u8>>, i: u64, t: [f32; 12], mut m: Model) {
+    if i >= g.meshes.len() { return }
+    for q in 0..g.meshes[i].primitives.len() {
+        let .Some(spot) = g.meshes[i].primitives[q].attributes.POSITION else { continue }
+        if g.meshes[i].primitives[q].mode != 4 { continue }
+        let .Some(p) = list_at(g, data, spot, 12) else { continue }
+        let tint = GREY
+        if g.meshes[i].primitives[q].material is .Some(s) && s < g.materials.len() && g.materials[s].pbrMetallicRoughness.baseColorFactor.len() > 2 {
+            tint = 0
+            for c in 0..3u64 { let v = g.materials[s].pbrMetallicRoughness.baseColorFactor[c].to_f32(); tint = tint * 256 + (std.f32.sqrt(if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }) * 255.0).to_u32() }
+        }
+        let first = (m.at.len() / 3).to_u32()
+        let n = g.accessors[spot].count
+        for k in 0..n {
+            let s = p.1 + k * p.2
+            let x = f32_at(data[p.0].view_of(), s); let y = f32_at(data[p.0].view_of(), s + 4); let z = f32_at(data[p.0].view_of(), s + 8)
+            for r in 0..3u64 { m.at.push(sane(t[r] * x + t[3 + r] * y + t[6 + r] * z + t[9 + r])) }
+        }
+        if g.meshes[i].primitives[q].indices is .Some(l) {
+            if l >= g.accessors.len() { continue }
+            let wide: u64 = match g.accessors[l].componentType { 5121 => 1, 5123 => 2, _ => 4 }
+            let .Some(s) = list_at(g, data, l, wide) else { continue }
+            for k in 0..g.accessors[l].count / 3 { for c in 0..3u64 { m.face.push(first + ply_whole(data[s.0].view_of(), s.1 + (k * 3 + c) * s.2, wide, false) % n.to_u32()) }; m.tint.push(tint) }
+        } else { for k in 0..n / 3 { for c in 0..3u64 { m.face.push(first + (k * 3 + c).to_u32()) }; m.tint.push(tint) } }
+        if m.tint.len() > MOST_FACES { return }
+    }
+}
+
+// ---- drawing
+
+/// Moves a model to the middle, scales it to fit, and works out which way its corners face.
+fn fit_model(mut m: Model) {
+    let lo: [f32; 3] = [1.0e30; 3]
+    let hi: [f32; 3] = [-1.0e30; 3]
+    // Only corners that belong to a face count, since stray ones may lie far away.
+    for i in m.face { for k in 0..3u64 { let v = m.at[i.to_u64() * 3 + k]; if v < lo[k] { lo[k] = v }; if v > hi[k] { hi[k] = v } } }
+    let long: f32 = 0.0
+    for k in 0..3u64 { long += (hi[k] - lo[k]) * (hi[k] - lo[k]) }
+    let size = std.f32.sqrt(long) * 0.5
+    let by: f32 = if size > 0.0 { 1.0 / size } else { 1.0 }
+    for i in 0..m.at.len() { m.at[i] = (m.at[i] - (lo[i % 3] + hi[i % 3]) * 0.5) * by }
+    m.up = Vec.filled(m.at.len(), 0.0)
+    for f in 0..m.face.len() / 3 {
+        let n = facing(m, f)
+        for c in 0..3u64 { let i = m.face[f * 3 + c].to_u64() * 3; for k in 0..3u64 { m.up[i + k] += n[k] } }
+    }
+    for i in 0..m.up.len() / 3 {
+        let l = std.f32.sqrt(m.up[i * 3] * m.up[i * 3] + m.up[i * 3 + 1] * m.up[i * 3 + 1] + m.up[i * 3 + 2] * m.up[i * 3 + 2])
+        if l > 0.0 { for k in 0..3u64 { m.up[i * 3 + k] /= l } }
+    }
+}
+
+/// The direction a face looks in, longer for a larger face.
+fn facing(m: Model, f: u64) -> [f32; 3] {
+    let a = m.face[f * 3].to_u64() * 3
+    let b = m.face[f * 3 + 1].to_u64() * 3
+    let c = m.face[f * 3 + 2].to_u64() * 3
+    let ux = m.at[b] - m.at[a]; let uy = m.at[b + 1] - m.at[a + 1]; let uz = m.at[b + 2] - m.at[a + 2]
+    let vx = m.at[c] - m.at[a]; let vy = m.at[c + 1] - m.at[a + 1]; let vz = m.at[c + 2] - m.at[a + 2]
+    [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx]
+}
+
+/// The model as seen now, in a square picture.
+pub fn draw_model(m: Model, held: Pose, side: u64) -> image.Image {
+    let out: Vec<u8> = Vec.filled(side * side * 4, 0)
+    let deep: Vec<f32> = Vec.filled(side * side, -1.0e30)
+    let (st, ct) = std.f32.sin_cos(held.turn)
+    let (sl, cl) = std.f32.sin_cos(held.tilt)
+    let half = side.to_f32() * 0.5
+    let k = half * 0.94 * held.near
+    let n = m.at.len() / 3
+    let p: Vec<f32> = Vec.filled(n * 3, 0.0)
+    let light: Vec<f32> = Vec.filled(n * 3, 0.0)
+    for i in 0..n {
+        let v = spun(m.at[i * 3], m.at[i * 3 + 1], m.at[i * 3 + 2], st, ct, sl, cl)
+        p[i * 3] = half + v[0] * k
+        p[i * 3 + 1] = half - v[1] * k
+        p[i * 3 + 2] = v[2]
+        let u = spun(m.up[i * 3], m.up[i * 3 + 1], m.up[i * 3 + 2], st, ct, sl, cl)
+        for j in 0..3u64 { light[i * 3 + j] = u[j] }
+    }
+    let edge = side.to_f32() - 1.0
+    for f in 0..m.face.len() / 3 {
+        let a = m.face[f * 3].to_u64() * 3
+        let b = m.face[f * 3 + 1].to_u64() * 3
+        let c = m.face[f * 3 + 2].to_u64() * 3
+        let area = (p[b] - p[a]) * (p[c + 1] - p[a + 1]) - (p[c] - p[a]) * (p[b + 1] - p[a + 1])
+        if area == 0.0 { continue }
+        let x0 = least(p[a], p[b], p[c]); let x1 = 0.0 - least(0.0 - p[a], 0.0 - p[b], 0.0 - p[c])
+        let y0 = least(p[a + 1], p[b + 1], p[c + 1]); let y1 = 0.0 - least(0.0 - p[a + 1], 0.0 - p[b + 1], 0.0 - p[c + 1])
+        if x1 < 0.0 || y1 < 0.0 || x0 > edge || y0 > edge { continue }
+        // A corner's own direction makes round things smooth. Where it is far from the face's, there is an edge.
+        let w = facing(m, f)
+        let l = std.f32.sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2])
+        if l == 0.0 { continue }
+        let flat = spun(w[0] / l, w[1] / l, w[2] / l, st, ct, sl, cl)
+        let s: [f32; 3] = [shade_of(light, a, flat), shade_of(light, b, flat), shade_of(light, c, flat)]
+        let red = (m.tint[f] / 65536 % 256).to_f32(); let green = (m.tint[f] / 256 % 256).to_f32(); let blue = (m.tint[f] % 256).to_f32()
+        let ya = (if y0 < 0.0 { 0.0 } else { y0 }).to_u64(); let yb = (if y1 > edge { edge } else { y1 }).to_u64()
+        let xa = (if x0 < 0.0 { 0.0 } else { x0 }).to_u64(); let xb = (if x1 > edge { edge } else { x1 }).to_u64()
+        let over: f32 = 1.0 / area
+        for y in ya..yb + 1 {
+            let py = y.to_f32() + 0.5
+            for x in xa..xb + 1 {
+                let px = x.to_f32() + 0.5
+                let g = ((px - p[a]) * (p[c + 1] - p[a + 1]) - (p[c] - p[a]) * (py - p[a + 1])) * over
+                let h = ((p[b] - p[a]) * (py - p[a + 1]) - (px - p[a]) * (p[b + 1] - p[a + 1])) * over
+                let e = 1.0 - g - h
+                if g < 0.0 || h < 0.0 || e < 0.0 { continue }
+                let z = p[a + 2] * e + p[b + 2] * g + p[c + 2] * h
+                let o = y * side + x
+                if z <= deep[o] { continue }
+                deep[o] = z
+                let v = s[0] * e + s[1] * g + s[2] * h
+                out[o * 4] = byte_of(red * v); out[o * 4 + 1] = byte_of(green * v); out[o * 4 + 2] = byte_of(blue * v); out[o * 4 + 3] = 255
+            }
+        }
+    }
+    image.Image { w: side.to_u32(), h: side.to_u32(), pixels: out }
+}
+
+fn byte_of(v: f32) -> u8 { if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { v.to_u8() } }
+fn least(a: f32, b: f32, c: f32) -> f32 { let m = if a < b { a } else { b }; if m < c { m } else { c } }
+
+fn spun(x: f32, y: f32, z: f32, st: f32, ct: f32, sl: f32, cl: f32) -> [f32; 3] {
+    let rx = x * ct + z * st
+    let rz = z * ct - x * st
+    [rx, y * cl - rz * sl, y * sl + rz * cl]
+}
+
+/// Light from over the left shoulder. Both sides of a face are lit, since many models have holes.
+fn shade_of(light: Vec<f32>, i: u64, flat: [f32; 3]) -> f32 {
+    let near = light[i] * flat[0] + light[i + 1] * flat[1] + light[i + 2] * flat[2]
+    let n: [f32; 3] = if near > 0.75 { [light[i], light[i + 1], light[i + 2]] } else { flat }
+    let back: f32 = if n[2] < 0.0 { -1.0 } else { 1.0 }
+    let d = (n[0] * -0.45 + n[1] * 0.6 + n[2] * 0.66) * back
+    0.28 + 0.78 * (if d > 0.0 { d } else { 0.0 })
+}

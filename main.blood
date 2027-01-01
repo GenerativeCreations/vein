@@ -1,0 +1,1338 @@
+/// Vein: one window for folders, files and programs.
+///
+///   vein [path]                       open the window
+///   vein --shot out.png [options]     draw one frame without a window and save it
+///     --size 1240x800   --do "split;grid;pick a.png;open"   --light
+///   vein --mcp                        the go-between an AI agent starts to use Vein
+///   vein --tell look                  one agent command from a terminal
+///   vein --demo "split;open;wait 3;report out.txt;quit"
+///                                     the same steps in a real window, about one a second
+///   vein --quiet                      start for the quick search bar alone, without the window
+namespace vein
+
+pub extern service WinHandle {
+    @target(os = "windows")
+    fn hwnd_of(host: u64) -> u64 = "blood_win_hwnd_for_host"
+}
+
+pub struct Options {
+    pub path: str = ""
+    pub shot: str = ""
+    pub script: str = ""
+    pub demo: str = ""
+    pub w: f32 = 1240.0
+    pub h: f32 = 800.0
+    pub light: bool = false
+    /// Starts without showing the window, for the quick search bar alone.
+    pub quiet: bool = false
+    /// Lets a `--demo` run read and write the settings.
+    pub keep: bool = false
+}
+
+pub fn read_options(args: Vec<str>) -> Options {
+    let o = Options {}
+    let i = 0u64
+    while i < args.len() {
+        let x = args[i].clone()
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if x == "--shot" { o.shot = next; i += 1 }
+        else if x == "--do" { o.script = next; i += 1 }
+        else if x == "--demo" { o.demo = next; i += 1 }
+        else if x == "--keep" { o.keep = true }
+        else if x == "--quiet" { o.quiet = true }
+        else if x == "--light" { o.light = true }
+        else if x == "--size" {
+            let p: Vec<str> = next.split("x")
+            if p.len() == 2 { o.w = (p[0].parse_u64() ?? 1240).to_f32(); o.h = (p[1].parse_u64() ?? 800).to_f32() }
+            i += 1
+        }
+        else if !x.starts_with("--") {
+            // Windows writes a drive as "C:\\", and the last quote ends up in the path.
+            o.path = if x.ends_with("\"") { "${x[0..x.len() - 1]}\\" } else { x }
+        }
+        i += 1
+    }
+    o
+}
+
+pub fn main() -> u8 {
+    let words = provide { std.sys.Host } { std.os.args() }
+    if words.len() == 3 && words[0] == "--pdf" { return provide { AgentLine } { AgentLine.pdf_child().to_u8() } }
+    if words.contains("--mcp") { return provide { AgentLine } { AgentLine.relay().to_u8() } }
+    for i in 0..words.len() { if words[i] == "--tell" { return provide { AgentLine } { tell(words[i + 1..].to_vec()) } } }
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, Native, Arrivals, WinHandle, Brain, AgentLine, Ear } { run(read_options(words)) }
+}
+
+/// What the loop remembers between turns.
+struct Turn {
+    saved: str = ""
+    config: str = ""
+    stamps: Map<str, i64> = Map.new()
+    looked: u64 = 0
+    /// What `Native.disks` said last.
+    disks: u64 = 0
+    disks_at: u64 = 0
+    /// When the desktop's own settings last changed.
+    desktop: i64 = 0
+    home: str = ""
+    steps: Vec<str> = []
+    next_step: u64 = 0
+    /// Search: the word table is read at the first search, and one index is kept.
+    meaning: Meaning = Meaning {}
+    asked_meaning: bool = false
+    me: str = ""
+    index: Index = Index {}
+    /// Home's index while another folder is searched, and the one that takes its place when it is old.
+    spare: Index = Index {}
+    fresh: Index = Index {}
+    index_at: u64 = 0
+    /// The window is closing, but Vein is to stay for the quick search bar.
+    staying: bool = false
+    searched: u64 = 0
+    deep: Deep = Deep {}
+    agents: Agents = Agents {}
+    tags: str = ""
+    /// Thumbnails being made: path to key.
+    asked: Map<str, str> = Map.new()
+    /// Set once a web page has been open.
+    pages: str = ""
+    /// Vein's window for the native side, the file window seen last, and when.
+    window: u64 = 0
+    outside: str = ""
+    asked_outside: u64 = 0
+    /// What came back from errands, and how many are on their way.
+    fetched: Vec<Fetched> = []
+    away: u64 = 0
+}
+
+fn run(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, Arrivals, ui.WindowHost, Native, WinHandle, Brain, AgentLine, Ear } {
+    let quiet = o.shot != ""
+    let mode = if quiet { ui.SurfaceMode.Headless {} } else { ui.SurfaceMode.Standard { start_hidden: o.quiet } }
+    // Someone who opens Vein while it waits without a window wants to see that one.
+    if !quiet && !o.quiet && o.demo == "" && o.path == "" && Native.quick(QUICK_CALL, 0) == 1 { return 0 }
+    let sh = ui.Window.open(o.w, o.h, "Vein", if o.light { .Light } else { .Dark }, mode)
+    if !sh.is_open() { return 2 }
+    let a = App { w: o.w, h: o.h, light: o.light }
+    let turn = Turn { me: (try std.sys.Process.self_path()).ok() ?? "" }
+    let hwnd = if std.os.target() is .Windows { WinHandle.hwnd_of(sh.host_handle()) } else { sh.host_handle() }
+    a.native = Native.ready(hwnd) == 1
+    a.hears = Ear.state() != EAR_NO_LIBRARY
+    turn.window = hwnd
+    a.folders = Native.folders(0) == 1
+    let raw: buf<u8> = std.buf.filled<u8>(16384, 0)
+    let n = {
+        let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 16384)
+        Native.places(mut room)
+    }
+    for p in read_places(std.text.from_utf8_lossy(std.buf.slice(raw, 0, n))) {
+        if p.kind == "config" { turn.config = p.path.clone() }
+        if p.kind == "house" { turn.home = p.path.clone() }
+    }
+    let home = turn.home.clone()
+    turn.disks = Native.disks()
+    let _ = take_places(mut a)
+    if !quiet { load_settings(mut a, turn.config); let _ = follow_desktop(mut a, mut turn) }
+    turn.saved = settings_text(a)
+    if turn.config != "" {
+        turn.deep.unpack(((try std.sys.Fs.read(seen_file(turn))).ok() ?? []).view_of())
+        a.tags = read_tags((try std.sys.Fs.read_text(tags_file(turn))).ok() ?? "")
+        turn.tags = tags_text(a.tags)
+    }
+    let base = std.bytes.of_str(if turn.config != "" { parent_of(turn.config) } else { std.path.join_in(std.path.host_flavor(), if home != "" { home } else { "/tmp" }, ".vein") })
+    let _ = (try std.sys.Fs.make_dir_all(std.text.from_utf8_lossy(base.view_of()))).ok()
+    let den_n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 16384); Native.den(base.view_of(), mut room) }
+    a.den = std.text.from_utf8_lossy(std.buf.slice(raw, 0, den_n))
+    let who_n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 400); Native.who(mut room) }
+    a.bench.who = std.text.from_utf8_lossy(std.buf.slice(raw, 0, who_n))
+    let first = if o.path != "" { (try std.sys.Fs.resolve(o.path)).ok() ?? o.path.clone() } else if home != "" { home } else { "/" }
+    a.past = if quiet || turn.config == "" { Past {} } else { read_past((try std.sys.Fs.read_text(past_file(turn))).ok() ?? "") }
+    a.kept = if quiet || turn.config == "" { "" } else { join(parent_of(turn.config), "versions") }
+    clear_kept(a)
+    a.bench.me = turn.me.clone()
+    a.bench.dir = if turn.config != "" { parent_of(turn.config) } else { "" }
+    a.next = a.past.free_id()
+    start(mut a, first)
+    begin(mut a)
+    if !quiet { find_lost(mut a) }
+    a.past.dirty = false
+    let w = ui.Scene.open<Msg>(512, o.w, o.h)
+    let text = ui.OutlineText {}
+    let bar = open_bar(mut a, quiet)
+    if quiet { a.quick.key = first_chord(std.os.target() is .MacOs) }
+    if quiet {
+        play(mut a, mut w, mut sh, mut bar, mut turn, o.script)
+        for _ in 0..40u64 { let _ = service(mut a, mut w, mut sh, mut bar, mut turn, true) ; settle(a, mut w, mut sh) }
+        let ok = sh.screenshot(o.shot)
+        Native.den_end()
+        sh.close()
+        return if ok { 0 } else { 3 }
+    }
+    if o.demo == "" || o.keep { a.own = parent_of(turn.config); turn.agents.start() }
+    let ev = events()
+    if o.demo != "" { turn.steps = o.demo.split(";"); if !o.keep { turn.config = "" } }
+    bar.real = turn.config != ""
+    bind(mut a, mut bar, mut turn, true)
+    if o.quiet { a.quick.away = true; let _ = Native.quick(QUICK_HIDDEN, 0); if !a.quick.live { show_vein(mut a, mut sh) } }
+    let busy = true
+    let open = true
+    let asks: std.sync.Channel<Trip> = std.sync.Channel.new(4)
+    let backs: std.sync.Channel<Fetched> = std.sync.Channel.new(0)
+    scope {
+        let maker = fork { while (try asks.recv()).ok() is .Some(e) { let _ = backs.try_send(run_trip(move e)) } }
+        while open {
+            let wait: u64 = if busy || !a.hauls.is_empty() { 8 } else if a.quick.open { 16 } else if a.voice.on || a.voice.fetch == FETCH_RUNNING { 30 } else if turn.away > 0 { 30 } else if turn.deep.busy(a) || turn.agents.busy(std.sys.Clock.now()) || unpacking(a) || (a.ask is .Room && a.space.state == ROOM_LOOKING) { 40 } else if playing(a) || turn.agents.there() || !turn.steps.is_empty() { 100 } else { 500 }
+            open = listen(mut sh, wait, mut ev, mut w, mut a, text)
+            bar_listen(mut a, mut bar, text)
+            if came(ev, ui.EV_REOPEN) is .Some(_) { a.quick.todo.push(.Front) }
+            if !open {
+                // Closing the window is not the end when Vein is to be always ready. Quitting is.
+                turn.staying = a.quick.stay && a.quick.live && came(ev, ui.engine.EV_QUIT) is .Some(e) && (e.mods & 1) == 0
+                // The window waits for editors that still have something to save. A new scene hears the next request to close.
+                if !close_up(mut a) { if turn.staying { put_away(mut a, mut sh, mut turn) } else { break } }
+                w = ui.Scene.open<Msg>(512, a.w, a.h)
+                open = true
+            }
+            if !turn.steps.is_empty() {
+                // A script leaves the way a person does: what is being edited is saved first.
+                if !demo_step(mut a, mut bar, mut turn, std.sys.Clock.now()) { turn.steps = []; if !close_up(mut a) { break } }
+                w.invalidate()
+            }
+            busy = service(mut a, mut w, mut sh, mut bar, mut turn, false)
+            while turn.away < 2 && next_trip(mut a) is .Some(e) { if asks.try_send(move e) is .Ok(_) { turn.away += 1 } }
+            while backs.try_recv() is .Ok(f) { turn.away -= 1; turn.fetched.push(move f); busy = true }
+            let kind = w.step_host_with(a, mut sh, draw)
+            if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+            place_guests(a, w)
+            bar_show(a, mut bar)
+            if a.renew.again && !a.bench.shutting { turn.staying = false; if !close_up(mut a) { break } }
+            if a.bench.shutting && !a.closing() {
+                if a.bench.desks.is_empty() {
+                    if !turn.staying { break }
+                    put_away(mut a, mut sh, mut turn)
+                }
+                // Something could not be saved, so Vein stays and says so.
+                a.bench.shutting = false
+                a.renew.again = false
+            }
+        }
+        asks.close()
+        std.tasks.Task.cancel(move maker)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move backs)
+    for p in a.panes { if p.session { Native.close(p.guest()) } }
+    // A copy cut short is taken away again, so no half file stays behind.
+    if !a.hauls.is_empty() {
+        Native.carry_stop()
+        let b = 0u64
+        let t = 0u64
+        for _ in 0..500u64 { if Native.carried(mut b, mut t) != 1 { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        if a.hauls[0].node == NOWHERE { record(mut a, if a.hauls[0].moving { .Moved } else { .Copied }, a.hauls[0].steps) }
+    }
+    save_past(mut a, turn)
+    // From the next start on, a tag missing in Finder was taken off there.
+    if std.os.target() is .MacOs { a.linked = true }
+    // Spotlight has its shortcut back while Vein is not there to answer it.
+    if a.quick.owes && bar.real && Native.quick(QUICK_SPOTLIGHT_ON, 0) == 1 { a.quick.owes = false }
+    bar.sh.close()
+    save_settings(a, mut turn)
+    Brain.fetch(0)
+    if turn.config != "" { let to = seen_file(turn); turn.deep.save(to, std.sys.Clock.now(), true) }
+    Native.web_end()
+    Native.den_end()
+    sh.close()
+    Native.one_end()
+    if a.renew.stage == .Ready {
+        let new = std.bytes.of_str(renew_file(turn, "new"))
+        let _ = Native.renew_put(new.view_of())
+        let _ = (try std.sys.Fs.remove(renew_file(turn, "new"))).ok()
+        if a.renew.again { Native.renew_open() }
+    }
+    0
+}
+
+/// Waits for input and runs what it asks for. False when the window should close.
+fn listen(mut sh: ui.Window, wait: u64, mut ev: buf<ui.engine.HostEvent>, mut w: ui.Scene<Msg>, mut a: App, text: ui.OutlineText) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost } {
+    forget(mut ev)
+    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
+    if a.quick.recording { return record_chord(mut sh, wait, mut into, mut w, mut a, text) }
+    sh.poll_inputs_with(wait, mut into, mut w, mut a, text, draw, on)
+}
+
+/// While the box about the bar's shortcut waits for one, keys are that shortcut and nothing else.
+fn record_chord(mut sh: ui.Window, wait: u64, mut ev: [ui.engine.HostEvent], mut w: ui.Scene<Msg>, mut a: App, text: ui.OutlineText) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost } {
+    let n = sh.poll_window(wait, mut ev, mut w, text)
+    for i in 0..n {
+        let e = ev[i]
+        if !(e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT) || !a.quick.recording { if !sh.route_event_with(e, mut w, mut a, draw, on) { return false }; continue }
+        w.invalidate()
+        if e.kind == ui.engine.EV_KEY && e.a == ui.engine.HOST_KEY_ESCAPE { a.quick.recording = false; continue }
+        let mac = std.os.target() is .MacOs
+        let c: Option<Chord> = if e.kind == ui.engine.EV_KEY { pressed_chord(e.a, e.b, e.mods, mac) } else { .None }
+        match c {
+            .Some(k) => { a.quick.note = bad_chord(k, mac); a.quick.recording = false; if a.quick.note == "" { bar_press(mut a, .Key(k.text(mac))) } }
+            .None => { a.quick.recording = false; a.quick.note = "That key does not work here. Hold ${if mac { "Cmd, Ctrl or Option" } else { "Ctrl or Alt" }} and press a letter, a number or Space." }
+        }
+    }
+    true
+}
+
+/// Types spoken words where the cursor is, or sends what a click would.
+fn tell_window(mut a: App, mut w: ui.Scene<Msg>, mut bar: Bar, what: Vec<Say>) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    for s in what {
+        match s {
+            .Type(t) => if a.voice.into is .Bar { bar.w.input_with(mut a, .Commit { text: t.clone(), composed: false }, draw_bar, on); bar.w.invalidate() } else { w.input_with(mut a, .Commit { text: t.clone(), composed: false }, draw, on) }
+            .Do(m) => ui.dispatch_with(mut w, mut a, m.clone(), draw, on)
+        }
+    }
+}
+
+fn unpacking(a: App) -> bool { for p in a.panes { if p.pack != 0 { return true } }; false }
+
+/// Something in a pane moves on without telling Vein. A page or a preview that is there wakes Vein itself when it has news.
+pub fn playing(a: App) -> bool {
+    for p in a.panes {
+        let rests = p.state == STATE_READY && (p.kind is .Web || p.kind is .Edit || p.kind is .Document)
+        if p.session && !rests { return true }
+    }
+    false
+}
+
+fn settle(a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    w.invalidate()
+    let kind = w.step_host_with(a, mut sh, draw)
+    if !(kind is .Idle) { let _ = sh.present_offscreen(mut w, kind, w.wants_frame()) }
+}
+
+fn hand(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, e: ui.Input) needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost } { w.input_with(mut a, e, draw, on); settle(a, mut w, mut sh) }
+
+/// Runs the steps of a `--do` script the way a person would trigger them.
+fn play(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, mut bar: Bar, mut turn: Turn, script: str) needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost, Native, WinHandle, Brain, AgentLine, Ear } {
+    settle(a, mut w, mut sh)
+    for raw in script.split(";") {
+        let step = raw.trim()
+        if step == "" { continue }
+        if step.starts_with("report ") { report(a, step[7..].clone()); continue }
+        // Tenths of a second, for what takes its own time: "wait 25".
+        if step.starts_with("wait ") {
+            for _ in 0..(step[5..].parse_u64() ?? 1) * 4 { std.sys.Clock.sleep(std.time.millis(25)); let _ = service(mut a, mut w, mut sh, mut bar, mut turn, true); settle(a, mut w, mut sh) }
+            continue
+        }
+        if step.starts_with("bar") { bar_step(mut a, mut bar, step); for _ in 0..12u64 { let _ = service(mut a, mut w, mut sh, mut bar, mut turn, true) }; if a.quick.open { bar.w.invalidate(); let k = bar.w.step_host_with(a, mut bar.sh, draw_bar); let _ = bar.sh.present_offscreen(mut bar.w, k, false) }; continue }
+        // A real pointer: "point 300 200" goes there, "press 300 200" clicks as well, "pull 300 200 380 200" drags.
+        if step.starts_with("point ") || step.starts_with("press ") || step.starts_with("pull ") {
+            let at: Vec<f32> = []
+            for n in step.split(" ") { if (try n.parse_u64()).ok() is .Some(x) { at.push(x.to_f32()) } }
+            if at.len() < 2 { continue }
+            let last = at.len() - 2
+            hand(mut a, mut w, mut sh, .Move { x: at[0], y: at[1] })
+            if !step.starts_with("point ") {
+                hand(mut a, mut w, mut sh, .Down { x: at[0], y: at[1] })
+                if last > 0 { for i in 1..5u64 { let k = i.to_f32() / 4.0; hand(mut a, mut w, mut sh, .Move { x: at[0] + (at[last] - at[0]) * k, y: at[1] + (at[last + 1] - at[1]) * k }) } }
+                hand(mut a, mut w, mut sh, .Up { x: at[last], y: at[last + 1] })
+            }
+            for _ in 0..6u64 { let _ = service(mut a, mut w, mut sh, mut bar, mut turn, true); settle(a, mut w, mut sh) }
+            continue
+        }
+        if step.starts_with("shot ") { settle(a, mut w, mut sh); let _ = sh.screenshot(step[5..].clone()); continue }
+        let msg = step_msg(a, step)
+        ui.dispatch_with(mut w, mut a, move msg, draw, on)
+        a.drag = Drag {}
+        for _ in 0..6u64 { let _ = service(mut a, mut w, mut sh, mut bar, mut turn, true); settle(a, mut w, mut sh) }
+    }
+}
+
+/// Steps for the quick search bar: `bar` opens or closes it, then `bartype words`, `bardown`, `barenter`, `barfolder`, `barclose`, `barglass 70`, `barshot file`.
+fn bar_step(mut a: App, mut bar: Bar, step: str) needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost } {
+    let cut = (try step.find(" ")).ok() ?? step.len()
+    let rest = step[cut..].trim()
+    let send: Option<Press> = match step[0..cut] {
+        "bar" => { a.quick.todo.push(if a.quick.open { .Hide } else { .Show }); .None }
+        "barshot" => {
+            bar.w.invalidate()
+            let kind = bar.w.step_host_with(a, mut bar.sh, draw_bar)
+            if !(kind is .Idle) { let _ = bar.sh.present_offscreen(mut bar.w, kind, bar.w.wants_frame()) }
+            let _ = bar.sh.screenshot(rest)
+            .None
+        }
+        "barglass" => { a.quick.ground = (rest.parse_u64() ?? 70).to_f32() / 100.0; .None }
+        "bartype" => .Some(.Ask(rest)), "bardown" => .Some(.Down), "barup" => .Some(.Up), "barclose" => .Some(.Close)
+        "barenter" => .Some(.Take { how: 0 }), "barfolder" => .Some(.Take { how: 1 }), "barkey" => .Some(.Key(rest)), "barstay" => .Some(.Stay)
+        _ => .None
+    }
+    if move send is .Some(p) { ui.dispatch_with(mut bar.w, mut a, .Quick(p), draw_bar, on) }
+}
+
+/// One step of a script as the message a click or key would send.
+/// Goes into the folder of that name in the picture of what fills a folder.
+fn room_step(a: App, name: str) -> Msg { for b in a.space.rows { if b.name == name && press_of(b) is .Some(p) { return .Room(p) } }; .DragOff }
+
+fn step_msg(a: App, step: str) -> Msg {
+    let cut = (try step.find(" ")).ok() ?? step.len()
+    let verb: str = step[0..cut].clone()
+    let rest = step[cut..].trim()
+    let id = a.focus()
+    match verb {
+        "open" => .Do(.Open), "beside" => .Do(.OpenSplit), "split" => .Do(.SplitRight), "below" => .Do(.SplitDown)
+        "grid" => .Do(.Grid), "back" => .Do(.Back), "forward" => .Do(.Forward), "up" => .Do(.Up), "tab" => .Do(.NewTab)
+        "hidden" => .Do(.Hidden), "trail" => .Do(.Trail), "next" => .Do(.NextPane), "rename" => .Do(.Rename), "delete" => .Do(.Delete)
+        "end" => .Do(.End), "all" => .Do(.SelectAll), "right" => .Do(.CursorRight), "copy" => .Do(.Copy), "paste" => .Do(.Paste)
+        "ok" => .Do(.Confirm), "cancel" => .Do(.Cancel), "find" => .Do(.Find), "filter" => .Do(.Filter), "pin" => .Do(.Pin), "talk" => .Do(.Talk), "talkhere" => .Do(.TalkHere), "searchweb" => .Do(.SearchWeb), "fetchear" => .Do(.FetchEar), "suggest" => .Do(.Suggest), "fetch" => .Do(.Fetch), "fetchweb" => .Do(.FetchWeb), "strip" => .Do(.Strip), "blur" => .Do(.Blur), "show" => .Do(.Uncover), "web" => .Do(.Web), "page" => .Do(.AsPage), "path" => .Do(.Path), "list" => .Do(.AsList), "both" => .Do(.AsBoth), "columns" => .Do(.AsCols), "info" => .Do(.Properties), "compress" => .Do(.Compress), "recents" => .Do(.Recents), "bin" => .Do(.Bin), "even" => .Do(.Even), "large" => .Do(.Wing), "swap" => .Do(.WingFlip), "front" => .Front(rest.parse_u64() ?? 0), "full" => .Do(.Full), "fill" => .Do(match rest { "4" => .Fill4, "8" => .Fill8, "16" => .Fill16, "32" => .Fill32, _ => .Fill64 }), "tabs" => .TopMenu { about: .Tabs, ix: rest.parse_u64() ?? 0, x: 120.0, y: TOP_H }, "gridmenu" => .TopMenu { about: .Grid, ix: 0, x: 900.0, y: TOP_H }, "tablist" => .TopMenu { about: .List, ix: 0, x: 400.0, y: TOP_H }, "picktab" => .PickTab { ix: rest.parse_u64() ?? 0, add: true, range: false }, "group" => .Do(.TabsGroup), "named" => .Draft(rest), "together" => .Do(.TabsJoin), "apart" => .Do(.TabsApart), "undo" => .Do(.Undo), "redo" => .Do(.Redo), "travel" => .Travel(rest.parse_u64() ?? 0), "duplicate" => .Do(.Duplicate), "stop" => .Do(.StopCopy), "allow" => if a.agent.asks.is_empty() { .DragOff } else { .AgentAnswer { id: a.agent.asks[0].id, yes: true } }, "deny" => if a.agent.asks.is_empty() { .DragOff } else { .AgentAnswer { id: a.agent.asks[0].id, yes: false } }, "agent" => .AgentPanel, "down" => .Do(.CursorDown), "move" => .ToggleMove, "tag" => .ToggleTag(rest), "play" => .Do(.PlayPause), "edit" => .Do(.Edit), "save" => .Do(.Save), "revert" => .Do(.Revert), "close" => .Do(.ClosePane)
+        "quickkey" => .Do(.QuickKey), "light" => .Do(.Light), "colors" => .Do(.Colors), "shared" => .Do(.Shared), "eject" => .Eject(rest), "sort" => .Order { pane: id, to: read_sorting(rest) }, "sortmenu" => .Do(.SortMenu), "sortall" => .OrderAll(id), "room" => .Do(.Room), "roomdisk" => .Do(.RoomDisk), "into" => room_step(a, rest), "way" => .Many(.Way(match rest { "add" => .Add, "number" => .Count, "capitals" => .Capitals, _ => .Replace })), "put" => .Many(.Put(rest)), "theme" => .Tint(.Theme(rest.parse_u64() ?? 0)), "slot" => .Tint(.Slot(rest.parse_u64() ?? 0)), "type" => .Draft(rest), "query" => .Query(rest), "go" => .Go { pane: 0, path: rest }
+        "menu" => .Context { pane: id, ix: a.panes[a.pane_ix(id) ?? 0].cursor, item: true, x: a.w * 0.4, y: 240.0 }
+        "pick" => {
+            let k = a.pane_ix(id) ?? 0
+            let ix = 0u64
+            for i in 0..a.panes[k].order.len() { if a.panes[k].entries[a.panes[k].order[i]].name == rest { ix = i } }
+            .Pick { pane: id, ix, add: false, range: false, twice: false, x: 0.0, y: 0.0 }
+        }
+        _ => .DragOff
+    }
+}
+
+/// Writes what is on screen to a file, for tests that cannot see.
+fn report(a: App, to: str) needs { std.sys.Fs } {
+    let out = ""
+    for p in a.panes { out.push("${p.id} ${p.kind.label()} state=${p.state} at=${p.at_ms} of=${p.len_ms} files=${p.order.len()} lines=${p.doc.lines.len()} error=${p.error} ${p.path()}\n") }
+    out.push("native=${a.native} note=${a.note}\nvoice=${a.voice.on} into=${a.voice.into} last=${a.voice.last} live=${a.voice.ear.live} ask=${a.ask} draft=${a.draft} query=${a.find.query} open=${a.find.open} root=${a.find.root}\n")
+    out.push("seeker=${a.brains.seeker} decider=${a.brains.decider} looked=${a.brains.looked}/${a.brains.of} fetch=${a.brains.fetch} ${a.brains.done}/${a.brains.total} want=${a.find.want} when=${a.find.when}\n")
+    if a.ask is .Suggest { out.push("advice ${a.advice.path} folder=${a.advice.folder} done=${a.advice.done} failed=${a.advice.failed} tags=${commas(a.advice.on.items())}\n") }
+    out.push("quick key=${a.quick.key} live=${a.quick.live} open=${a.quick.open} away=${a.quick.away} stay=${a.quick.stay} seen=${a.quick.seen} programs=${a.quick.programs.len()} pics=${a.quick.pics.len()} query=${a.quick.query} note=${a.quick.note}\n")
+    for c in a.quick.choices { out.push("choice ${(c.score * 100.0).to_i32()} ${c.what} ${c.name} | ${c.path}\n") }
+    for h in a.find.hits { out.push("hit ${(h.score * 100.0).to_i32()} ${h.path} | ${h.why}\n") }
+    let _ = (try std.sys.Fs.write(to, std.bytes.of_str(out))).ok()
+}
+
+/// Runs the next `--demo` step when its time comes. False when the script asks to quit.
+fn demo_step(mut a: App, mut bar: Bar, mut turn: Turn, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost } {
+    if turn.steps.is_empty() || now < turn.next_step { return true }
+    let step = ((try turn.steps.remove(0)).ok() ?? "").trim()
+    turn.next_step = now + 1000000000
+    if step == "quit" { return false }
+    if step.starts_with("wait ") { turn.next_step = now + (step[5..].parse_u64() ?? 1) * 1000000000; return true }
+    if step.starts_with("report ") {
+        report(a, step[7..].clone())
+        return true
+    }
+    if step.starts_with("bar") { bar_step(mut a, mut bar, step); return true }
+    let msg = step_msg(a, step)
+    let _ = on(mut a, move msg, ui.Cmds.new())
+    a.drag = Drag {}
+    true
+}
+
+/// Everything only the loop may do: system calls, pictures for the graphics card, scrolling and
+/// watching folders. True when there is more to do straight away.
+fn service(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, mut bar: Bar, mut turn: Turn, quiet: bool) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost, Native, WinHandle, Brain, AgentLine, Ear } {
+    let more = false
+    let changed = false
+    let now = std.sys.Clock.now()
+    let vp = w.vp()
+    if vp.w > 1.0 && (vp.w != a.w || vp.h != a.h) { a.w = vp.w; a.h = vp.h; changed = true }
+    let jobs = std.mem.replace(mut a.jobs, [])
+    for j in jobs {
+        match j {
+            .AgentAnswer { id, yes } => turn.agents.answered(mut a, id, yes)
+            .AgentOut => turn.agents.out(mut a)
+            .Talk { here } => talk(mut a, here, w.focused(), now)
+            .Obey { text } => { let out: Vec<Say> = []; obey(mut a, text, true, mut out); tell_window(mut a, mut w, mut bar, out) }
+            _ => do_job(mut a, mut sh, j)
+        }
+        changed = true
+    }
+    if haul_step(mut a) { walk(mut a); changed = true }
+    lead(mut a)
+    note_view(mut a)
+    for k in 0..a.panes.len() {
+        let id = a.panes[k].id
+        if a.panes[k].pixels is .Some(_) {
+            let pic = std.mem.replace(mut a.panes[k].pixels, .None)
+            if pic is .Some(img) { a.panes[k].picture = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()) }
+            changed = true
+        }
+        if a.panes[k].want_y is .Some(y) {
+            let sid = scroll_id(a, id)
+            let from = w.eph.scroll_at(sid, now).x
+            let _ = w.eph.scroll_by(sid, y - from, 1.0e9, now)
+            a.panes[k].want_y = .None
+            a.panes[k].nudge = 0.0
+            a.panes[k].y = y
+            changed = true
+            more = true
+        } else {
+            let y = w.scroll_of(scroll_id(a, id))
+            if a.panes[k].nudge != 0.0 {
+                let _ = w.eph.scroll_by(scroll_id(a, id), a.panes[k].nudge, 1.0e9, now)
+                y = ui.nonneg_f32(y + a.panes[k].nudge)
+                a.panes[k].y = y
+                a.panes[k].nudge = 0.0
+                changed = true
+                more = true
+            }
+            // Rows are drawn well past each edge, so only a real move needs a new list.
+            let gone = y - a.panes[k].y
+            if gone > 120.0 || gone < -120.0 || (gone != 0.0 && y == 0.0) { a.panes[k].y = y; changed = true }
+        }
+        for j in 0..a.panes[k].cols.len() {
+            if !a.panes[k].cols[j].fresh { continue }
+            // A column opens with the way down in sight.
+            let at = 0u64
+            for z in 0..a.panes[k].cols[j].rows.len() { if a.panes[k].cols[j].rows[z].name == a.panes[k].cols[j].on { at = z } }
+            let sid = col_id(id, a.panes[k].cols[j].dir)
+            let from = w.eph.scroll_at(sid, now).x
+            let _ = w.eph.scroll_by(sid, ui.nonneg_f32(at.to_f32() * ROW_H - 160.0) - from, 1.0e9, now)
+            a.panes[k].cols[j].fresh = false
+            changed = true
+            more = true
+        }
+        if a.panes[k].pack != 0 {
+            let bytes = 0u64
+            let files = 0u64
+            let st = Native.unpacked(a.panes[k].pack, mut bytes, mut files)
+            if st != 1 { unpacked(mut a, id, st); changed = true } else if bytes / 10000000 != a.panes[k].pack_size / 10000000 { a.panes[k].pack_size = bytes; changed = true }
+        }
+        if a.panes[k].session && a.panes[k].kind is .Web && read_web(mut a, k) { changed = true }
+        if a.panes[k].session {
+            let at = 0u64
+            let len = 0u64
+            let st = Native.state(a.panes[k].guest(), mut at, mut len)
+            if st != a.panes[k].state || at / 250 != a.panes[k].at_ms / 250 || len != a.panes[k].len_ms { changed = true }
+            a.panes[k].state = st
+            a.panes[k].at_ms = at
+            a.panes[k].len_ms = len
+        }
+    }
+    if a.ask is .Info {
+        if !a.facts.done {
+            let bytes = 0u64
+            let count = 0u64
+            a.facts.done = Native.weighed(mut bytes, mut count) == 1
+            if bytes != a.facts.size || a.facts.done { a.facts.size = bytes; a.facts.count = count; changed = true }
+        }
+    } else if !a.facts.done { Native.weigh([]); a.facts.done = true }
+    if room_turn(mut a, now) { changed = true }
+    if read_tags_of(mut a) { changed = true }
+    if bar_turn(mut a, mut bar, mut sh, mut turn, now) { more = true; changed = true }
+    if a.find.open && !a.quick.open {
+        if keep_searching(mut a, mut turn) { changed = true }
+        if a.find.busy { more = true }
+    }
+    let spoken: Vec<Say> = []
+    if voice_step(mut a, w.focused(), now, mut spoken) { changed = true }
+    if !spoken.is_empty() { tell_window(mut a, mut w, mut bar, spoken); changed = true }
+    if read_pages(mut a, mut w, mut turn) { changed = true }
+    if desks_turn(mut a) { changed = true }
+    if a.at_work() { more = true }
+    if renew_step(mut a, turn, now) { changed = true }
+    if read_outside(mut a, mut turn, now) { changed = true }
+    if turn.agents.turn(mut a, mut sh, turn.index) { changed = true }
+    if turn.deep.turn(mut a, turn.index) { changed = true }
+    if see_out(mut a) { changed = true }
+    if learn_openers(mut a) { changed = true; more = true }
+    if opener_picked(mut a) { changed = true }
+    if rest_models(mut a, now, mut more) { changed = true }
+    if next_thumb(mut a, mut sh, mut bar, mut turn, now, quiet) { changed = true; more = true }
+    // A disk that came or went shows at once, without a restart.
+    if now - turn.disks_at > 900000000 {
+        turn.disks_at = now
+        let disks = Native.disks()
+        if disks != turn.disks { turn.disks = disks; if take_places(mut a) { changed = true } }
+    }
+    if !quiet && now - turn.looked > 900000000 {
+        turn.looked = now
+        if folders_changed(a, mut turn) { refresh_folders(mut a); changed = true }
+        if files_changed(mut a, mut turn) { changed = true }
+        if follow_desktop(mut a, mut turn) { changed = true }
+        save_settings(a, mut turn)
+        save_past(mut a, turn)
+        if turn.config != "" { let to = seen_file(turn); turn.deep.save(to, now, false) }
+    }
+    if changed { w.invalidate() }
+    more || changed
+}
+
+/// On a Mac the tags in Finder are the tags here.
+fn read_tags_of(mut a: App) -> bool needs { Native } {
+    if !(std.os.target() is .MacOs) { return false }
+    let changed = false
+    for k in 0..a.panes.len() {
+        if a.panes[k].tagged || !(a.panes[k].kind is .Folder) { continue }
+        a.panes[k].tagged = true
+        let raw: buf<u8> = std.buf.filled<u8>(4096, 0)
+        for i in 0..a.panes[k].entries.len() {
+            if i >= 3000 { break }
+            let path = join(a.panes[k].path(), a.panes[k].entries[i].name)
+            let b = std.bytes.of_str(path)
+            let n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 4096); Native.tags_get(b.view_of(), mut room) }
+            let old = a.tags.get(path) ?? []
+            let new: Vec<str> = if n == 0 { [] } else { std.text.from_utf8_lossy(std.buf.slice(raw, 0, n)).split("\n") }
+            if new == old { continue }
+            if new.is_empty() {
+                // Taken off in Finder, or set in Vein before it knew of Finder's: a disk that can keep tags settles it.
+                if a.linked { let _ = a.tags.remove(path) }
+                else { let t = std.bytes.of_str(lines_of(old)); let _ = Native.tags_put(b.view_of(), t.view_of()) }
+            } else { let _ = a.tags.insert(path, new) }
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Asks the system again which places and disks there are. True when that changed.
+fn take_places(mut a: App) -> bool needs { std.sys.Fs, Native } {
+    let raw: buf<u8> = std.buf.filled<u8>(16384, 0)
+    let n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 16384); Native.places(mut room) }
+    let now: Vec<Place> = []
+    for p in read_places(std.text.from_utf8_lossy(std.buf.slice(raw, 0, n))) {
+        if p.kind != "config" && (p.kind == "trash" || p.path.starts_with("shell:") || taken(p.path)) { now.push(p.clone()) }
+    }
+    // No answer at all is not news that everything is gone.
+    if now.is_empty() || now == a.places { return false }
+    a.places = now
+    a.shares = false
+    if std.os.target() is .MacOs { for p in a.places { if p.name == "iCloud Drive" { a.shares = true } } }
+    true
+}
+
+/// Says how ejecting a disk went.
+fn see_out(mut a: App) -> bool needs { std.sys.Fs, std.sys.Clock, Native, Arrivals } {
+    if a.leaving == "" { return false }
+    let st = Native.ejected()
+    if st == 1 { return false }
+    let path = a.leaving.clone()
+    let name = place_name(a, path)
+    a.leaving = ""
+    if st == 2 {
+        disk_left(mut a, path)
+        let _ = take_places(mut a)
+        a.note = "$name is ejected. You can take it out now."
+    } else { a.note = "$name is still in use. Close what is open on it, then try again." }
+    true
+}
+
+/// What was opened lately: in Vein first, then in every other program.
+fn show_recents(mut a: App) -> bool needs { std.sys.Fs, Native } {
+    if !a.find.asked { return false }
+    if a.find.shared { return show_shared(mut a) }
+    let out = late_hits(a, mut a.find.asked, 60)
+    let changed = out.len() != a.find.hits.len() || !a.find.asked
+    a.find.hits = out
+    changed
+}
+
+/// What you share through iCloud, and what others share with you there.
+fn show_shared(mut a: App) -> bool needs { std.sys.Fs, Native } {
+    let raw: buf<u8> = std.buf.filled<u8>(131072, 0)
+    let len = 0u64
+    let st = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 131072); Native.shared(mut room, mut len) }
+    if st == 1 { return false }
+    a.find.asked = false
+    a.find.barred = st == 2
+    for p in std.text.from_utf8_lossy(std.buf.slice(raw, 0, len)).split("\n") {
+        let .Some(s) = (try std.sys.Fs.stat(p)).ok() else { continue }
+        let folder = s.kind is .Dir && !is_bundle(leaf_of(p))
+        a.find.hits.push(Hit { path: p.clone(), kind: kind_of(leaf_of(p), folder) })
+    }
+    true
+}
+
+/// `asked` says whether the system is still looking.
+fn late_hits(a: App, mut asked: bool, most: u64) -> Vec<Hit> needs { std.sys.Fs, Native } {
+    let raw: buf<u8> = std.buf.filled<u8>(131072, 0)
+    let len = 0u64
+    let st = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 131072); Native.recents(mut room, mut len) }
+    let paths = a.past.files()
+    for p in std.text.from_utf8_lossy(std.buf.slice(raw, 0, len)).split("\n") { if p != "" { paths.push(p.clone()) } }
+    let had: Set<str> = Set.new()
+    let out: Vec<Hit> = []
+    for p in paths {
+        if out.len() >= most { break }
+        if !had.insert(p.clone()) || !((try std.sys.Fs.stat(p)).ok() is .Some(s) && (s.kind is .File || is_bundle(leaf_of(p)))) { continue }
+        out.push(Hit { path: p.clone(), kind: kind_of(leaf_of(p), false) })
+    }
+    asked = st == 1
+    out
+}
+
+/// The word table is read at the first search.
+fn ready_meaning(mut turn: Turn) needs { std.sys.Fs } {
+    if turn.asked_meaning { return }
+    turn.asked_meaning = true
+    let b = (try read_head(turn.me, 134217728)).ok() ?? []
+    turn.meaning = read_meaning(b.view_of())
+    if turn.meaning.ready() { return }
+    // A Mac app keeps the table beside the program: Vein.app/Contents/Resources.
+    let beside = (try read_head(join(join(parent_of(parent_of(turn.me)), "Resources"), "meaning.vec"), 134217728)).ok() ?? []
+    turn.meaning = read_meaning(beside.view_of())
+}
+
+/// Reads a little more of the folder being searched, then answers with what is known so far.
+fn keep_searching(mut a: App, mut turn: Turn) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    ready_meaning(mut turn)
+    a.find.meaning = turn.meaning.ready()
+    if a.find.recent { return show_recents(mut a) }
+    if a.find.root == "" { return false }
+    use_index(mut turn, a.find.root)
+    if a.find.opening && a.find.stale { if turn.index.root == turn.home && a.find.root != turn.home { turn.spare = std.mem.replace(mut turn.index, Index {}) }; turn.index = Index.of(a.find.root); turn.index_at = std.sys.Clock.now(); a.find.stale = false }
+    a.find.opening = false
+    let from = std.sys.Clock.now()
+    while !turn.index.done() && std.sys.Clock.now() - from < 8000000 { turn.index.step(turn.meaning) }
+    let was_busy = a.find.busy
+    a.find.busy = !turn.index.done()
+    a.find.seen = turn.index.items.len()
+    let now = std.sys.Clock.now()
+    if a.find.dirty || (was_busy && (!a.find.busy || now - turn.searched > 400000000)) {
+        a.find.said = ""
+        if landing_of(a.find.query, turn.home) is .Some(l) {
+            a.find.hits = l.hits.clone()
+            a.find.said = l.said.clone()
+            a.find.at = 0
+            a.find.dirty = false
+            turn.searched = now
+            return true
+        }
+        a.find.hits = turn.index.search(turn.meaning, a.find.query, a.find.root, 60, turn.deep.scores(a.find.query.trim(), turn.index.items.len()), a.tags)
+        a.find.hits = prefer(a.find.hits, a.find.want, a.find.when, std.sys.Clock.wall().ns)
+        if a.find.at >= a.find.hits.len() { a.find.at = 0 }
+        a.find.dirty = false
+        turn.searched = now
+        return true
+    }
+    was_busy != a.find.busy
+}
+
+fn do_job(mut a: App, mut sh: ui.Window, j: Job) needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost, Native, Brain, Ear } {
+    match j {
+        .OpenSession { pane, kind, path } => { let b = std.bytes.of_str(path); let _ = Native.open(pane, kind, b.view_of()) }
+        .CloseSession { pane } => Native.close(pane)
+        .Command { pane, what, value } => Native.command(pane, what, value)
+        .DropPicture { image } => { let _ = sh.release_image(image) }
+        .Trash { pane, paths } => {
+            // A program or preview still holding the file would stop it from moving.
+            if a.pane_ix(pane) is .Some(k) && a.panes[k].session { Native.close(a.panes[k].guest()) }
+            let bad = 0u64
+            let steps: Vec<Step> = []
+            a.doomed = []
+            for p in paths { let bin = throw(p); if bin == NO_BIN { a.doomed.push(p.clone()) } else if bin == "" { bad += 1 } else { steps.push(Step { from: p.clone(), to: "", bin }) } }
+            a.note = if bad == 0 { "Moved ${count_text(paths.len() - a.doomed.len())} to the trash." } else { "${count_text(bad)} could not be moved to the trash." }
+            if a.pane_ix(pane) is .Some(k) && !(a.panes[k].kind is .Folder) { let up = parent_of(a.panes[k].path()); go(mut a, pane, up) }
+            refresh_folders(mut a)
+            record(mut a, .Trashed, steps)
+            if !a.doomed.is_empty() { a.ask = .Erase; a.note = "" }
+        }
+        .Erase { paths } => {
+            let bad = 0u64
+            for p in paths { if (try std.sys.Fs.remove_tree(p)) is .Err(_) || taken(p) { bad += 1 } }
+            a.note = if bad == 0 { "Deleted ${count_text(paths.len())}." } else { "${count_text(bad)} could not be deleted." }
+            for id in pane_ids(a) { if a.pane_ix(id) is .Some(k) && !(a.panes[k].kind is .Folder) && !is_web(a.panes[k].path()) && !taken(a.panes[k].path()) { let up = parent_of(a.panes[k].path()); go(mut a, id, up) } }
+            refresh_folders(mut a)
+        }
+        .System { path } => { let b = std.bytes.of_str(path); if Native.open_with_system(b.view_of()) != 1 { a.note = "Nothing on this computer opens that file." } }
+        .OpenIn { paths, app, keep } => open_in(mut a, paths, app, keep)
+        .OpenOther { path } => { let b = std.bytes.of_str(path); Native.opener_ask(b.view_of()) }
+        .Start { pane, path, outside } => {
+            let b = std.bytes.of_str(path)
+            // What comes out of an archive from the internet came from the internet too.
+            let whence = std.bytes.of_str(a.source(path))
+            let w = worry(path, Native.from_web(b.view_of()) == 1 || Native.from_web(whence.view_of()) == 1)
+            w.pane = pane
+            w.outside = outside
+            a.start = w
+            if a.start.why.is_empty() || a.allowed.contains(stamp_of(a.start.path)) { start_now(mut a) } else { a.ask = .Start; a.note = "" }
+        }
+        .Unpack { pane, path } => {
+            let .Some(k) = a.pane_ix(pane) else { return }
+            if !(a.panes[k].kind is .Archive) || a.panes[k].path() != path || a.panes[k].pack != 0 { return }
+            let n = a.next
+            a.next += 1
+            let up = join(a.den, "$n")
+            let dir = join(up, leaf_of(path))
+            if a.den != "" && (try std.sys.Fs.make_dir_all(up)).ok() is .Some(_) {
+                let from = std.bytes.of_str(path)
+                let to = std.bytes.of_str(dir)
+                a.panes[k].pack = Native.unpack(from.view_of(), to.view_of())
+                a.panes[k].pack_dir = dir
+            }
+            if a.panes[k].pack == 0 { a.panes[k].error = "Vein could not make room to open this archive." }
+        }
+        .RenewNow => { a.renew.again = a.renew.stage == .Ready }
+        .StopUnpack { which } => Native.unpack_stop(which)
+        .TakeBack { step, forward } => { take_back(mut a, step, forward); walk(mut a) }
+        .Reveal { path } => { let b = std.bytes.of_str(path); let _ = Native.reveal(b.view_of()) }
+        .Properties { path } => { let b = std.bytes.of_str(path); let _ = Native.properties(b.view_of()) }
+        .ClipPut { paths, cut } => { let b = std.bytes.of_str(lines_of(paths)); let _ = Native.clip_put(b.view_of(), if cut { 1 } else { 0 }) }
+        .Paste { pane } => {
+            let raw: buf<u8> = std.buf.filled<u8>(262144, 0)
+            let cut: u32 = 0
+            let n = {
+                let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 262144)
+                Native.clip_get(mut room, mut cut)
+            }
+            if n == 0 { a.note = "There are no files to paste."; return }
+            let list: Vec<str> = std.text.from_utf8_lossy(std.buf.slice(raw, 0, n)).split("\n")
+            if a.pane_ix(pane) is .Some(k) { let dir = folder_of(a.panes[k]); bring(mut a, list, dir, cut == 1) }
+            if cut == 1 { let _ = Native.clip_put([], 0) }
+        }
+        .AgentAnswer { .. } | .AgentOut | .Talk { .. } | .Obey { .. } => {}
+        .Hush => hush(mut a)
+        .FetchEar { go } => { Ear.fetch(if go { 1 } else { 0 }); a.voice.fetch = if go { FETCH_RUNNING } else { 0 } }
+        .WebGo { pane, url } => { let b = std.bytes.of_str(url); Native.web_go(pane, b.view_of()) }
+        .FetchWeb { go } => Native.web_fetch(if go { 1 } else { 0 })
+        .Fetch { go } => Brain.fetch(if go { 1 } else { 0 })
+        .GiveWeb { pane, paths } => { let b = std.bytes.of_str(lines_of(paths)); Native.web_give(if a.pane_ix(pane) is .Some(k) { a.panes[k].guest() } else { pane }, b.view_of()) }
+        .GiveWindow { paths } => {
+            let b = std.bytes.of_str(lines_of(paths))
+            if Native.ask_fill(b.view_of()) == 1 { a.give.filled = true } else { a.note = "${a.give.who} did not take it. Copy the path instead." }
+        }
+        .DragOut { paths } => { let b = std.bytes.of_str(lines_of(paths)); let _ = Native.drag_out(b.view_of()) }
+        .AirDrop { paths } => { let b = std.bytes.of_str(lines_of(paths)); if Native.airdrop(b.view_of()) != 1 { a.note = "AirDrop is not available for this." } }
+        .Info { path } => {
+            let raw: buf<u8> = std.buf.filled<u8>(16384, 0)
+            let b = std.bytes.of_str(path)
+            let n = { let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 16384); Native.info(b.view_of(), mut room) }
+            let f = Facts { path: path.clone() }
+            for l in std.text.from_utf8_lossy(std.buf.slice(raw, 0, n)).split("\n") {
+                if (try l.find("|")).ok() is .Some(i) { f.rows.push((l[0..i].clone(), l[i + 1..].clone())) }
+            }
+            if (try std.sys.Fs.stat(path)).ok() is .Some(s) { f.folder = s.kind is .Dir; f.size = s.len }
+            if f.folder { f.size = 0; f.done = false; Native.weigh(b.view_of()) }
+            a.facts = f
+            a.ask = .Info
+            a.note = ""
+        }
+        .Tag { path } => {
+            let b = std.bytes.of_str(path)
+            let t = std.bytes.of_str(lines_of(a.tags.get(path) ?? []))
+            let _ = Native.tags_put(b.view_of(), t.view_of())
+            a.find.dirty = true
+        }
+        .Recents => Native.recents_ask()
+        .Shared => Native.shared_ask()
+        .Eject { path } => { let b = std.bytes.of_str(path); Native.eject(b.view_of()) }
+        .Room { path, disk } => open_room(mut a, if disk { disk_of(path) } else { path })
+        .Folders { on } => { a.folders = Native.folders(if on { 1 } else { 2 }) == 1; a.note = if a.folders == on { if on { "Windows opens folders in Vein now." } else { "Windows opens folders in Explorer again." } } else { "Windows did not allow that change." } }
+        .CopyOpen { files, text } => {
+            let f = std.bytes.of_str(lines_of(files))
+            let t = std.bytes.of_str(text)
+            if files.is_empty() || Native.clip_open(f.view_of(), t.view_of()) != 1 { let _ = sh.clipboard_write(text) }
+        }
+        .CopyText { text } => { let _ = sh.clipboard_write(text) }
+    }
+}
+
+/// Learns where a web pane went. True when something changed.
+fn read_web(mut a: App, k: u64) -> bool needs { Native } {
+    let raw: buf<u8> = std.buf.filled<u8>(20480, 0)
+    let n = {
+        let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 20480)
+        Native.web_info(a.panes[k].id, mut room)
+    }
+    let parts: Vec<str> = std.text.from_utf8_lossy(std.buf.slice(raw, 0, n)).split("\n")
+    if parts.len() < 4 { return false }
+    let changed = false
+    let was = a.panes[k].path()
+    a.panes[k].web_back = parts[2].starts_with("1")
+    a.panes[k].web_forward = parts[2].ends_with("1")
+    if parts[3] != a.panes[k].error { a.panes[k].error = parts[3].clone(); changed = true }
+    if parts[1] != a.panes[k].web_title { a.panes[k].web_title = parts[1].clone(); changed = true }
+    if parts[0] != "" && parts[0] != a.panes[k].web_url {
+        let seen = !a.covers(a.panes[k].path())
+        a.panes[k].web_url = parts[0].clone()
+        a.panes[k].hist.follow(parts[0])
+        if seen { let _ = a.shown.insert(parts[0].clone()) }
+        changed = true
+    }
+    // A page that led on by itself is not a step of its own.
+    if a.panes[k].path() != was { still(mut a) }
+    changed
+}
+
+/// Files let go over Vein, and other programs' Open and Save windows.
+fn read_outside(mut a: App, mut turn: Turn, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    if !a.native { return false }
+    let changed = false
+    let raw: buf<u8> = std.buf.filled<u8>(262144, 0)
+    let len = 0u64
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let how = {
+        let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 262144)
+        Native.drop_take(mut room, mut len, mut x, mut y)
+    }
+    if how == 3 { if a.quick.away { a.quick.todo.push(.Front) }; open_handed(mut a, std.text.from_utf8_lossy(std.buf.slice(raw, 0, len)).split("\n")); changed = true }
+    else if how > 0 { dropped(mut a, std.text.from_utf8_lossy(std.buf.slice(raw, 0, len)).split("\n"), x, y, how == 2); changed = true }
+    if a.give.on { check_give(mut a); if !a.give.on { changed = true } }
+    if now - turn.asked_outside < 400000000 { return changed }
+    turn.asked_outside = now
+    let kind = if !a.helper { 0 } else {
+        let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 4096)
+        Native.ask_find(turn.window, mut room, mut len)
+    }
+    let seen = if kind > 0 { std.text.from_utf8_lossy(std.buf.slice(raw, 0, len)) } else { "" }
+    if seen == turn.outside { return changed }
+    turn.outside = seen.clone()
+    if a.give.on && a.give.web == 0 { end_give(mut a) }
+    if kind > 0 && !a.give.on {
+        let who = if (try seen.find("|")).ok() is .Some(i) { seen[i + 1..].clone() } else { "" }
+        begin_give(mut a, Give { want: if kind == 3 { .Folder } else if kind == 2 { .Save } else { .Files }, who: if who == "" { "that program" } else { who } })
+        Native.ask_beside()
+    }
+    true
+}
+
+/// What web pages asked for, and how Chromium's download is going.
+fn read_pages(mut a: App, mut w: ui.Scene<Msg>, mut turn: Turn) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    let changed = false
+    if !a.bench.desks.is_empty() { turn.pages = "yes" }
+    if turn.pages.is_empty() { for p in a.panes { if p.kind is .Web | .Edit && p.session { turn.pages = "yes" } } }
+    if turn.pages.is_empty() { return false }
+    let raw: buf<u8> = std.buf.filled<u8>(1048576, 0)
+    for _ in 0..32u64 {
+        let len = 0u64
+        let got = {
+            let room: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 1048576)
+            Native.web_next(mut room, mut len)
+        }
+        if got == 0 { break }
+        let key = web_said(mut a, std.text.from_utf8_lossy(std.buf.slice(raw, 0, len)))
+        if move key is .Some(m) { ui.dispatch_with(mut w, mut a, move m, draw, on) }
+        changed = true
+    }
+    let waiting = a.web_fetch == FETCH_RUNNING
+    for p in a.panes { if p.waits_for_engine() { waiting = true } }
+    if waiting {
+        let done = 0u64
+        let total = 0u64
+        let st = Native.web_fetch_state(mut done, mut total)
+        if st != a.web_fetch || done / 1000000 != a.web_done / 1000000 || total != a.web_total { changed = true }
+        let arrived = st == FETCH_DONE && a.web_fetch != FETCH_DONE
+        a.web_fetch = st
+        a.web_done = done
+        a.web_total = total
+        if arrived { web_arrived(mut a) }
+    }
+    changed
+}
+
+const SMALL: u32 = 176
+const BIG: u32 = 512
+/// Icons in lists. Twice the size they have there, for sharp screens.
+const ICON: u32 = 44
+
+/// Uploads finished small pictures and asks for the ones now on screen.
+fn next_thumb(mut a: App, mut sh: ui.Window, mut bar: Bar, mut turn: Turn, now: u64, quiet: bool) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost, Native } {
+    let changed = false
+    let raw: buf<u8> = std.buf.filled<u8>(BIG.to_u64() * BIG.to_u64() * 4, 0)
+    let name: buf<u8> = std.buf.filled<u8>(4096, 0)
+    for _ in 0..4u64 {
+        let n = 0u64
+        let side = 0u32
+        let got = {
+            let to: [u8] = std.buf.slice_mut<u8>(mut name, 0, 4096)
+            let px: [u8] = std.buf.slice_mut<u8>(mut raw, 0, BIG.to_u64() * BIG.to_u64() * 4)
+            Native.small_take(mut to, mut n, mut side, mut px)
+        }
+        if got == 0 { break }
+        let path = std.text.from_utf8_lossy(std.buf.slice(name, 0, n))
+        if got == 2 { let pic = std.buf.slice(raw, 0, side.to_u64() * side.to_u64() * 4).to_vec(); lay_small(mut a, mut sh, mut bar, mut turn, path, side, move pic) }
+        else if kind_of(leaf_of(path), false) is .Model | .Image { a.trips.push(Trip { path, side }) }
+        else { lay_small(mut a, mut sh, mut bar, mut turn, path, side, []) }
+        changed = true
+    }
+    if quiet { while next_trip(mut a) is .Some(e) { turn.fetched.push(run_trip(move e)) } }
+    let back = turn.fetched
+    turn.fetched = []
+    for f in move back {
+        changed = true
+        if f.trip.desk != 0 { land_desk(mut a, move f) } else if f.trip.pane != 0 { land_model(mut a, move f) } else { lay_small(mut a, mut sh, mut bar, mut turn, f.trip.path.clone(), f.trip.side, move f.pic) }
+    }
+    if lead_panels(mut a, now, mut changed) { changed = true }
+    for placed in a.layout().panes {
+        let .Some(k) = a.pane_ix(placed.pane) else { continue }
+        let strip = a.panes[k].strip_w(placed.rect) > 0.0
+        if !(a.panes[k].kind is .Folder) || !(a.panes[k].grid || strip) { continue }
+        if strip && fill_big(mut a, k, mut sh, now) { changed = true }
+        let p = a.panes[k]
+        let (first, last) = if strip { strip_rows(p, placed.rect) } else {
+            let across = p.columns(placed.rect)
+            ((p.y / TILE_H).to_u64() * across, (((p.y + p.view_h(placed.rect)) / TILE_H).to_u64() + 1) * across)
+        }
+        for i in first..last {
+            if i >= p.order.len() || turn.asked.len() > 40 { break }
+            let e = p.entries[p.order[i]]
+            ask_small(a, join(p.path(), e.name), e, mut turn)
+        }
+    }
+    ask_icons(a, mut turn)
+    if a.wing_on() { for t in a.layout().cards { if a.pane_ix(t.pane) is .Some(k) && !(a.panes[k].kind is .Web | .Folder) && turn.asked.len() <= 40 { ask_small(a, a.panes[k].path(), a.panes[k].entry(), mut turn) } } }
+    changed
+}
+
+/// Puts a finished small picture where it was asked for.
+fn lay_small(mut a: App, mut sh: ui.Window, mut bar: Bar, mut turn: Turn, path: str, side: u32, move pic: Vec<u8>) needs { ui.WindowHost } {
+    // Some programs put an empty white picture in the documents they write. The words say more.
+    if is_office(ext_of(leaf_of(path))) && all_white(pic) { pic = [] }
+    if side == BIG {
+        for k in 0..a.panes.len() {
+            if a.panes[k].big_path != path || !a.panes[k].big.is_none() { continue }
+            a.panes[k].big = put_small(pic, side, a.covers(path), mut sh)
+        }
+        return
+    }
+    let order = "$side|$path"
+    let key = (try turn.asked.get(order)).ok() ?? ""
+    let _ = turn.asked.remove(order)
+    if key == "" || bar_picture(mut a, mut bar, key, pic, side) || a.thumbs.contains(key) { return }
+    a.thumb_order.push(key.clone())
+    let icon = key.ends_with("|i") || key.ends_with("|I")
+    let _ = a.thumbs.insert(key, put_small(pic, side, a.covers(path) && !icon, mut sh))
+    if a.thumb_order.len() > 1200 {
+        let old = (try a.thumb_order.remove(0)).ok() ?? ""
+        if a.thumbs.get_view(old) is .Some(t) && !t.is_none() { let _ = sh.release_image(t) }
+        let _ = a.thumbs.remove(old)
+    }
+}
+
+fn ask_small(a: App, path: str, e: Entry, mut turn: Turn) needs { Native } {
+    if e.folder { ask_icon(a, path, e, true, mut turn); return }
+    if !e.kind.has_thumb() || e.size == 0 { return }
+    ask_picture(a, path, thumb_key(path, e), SMALL, if e.kind is .App { 1 } else if e.kind is .Model { 2 } else { 0 }, mut turn)
+}
+
+/// The system's own icon of a program, or of a folder that has one.
+fn ask_icon(a: App, path: str, e: Entry, large: bool, mut turn: Turn) needs { Native } {
+    if e.iconic() && turn.asked.len() <= 80 { ask_picture(a, path, icon_key(path, e, large), if large { SMALL } else { ICON }, if e.folder { 3 } else { 1 }, mut turn) }
+}
+
+fn ask_picture(a: App, path: str, move key: str, side: u32, how: u32, mut turn: Turn) needs { Native } {
+    let order = "$side|$path"
+    if a.thumbs.contains(key) || turn.asked.contains(order) { return }
+    let b = std.bytes.of_str(path)
+    if Native.is_away(b.view_of()) == 1 { return }
+    Native.small_ask(b.view_of(), side, how)
+    let _ = turn.asked.insert(order, move key)
+}
+
+/// Icons for everything listed on screen now.
+fn ask_icons(a: App, mut turn: Turn) needs { Native } {
+    for placed in a.layout().panes {
+        let .Some(k) = a.pane_ix(placed.pane) else { continue }
+        let p = a.panes[k]
+        if p.kind is .App && !p.session { ask_icon(a, p.path(), pane_entry(p), true, mut turn); continue }
+        if !(p.kind is .Folder | .Web) && a.usual(p.path()) is .Some(o) { ask_icon(a, o.icon, o.entry(), false, mut turn) }
+        if a.menu.open && a.menu.about is .Openers && a.menu.pane == p.id { for s in for_openers(p) { if a.openers.get_view(opener_key(s)) is .Some(list) { for o in list { ask_icon(a, o.icon, o.entry(), false, mut turn) } }; break } }
+        if !(p.kind is .Folder) || p.grid { continue }
+        let first = (p.y / ROW_H).to_u64()
+        for i in first..first + (p.view_h(placed.rect) / ROW_H).to_u64() + 2 {
+            if i < p.order.len() { let e = p.entries[p.order[i]]; ask_icon(a, join(p.path(), e.name), e, false, mut turn) }
+        }
+        for col in p.cols { for i in 0..col.rows.len() { if i < 150 { ask_icon(a, join(col.dir, col.rows[i].name), col.rows[i].entry(), false, mut turn) } } }
+        for i in 0..p.big_rows.len() { if i < 200 { ask_icon(a, join(p.big_path, p.big_rows[i].name), p.big_rows[i], false, mut turn) } }
+    }
+    if a.find.open { for i in 0..a.find.hits.len() { if i < 40 { ask_icon(a, a.find.hits[i].path, hit_entry(a.find.hits[i]), false, mut turn) } } }
+}
+
+/// Lets every folder show what is picked in it in the panel beside it.
+fn lead_panels(mut a: App, now: u64, mut busy: bool) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, Native } {
+    tidy_panels(mut a)
+    let did = false
+    for id in pane_ids(a) {
+        let .Some(k) = a.pane_ix(id) else { continue }
+        let path = panel_due(mut a, k, now, mut busy)
+        if path == "" { continue }
+        // Looking at a file that is only in the cloud would download it.
+        if Native.is_away(std.bytes.of_str(path).view_of()) == 1 { a.panes[k].sent = path; continue }
+        let _ = show_panel(mut a, k, path)
+        lead(mut a)
+        still(mut a) // looking is not a step to undo
+        did = true
+    }
+    did
+}
+
+/// Starts the larger preview when another file was picked.
+fn fill_big(mut a: App, k: u64, mut sh: ui.Window, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals, ui.WindowHost, Native } {
+    let ix = a.panes[k].big_ix()
+    let path = if ix is .Some(i) { a.panes[k].path_at(i) } else { "" }
+    let old = a.panes[k].big_path.clone()
+    if path == old { return false }
+    if path != a.panes[k].big_next {
+        a.panes[k].big_next = path.clone()
+        a.panes[k].big_due = if old == "" || parent_of(old) != a.panes[k].path() { now } else { now + 90000000 }
+    }
+    if now < a.panes[k].big_due { return true }
+    let kind: Kind = if ix is .Some(i) { a.panes[k].entries[a.panes[k].order[i]].kind } else { .Folder }
+    if !a.panes[k].big.is_none() { let _ = sh.release_image(a.panes[k].big) }
+    a.panes[k].big = ui.ImageId.none()
+    a.panes[k].big_text = []
+    a.panes[k].big_rows = []
+    a.panes[k].big_note = ""
+    a.panes[k].big_path = path.clone()
+    if path == "" { return true }
+    let b = std.bytes.of_str(path)
+    if Native.is_away(b.view_of()) == 1 { return true }
+    if kind is .Folder {
+        let all = (try list_folder(path)).ok() ?? []
+        let order = arrange(all, a.panes[k].sorting(), a.hidden, "")
+        a.panes[k].big_note = if order.len() == 1 { "1 item" } else { "${order.len()} items" }
+        for i in order { if a.panes[k].big_rows.len() < 300 { a.panes[k].big_rows.push(all[i].clone()) } else { break } }
+        return true
+    }
+    if kind.has_thumb() { Native.small_ask(b.view_of(), BIG, if kind is .App { 1 } else if kind is .Model { 2 } else { 0 }) }
+    if is_office(ext_of(leaf_of(path))) && !a.covers(path) {
+        for line in cut_text(office_text(path), 6000).split("\n") { if a.panes[k].big_text.len() < 24 && line.trim() != "" { a.panes[k].big_text.push(cut_text(line.trim(), 120)) } }
+    }
+    else if (kind is .Text | .Markdown | .Table) && !a.covers(path) {
+        let head = (try read_head(path, 3000)).ok() ?? []
+        if !looks_binary(head.view_of()) {
+            for line in decode_text(head.view_of()).split("\n") { if a.panes[k].big_text.len() < 16 { a.panes[k].big_text.push(cut_text(line.replace("\t", "  ").trim_end(), 90)) } }
+        }
+    }
+    true
+}
+
+/// For pictures Windows has no reader for: Vein's own, or nothing.
+fn decode_small(path: str, side: u32) -> Vec<u8> needs { std.sys.Fs } {
+    let ext = ext_of(leaf_of(path))
+    if kind_of(leaf_of(path), false) is .Model {
+        if side <= 200 && ext == "blend" && blend_shot(path) is .Some(p) { return squared(move p, side) }
+        if ((try std.sys.Fs.stat(path)).ok() is .Some(i)) && i.len > MOST_BOOK { return [] }
+        let all = (try read_head(path, MOST_BOOK)).ok() ?? []
+        if read_model(all.view_of(), ext, parent_of(path)) is .Some(m) { return draw_model(m, Pose {}, side.to_u64()).pixels.clone() }
+        return if ext == "blend" && blend_shot(path) is .Some(p) { squared(move p, side) } else { [] }
+    }
+    if !(kind_of(leaf_of(path), false) is .Image) { return [] }
+    let bytes = (try read_head(path, if is_raw(ext) { 134217728 } else { 41943040 })).ok() ?? []
+    match open_picture(bytes.view_of(), ext, side) {
+        .None => []
+        .Some(shot) => {
+            squared(move shot.pic, side)
+        }
+    }
+}
+
+/// Looks at every 16th dot, which is enough for a page with anything on it.
+pub fn all_white(pic: Vec<u8>) -> bool {
+    let i = 0u64
+    while i + 3 < pic.len() {
+        if pic[i + 3] > 8 && (pic[i] < 250 || pic[i + 1] < 250 || pic[i + 2] < 250) { return false }
+        i += 64
+    }
+    true
+}
+
+fn put_small(pic: Vec<u8>, side: u32, cover: bool, mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
+    if pic.is_empty() { return ui.ImageId.none() }
+    if !cover { return sh.upload_image(pic.view_of(), side.to_u64(), side.to_u64()) }
+    let hid = smear(image.Image { w: side, h: side, pixels: pic.clone() })
+    sh.upload_image(hid.pixels.view_of(), hid.w.to_u64(), hid.h.to_u64())
+}
+
+/// True when a folder on screen was changed by something else since the last look.
+fn folders_changed(a: App, mut turn: Turn) -> bool needs { std.sys.Fs } {
+    let hit = false
+    for p in a.panes {
+        if !(p.kind is .Folder) { continue }
+        let path = p.path()
+        let st = stat_of(path)
+        let .Some(s) = st else { continue }
+        let old = turn.stamps.get_view(path)
+        if old is .Some(t) && t != s.modified.ns { hit = true }
+        let _ = turn.stamps.insert(path, s.modified.ns)
+    }
+    hit
+}
+
+/// Shows files again that another program saved. A look in between makes sure it has finished writing.
+fn files_changed(mut a: App, mut turn: Turn) -> bool needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let hit = false
+    for id in pane_ids(a) {
+        let .Some(k) = a.pane_ix(id) else { continue }
+        if !(a.panes[k].kind is .Image | .Text | .Markdown | .Table | .Book | .Model | .Document | .Binary) || a.panes[k].error != "" { continue }
+        let path = a.panes[k].path()
+        let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { continue }
+        let old = turn.stamps.get(path) ?? s.modified.ns
+        let _ = turn.stamps.insert(path, s.modified.ns)
+        if s.modified.ns != a.panes[k].stamp && s.modified.ns == old { reread(mut a, id); hit = true }
+    }
+    hit
+}
+
+/// Keeps Windows' own windows over the holes left for them, and out of the way of menus.
+fn place_guests(a: App, w: ui.Scene<Msg>) needs { Native } {
+    let blocked = a.find.open || a.trail || (a.menu.open && a.menu.about is .List) || (a.ask is .Rename | .NewFolder | .NewFile | .Delete | .Suggest | .Start | .Travel | .Info | .Heard | .Ear | .Group | .Erase | .Quick | .Colors | .Many | .Room)
+    for p in a.panes {
+        if !p.session { continue }
+        let spot = w.surface(p.id.to_u32())
+        if spot is .Some(s) && s.visible {
+            let under = false
+            for m in floaters(a) { if m.x < s.rect.x + s.rect.w && m.x + m.w > s.rect.x && m.y < s.rect.y + s.rect.h && m.y + m.h > s.rect.y { under = true } }
+            Native.place(p.guest(), s.rect.x + 1.0, s.rect.y, s.rect.w - 2.0, s.rect.h, if blocked || under || (a.blur && !a.shown.contains(p.path())) { 0 } else { 1 })
+        } else { Native.place(p.guest(), 0.0, 0.0, 1.0, 1.0, 0) }
+    }
+    // A page that is still saving after its pane has gone. A hidden one would stop drawing, and with it saving.
+    for d in a.bench.desks { if d.pane == 0 { Native.place(d.id, 0.0, 0.0, 1.0, 1.0, 1) } }
+}
+
+pub fn settings_text(a: App) -> str {
+    let s = "light=${a.light}\ngrid=${a.grid}\nsidebar=${a.sidebar}\nhidden=${a.hidden}\nopen_beside=${a.beside}\neven_grid=${a.even}\none_large=${a.wing}\nlarge_on_left=${a.wing_left}\nstrip=${a.strip}\nstrip_share=${a.strip_at}\nsidebar_width=${a.side_at}\ncolumn_width=${a.col_w}\ncolumns=${a.in_cols}\nfinder_tags=${a.linked}\nblur=${a.blur}\nhelper=${a.helper}\nupdate=${a.renews}\nagent_careful=${a.agent.careful}\nagent_covered=${a.agent.sees_covered}\n${quick_text(a.quick)}"
+    if a.dark_tints != PLAIN_DARK { s.push("colors_dark=${tints_text(a.dark_tints)}\n") }
+    if a.light_tints != PLAIN_LIGHT { s.push("colors_light=${tints_text(a.light_tints)}\n") }
+    if a.sort != (Sorting {}) { s.push("sort=${sorting_text(a.sort)}\n") }
+    for n in a.agent.known.items() { s.push("agent=$n\n") }
+    for p in a.pins { s.push("pin=$p\n") }
+    for p in a.pages.keys_view() { s.push("page=${a.pages.get(p) ?? 0} $p\n") }
+    for p in a.allowed.items_view() { s.push("start=$p\n") }
+    for k in a.likes.keys_view() { s.push("opens=$k ${a.likes.get(k) ?? ""}\n") }
+    s
+}
+
+pub fn read_settings(mut a: App, text: str) {
+    for line in text.replace("\r\n", "\n").split("\n") {
+        let at = (try line.find("=")).ok()
+        let .Some(i) = at else { continue }
+        let key: str = line[0..i].clone()
+        let val: str = line[i + 1..].clone()
+        match key {
+            "grid" => a.grid = val == "true"
+            "light" => a.light = val == "true"
+            "colors_dark" => a.dark_tints = read_tints(val, PLAIN_DARK)
+            "colors_light" => a.light_tints = read_tints(val, PLAIN_LIGHT)
+            "sidebar" => a.sidebar = val == "true"
+            "hidden" => a.hidden = val == "true"
+            "open_beside" => a.beside = val == "true"
+            "even_grid" => a.even = val == "true"
+            "one_large" => a.wing = val == "true"
+            "large_on_left" => a.wing_left = val == "true"
+            "helper" => a.helper = val != "false"
+            "update" => a.renews = val != "false"
+            "finder_tags" => a.linked = val == "true"
+            "columns" => a.in_cols = val == "true"
+            "sort" => a.sort = read_sorting(val)
+            "strip" => a.strip = val == "true"
+            "sidebar_width" => if (try std.num.parse_f64(val)).ok() is .Some(w) && w >= 120.0 && w <= 480.0 { a.side_at = w.to_f32() }
+            "column_width" => if (try std.num.parse_f64(val)).ok() is .Some(w) { a.col_w = col_width(w.to_f32()) }
+            "strip_share" => a.strip_at = strip_share(((try std.num.parse_f64(val)).ok() ?? 0.0).to_f32())
+            "agent_careful" => a.agent.careful = val != "false"
+            "agent_covered" => a.agent.sees_covered = val == "true"
+            "agent" => { let _ = a.agent.known.insert(val) }
+            "blur" => a.blur = val == "true"
+            "page" => { let at = (try val.find(" ")).ok() ?? 0; if at > 0 { let _ = a.pages.insert(val[at + 1..].clone(), (try std.text.parse_u64(val[0..at])).ok() ?? 0) } }
+            "pin" => a.pins.push(val)
+            "opens" => { let at = (try val.find(" ")).ok() ?? 0; if at > 0 { let _ = a.likes.insert(val[0..at].clone(), val[at + 1..].clone()) } }
+            "start" => { let _ = a.allowed.insert(val) }
+            _ => read_quick(mut a.quick, key, val)
+        }
+    }
+}
+
+fn past_file(t: Turn) -> str { join(parent_of(t.config), "history.txt") }
+
+fn save_past(mut a: App, t: Turn) needs { std.sys.Fs } {
+    if !a.past.dirty || t.config == "" { return }
+    a.past.dirty = false
+    let b = std.bytes.of_str(past_text(a))
+    let _ = (try std.sys.Fs.make_dir_all(parent_of(t.config))).ok()
+    let _ = (try std.sys.Fs.write_atomic(past_file(t), b.view_of())).ok()
+}
+
+/// Earlier versions nothing in the history leads to any more are cleared away.
+fn clear_kept(a: App) needs { std.sys.Fs } {
+    if a.kept == "" { return }
+    let used: Set<str> = Set.new()
+    for n in a.past.nodes { if n.did is .Edited { for s in n.steps { let _ = used.insert(leaf_of(s.bin)) } } }
+    for d in (try std.sys.Fs.list(a.kept)).ok() ?? [] { if d.name.ends_with(".kept") && !used.contains(d.name) { let _ = (try std.sys.Fs.remove(join(a.kept, d.name))).ok() } }
+}
+
+fn seen_file(t: Turn) -> str { join(parent_of(t.config), "seen.vec") }
+fn tags_file(t: Turn) -> str { join(parent_of(t.config), "tags.txt") }
+
+fn load_settings(mut a: App, path: str) needs { std.sys.Fs } {
+    if path == "" { return }
+    if (try std.sys.Fs.read_text(path)).ok() is .Some(t) { read_settings(mut a, t) }
+}
+
+/// On a VeinOS desktop its night and light are Vein's too, each time they change there.
+fn follow_desktop(mut a: App, mut turn: Turn) -> bool needs { std.sys.Fs } {
+    if turn.home == "" { return false }
+    let file = join(join(join(turn.home, ".config"), "veinos"), "settings.txt")
+    let now = match (try std.sys.Fs.stat(file)).ok() { .Some(s) => s.modified.ns, .None => { return false } }
+    if now == turn.desktop { return false }
+    turn.desktop = now
+    let was = a.light
+    a.light = light_of((try std.sys.Fs.read_text(file)).ok() ?? "", was)
+    a.light != was
+}
+
+pub fn light_of(text: str, was: bool) -> bool {
+    let out = was
+    for line in text.split("\n") { match line.trim() { "light=true" => out = true, "light=false" => out = false, _ => {} } }
+    out
+}
+
+fn save_settings(a: App, mut turn: Turn) needs { std.sys.Fs } {
+    let tags = tags_text(a.tags)
+    if tags != turn.tags && turn.config != "" {
+        turn.tags = tags
+        let t = std.bytes.of_str(turn.tags)
+        let _ = (try std.sys.Fs.make_dir_all(parent_of(turn.config))).ok()
+        let _ = (try std.sys.Fs.write_atomic(tags_file(turn), t.view_of())).ok()
+    }
+    let now = settings_text(a)
+    if now == turn.saved || turn.config == "" { return }
+    turn.saved = now
+    let _ = (try std.sys.Fs.make_dir_all(parent_of(turn.config))).ok()
+    let b = std.bytes.of_str(turn.saved)
+    let _ = (try std.sys.Fs.write_atomic(turn.config, b.view_of())).ok()
+}
+
+fn renew_file(t: Turn, name: str) -> str { join(join(parent_of(t.config), "update"), name) }
+
+fn renew_get(t: Turn, name: str, to: str, most: u64) -> bool needs { Native } {
+    let url = std.bytes.of_str("$RENEW_FROM$name")
+    let path = std.bytes.of_str(renew_file(t, to))
+    Native.one(url.view_of(), path.view_of(), most) == 1
+}
+
+/// Moves the update along by one step. True when the window should be drawn again.
+fn renew_step(mut a: App, turn: Turn, now: u64) -> bool needs { std.sys.Fs, Native } {
+    if RENEW_KEY == "" || !a.renews || turn.config == "" { return false }
+    if a.renew.stage == .Ready || (a.renew.stage == .Idle && now < a.renew.next) { return false }
+    let st = Native.one_state()
+    if st == 1 { return false }
+    // Anything that goes wrong is looked at again later, without a word: nobody asked for this.
+    let later = now + 21600000000000
+    match a.renew.stage {
+        .Idle => {
+            if a.renew.next == 0 {
+                Native.renew_tidy()
+                a.renew.next = now + 5000000000
+                return false
+            }
+            a.renew.next = later
+            if (try std.sys.Fs.make_dir_all(parent_of(renew_file(turn, "new")))).ok() is .None { return false }
+            if renew_get(turn, "release.json", "release.json", 65536) { a.renew.stage = .Asking }
+        }
+        .Asking => { a.renew.stage = if st == 2 && renew_get(turn, "release.json.sig", "release.json.sig", 1024) { .Proving } else { .Idle } }
+        .Proving => {
+            a.renew.stage = .Idle
+            if st != 2 { return false }
+            let file = (try std.sys.Fs.read(renew_file(turn, "release.json"))).ok() ?? []
+            let sig = (try std.sys.Fs.read_text(renew_file(turn, "release.json.sig"))).ok() ?? ""
+            let system = if std.path.host_flavor() is .Windows { "windows-x64" } else { "mac-arm64" }
+            if offered(file.view_of(), sig, RENEW_KEY, system, VERSION) is .Some(f) {
+                if renew_get(turn, f.url, "new", f.size) { a.renew.stage = .Getting }
+                a.renew.found = f
+            }
+        }
+        .Getting => {
+            a.renew.stage = .Idle
+            if st != 2 { return false }
+            let file = (try std.sys.Fs.read(renew_file(turn, "new"))).ok() ?? []
+            if is_whole(file.view_of(), a.renew.found) { a.renew.stage = .Ready; return true }
+            let _ = (try std.sys.Fs.remove(renew_file(turn, "new"))).ok()
+        }
+        .Ready => {}
+    }
+    false
+}

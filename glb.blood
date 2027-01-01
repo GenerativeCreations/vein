@@ -1,0 +1,145 @@
+/// A Blender file as a glTF scene, the form the 3D editor works on. The file itself is never written.
+namespace vein
+
+/// Lumens in a watt, as Blender's own glTF files count it.
+const WATT: f32 = 683.0
+
+/// The scene in a .blend as the bytes of a .glb, or nothing when it shows nothing.
+pub fn blend_glb(b: [u8]) -> Vec<u8> {
+    let .Some(s) = blend_stage(b) else { return [] }
+    if s.things.is_empty() { return [] }
+    stage_glb(s)
+}
+
+fn put32(mut o: Vec<u8>, v: u32) { for k in 0..4u32 { o.push((v >> (k * 8) & 255).to_u8()) } }
+fn put_f32(mut o: Vec<u8>, v: f32) { put32(mut o, std.f32.to_bits(v)) }
+fn listed(mut list: str, item: str) { if list != "" { list.push(",") }; list.push(item) }
+
+/// Blender counts up as z, glTF as y.
+fn upright(x: f32, y: f32, z: f32) -> [f32; 3] { [x, z, 0.0 - y] }
+const UPRIGHT: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+
+/// Where a thing is in the new scene. Lamps keep their own axes, because both shine down their own -z.
+fn stands(t: Thing) -> [f32; 12] { let w = times(UPRIGHT, t.place); if t.light is .Some(_) { w } else { times(w, undone(UPRIGHT)) } }
+
+pub fn stage_glb(s: Stage) -> Vec<u8> {
+    let bin: Vec<u8> = []
+    let views = ""; let lists = ""; let meshes = ""; let nodes = ""; let lamps = ""; let paints = ""; let tops = ""
+    let n_list = 0u64
+    let n_mesh = 0u64
+    let n_lamp = 0u64
+    for c in s.paints {
+        listed(mut paints, "{\"name\":${quoted(c.name)},\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[${c.red},${c.green},${c.blue},${c.solid}],\"metallicFactor\":${c.metal},\"roughnessFactor\":${c.rough}}${if c.solid < 1.0 { ",\"alphaMode\":\"BLEND\"" } else { "" }}}")
+    }
+    let below: Vec<str> = Vec.filled(s.things.len(), "")
+    for i in 0..s.things.len() {
+        if s.things[i].above is .Some(u) && u < s.things.len() && u != i { listed(mut below[u], "$i") } else { listed(mut tops, "$i") }
+    }
+    for i in 0..s.things.len() {
+        let t = s.things[i]
+        let here = stands(t)
+        if t.above is .Some(u) && u < s.things.len() && u != i { here = times(undone(stands(s.things[u])), here) }
+        let m = ""
+        for c in 0..4u64 { for r in 0..3u64 { listed(mut m, "${here[c * 3 + r]}") }; listed(mut m, if c == 3 { "1" } else { "0" }) }
+        let more = ""
+        if below[i] != "" { more.push(",\"children\":[${below[i]}]") }
+        if t.light is .Some(l) {
+            let kind = match l.kind { 1 => "directional", 2 => "spot", _ => "point" }
+            let power = if l.kind == 1 { l.power * WATT } else { l.power * WATT / 12.566371 }
+            listed(mut lamps, "{\"type\":\"$kind\",\"name\":${quoted(t.name)},\"color\":[${l.red},${l.green},${l.blue}],\"intensity\":$power${if l.kind == 2 { ",\"spot\":{}" } else { "" }}}")
+            more.push(",\"extensions\":{\"KHR_lights_punctual\":{\"light\":$n_lamp}}")
+            n_lamp += 1
+        }
+        if t.face.len() > 2 && t.at.len() > 2 {
+            let g = smoothed(t)
+            let n = g.at.len() / 3
+            let lo: [f32; 3] = [1.0e30; 3]
+            let hi: [f32; 3] = [-1.0e30; 3]
+            let from = bin.len()
+            for k in 0..n {
+                let v = upright(g.at[k * 3], g.at[k * 3 + 1], g.at[k * 3 + 2])
+                for r in 0..3u64 { if v[r] < lo[r] { lo[r] = v[r] }; if v[r] > hi[r] { hi[r] = v[r] }; put_f32(mut bin, v[r]) }
+            }
+            listed(mut views, "{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":${n * 12},\"target\":34962}")
+            listed(mut lists, "{\"bufferView\":$n_list,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${lo[0]},${lo[1]},${lo[2]}],\"max\":[${hi[0]},${hi[1]},${hi[2]}]}")
+            let gives = "\"POSITION\":$n_list"
+            n_list += 1
+            if !g.up.is_empty() {
+                let next = bin.len()
+                for k in 0..n { let v = upright(g.up[k * 3], g.up[k * 3 + 1], g.up[k * 3 + 2]); for r in 0..3u64 { put_f32(mut bin, v[r]) } }
+                listed(mut views, "{\"buffer\":0,\"byteOffset\":$next,\"byteLength\":${n * 12},\"target\":34962}")
+                listed(mut lists, "{\"bufferView\":$n_list,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"}")
+                gives.push(",\"NORMAL\":$n_list")
+                n_list += 1
+            }
+            // The faces of each paint by themselves.
+            let parts = ""
+            let used: Vec<u32> = []
+            for p in t.paint { if !used.contains(p) { used.push(p) } }
+            if used.is_empty() { used.push(0) }
+            for p in used {
+                let at = bin.len()
+                let count = 0u64
+                for f in 0..g.face.len() / 3 { if (if f < t.paint.len() { t.paint[f] } else { used[0] }) == p { for k in 0..3u64 { put32(mut bin, g.face[f * 3 + k]) }; count += 3 } }
+                if count == 0 { continue }
+                listed(mut views, "{\"buffer\":0,\"byteOffset\":$at,\"byteLength\":${count * 4},\"target\":34963}")
+                listed(mut lists, "{\"bufferView\":$n_list,\"componentType\":5125,\"count\":$count,\"type\":\"SCALAR\"}")
+                listed(mut parts, "{\"attributes\":{$gives},\"indices\":$n_list${if p.to_u64() < s.paints.len() { ",\"material\":$p" } else { "" }}}")
+                n_list += 1
+            }
+            listed(mut meshes, "{\"name\":${quoted(t.name)},\"primitives\":[$parts]}")
+            more.push(",\"mesh\":$n_mesh")
+            n_mesh += 1
+        }
+        listed(mut nodes, "{\"name\":${quoted(t.name)},\"matrix\":[$m]$more}")
+    }
+    let text = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Vein\"},\"scene\":0,\"scenes\":[{\"nodes\":[$tops]}],\"nodes\":[$nodes]"
+    if meshes != "" { text.push(",\"meshes\":[$meshes],\"accessors\":[$lists],\"bufferViews\":[$views],\"buffers\":[{\"byteLength\":${bin.len()}}]") }
+    if paints != "" { text.push(",\"materials\":[$paints]") }
+    if lamps != "" { text.push(",\"extensionsUsed\":[\"KHR_lights_punctual\"],\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[$lamps]}}") }
+    text.push("}")
+    while text.len() % 4 != 0 { text.push(" ") }
+    let o: Vec<u8> = []
+    put32(mut o, 0x46546C67); put32(mut o, 2)
+    put32(mut o, (12 + 8 + text.len() + (if bin.is_empty() { 0 } else { 8 + bin.len() })).to_u32())
+    put32(mut o, text.len().to_u32()); put32(mut o, 0x4E4F534A)
+    o.append_copy(std.bytes.of_str(text))
+    if !bin.is_empty() { put32(mut o, bin.len().to_u32()); put32(mut o, 0x004E4942); o.append_copy(bin) }
+    o
+}
+
+/// From this many faces on, a shape that is mostly edges is kept without directions: flat faces, and a file a third the size.
+const MANY_FACES: u64 = 300000
+
+/// Corners with the direction they face. Where faces meet at an edge, each face gets a corner of its own there.
+fn smoothed(t: Thing) -> Model {
+    let m = Model { at: t.at.clone(), face: t.face.clone() }
+    m.up = Vec.filled(m.at.len(), 0.0)
+    for f in 0..m.face.len() / 3 {
+        let n = facing(m, f)
+        for c in 0..3u64 { let i = m.face[f * 3 + c].to_u64() * 3; for k in 0..3u64 { m.up[i + k] += n[k] } }
+    }
+    let all = m.at.len() / 3
+    for i in 0..all { let u = of_one(m.up[i * 3], m.up[i * 3 + 1], m.up[i * 3 + 2]); for k in 0..3u64 { m.up[i * 3 + k] = u[k] } }
+    if m.face.len() / 3 > MANY_FACES {
+        let sharp = 0u64
+        for f in 0..m.face.len() / 3 {
+            let w = facing(m, f)
+            let n = of_one(w[0], w[1], w[2])
+            for c in 0..3u64 { let i = m.face[f * 3 + c].to_u64(); if m.up[i * 3] * n[0] + m.up[i * 3 + 1] * n[1] + m.up[i * 3 + 2] * n[2] <= 0.75 { sharp += 1 } }
+        }
+        if sharp * 2 > m.face.len() { m.up = []; return m }
+    }
+    for f in 0..m.face.len() / 3 {
+        let w = facing(m, f)
+        let n = of_one(w[0], w[1], w[2])
+        for c in 0..3u64 {
+            let i = m.face[f * 3 + c].to_u64()
+            if m.up[i * 3] * n[0] + m.up[i * 3 + 1] * n[1] + m.up[i * 3 + 2] * n[2] > 0.75 { continue }
+            m.face[f * 3 + c] = (m.at.len() / 3).to_u32()
+            for k in 0..3u64 { let v = m.at[i * 3 + k]; m.at.push(v); m.up.push(n[k]) }
+        }
+    }
+    m
+}
+fn of_one(x: f32, y: f32, z: f32) -> [f32; 3] { let l = std.f32.sqrt(x * x + y * y + z * z); if l > 0.0 { [x / l, y / l, z / l] } else { [0.0, 0.0, 1.0] } }

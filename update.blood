@@ -1,0 +1,1686 @@
+/// What every action does. File work happens here; window and system work is queued as a `Job`.
+namespace vein
+
+pub fn start(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let id = add_pane(mut a, path)
+    a.tabs.push(Tab { tree: .Leaf { pane: id }, focus: id })
+    a.tab = a.tabs.len() - 1
+}
+
+priv fn fresh(mut a: App) -> u64 {
+    let n = a.next
+    a.next += 1
+    n
+}
+
+pub fn add_pane(mut a: App, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let id = fresh(mut a)
+    a.panes.push(Pane { id, hist: History.start(path), grid: a.grid, strip: a.strip, strip_at: a.strip_at, col_w: a.col_w, in_cols: a.in_cols, sort: a.sort })
+    load(mut a, id)
+    id
+}
+
+/// Reads a file again and stays at the same place in it.
+pub fn reread(mut a: App, id: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { return }
+    let y = a.panes[k].y
+    let zoom = a.panes[k].zoom
+    load(mut a, id)
+    let .Some(z) = a.pane_ix(id) else { return }
+    a.panes[z].y = y
+    a.panes[z].want_y = .Some(y)
+    a.panes[z].zoom = zoom
+}
+
+/// Reads whatever the pane now points at.
+pub fn load(mut a: App, id: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { return }
+    let path = a.panes[k].path()
+    let hidden = a.hidden
+    if is_web(path) && a.panes[k].kind is .Web && a.panes[k].session {
+        a.jobs.push(.WebGo { pane: id, url: path })
+        return
+    }
+    // A file being edited stays as it is there, unless it changed on the disk or its page broke.
+    if !is_web(path) && a.panes[k].editing == path && a.desk_of(a.panes[k]) is .Some(d) && a.bench.desks[d].path == path && a.bench.desks[d].stamp == mark_of(path) && !(a.panes[k].state is 4 | 7) { return }
+    release(mut a, k)
+    let editing = path == a.bench.next || path == a.panes[k].editing
+    a.panes[k].editing = ""
+    a.panes[k].doc = Doc {}
+    a.panes[k].raw = false
+    a.panes[k].what = ""
+    a.panes[k].error = ""
+    a.panes[k].size = 0
+    a.panes[k].zoom = 0.0
+    a.panes[k].filter = ""
+    a.panes[k].picked = Set.new()
+    a.panes[k].cursor = 0
+    a.panes[k].anchor = 0
+    a.panes[k].y = 0.0
+    a.panes[k].want_y = .Some(0.0)
+    if is_web(path) {
+        a.panes[k].kind = .Web
+        a.panes[k].entries = []
+        a.panes[k].order = []
+        a.panes[k].web_title = ""
+        a.panes[k].web_url = path.clone()
+        let _ = a.shown.insert(path.clone())
+        if a.native {
+            a.panes[k].session = true
+            a.panes[k].state = STATE_LOADING
+            a.jobs.push(.OpenSession { pane: id, kind: SESSION_WEB, path })
+        }
+        return
+    }
+    if !editing && a.lost_of(path) is .Some(_) { a.note = "This file has unsaved changes from before Vein stopped. Edit it to get them back." }
+    let st = stat_of(path)
+    let .Some(info) = st else {
+        a.panes[k].kind = .Binary
+        a.panes[k].entries = []
+        a.panes[k].order = []
+        a.panes[k].error = "This is no longer here, or you are not allowed to open it."
+        return
+    }
+    a.panes[k].stamp = info.modified.ns
+    if info.kind is .Dir && !is_bundle(leaf_of(path)) {
+        a.panes[k].kind = .Folder
+        a.panes[k].packed = a.pack_of(path) != ""
+        read_folder(mut a.panes[k], hidden)
+        fill_cols(mut a, k)
+        let want = a.panes[k].land_on.clone()
+        a.panes[k].land_on = ""
+        if want != "" { land(mut a, k, want) }
+        return
+    }
+    a.panes[k].land_on = ""
+    if info.kind is .Other {
+        a.panes[k].kind = .Binary
+        a.panes[k].entries = []
+        a.panes[k].order = []
+        a.panes[k].error = "This is a link to a running program, not a file with something in it."
+        return
+    }
+    a.panes[k].size = info.len
+    if editing { sit_down(mut a, k, path); return }
+    let name = leaf_of(path)
+    let kind = kind_of(name, false)
+    // The bytes know better than the name. A program is left alone here: its page only offers to start it.
+    let seen = if kind is .App { Seen {} } else { sniff(((try read_head(path, 512)).ok() ?? []).view_of()) }
+    if hides_program(name, seen) { a.panes[k].kind = .Binary; a.panes[k].error = "This is ${seen.what}, although it is named like a ${kind.label().lower()} file. Vein did not open it."; return }
+    let fits = " ${seen.ends} ".contains(" ${ext_of(name)} ")
+    if !fits && (seen.kind is .Image | .Audio | .Video | .Document | .Archive | .Model) { kind = seen.kind }
+    // For a name Vein does not know, the bytes are the only clue there is.
+    a.panes[k].what = if seen.what == "" || (fits && !(kind is .Binary)) { "" } else { seen.what.clone() }
+    if kind is .Binary && seen.kind is .Archive { kind = .Archive }
+    a.panes[k].kind = kind
+    if kind is .Archive {
+        let known = a.opened.get(stamp_of(path)) ?? ""
+        if known != "" && taken(known) { enter_pack(mut a, id, known) } else { a.jobs.push(.Unpack { pane: id, path }) }
+        return
+    }
+    if kind.is_native() {
+        // Office waits for ever on some broken files, so those never reach it.
+        if kind is .Document {
+            let fault = document_fault(if fits || seen.what == "" { ext_of(name) } else { "" }, (try read_head(path, 1024)).ok() ?? [])
+            if fault != "" { a.panes[k].error = fault; return }
+        }
+        // Programs start only when asked to; looking at one must not run it.
+        if a.native && !(kind is .App) && !a.covers(path) {
+            if kind is .Document && look_at(mut a, k, path) { return }
+            let how = if kind is .Document { SESSION_PREVIEW } else { SESSION_MEDIA }
+            a.panes[k].session = true
+            a.panes[k].state = STATE_LOADING
+            a.jobs.push(.OpenSession { pane: id, kind: how, path })
+        }
+        return
+    }
+    let cap: u64 = if kind is .Image { 268435456 } else if kind is .Book | .Model { MOST_BOOK } else { TEXT_CAP }
+    if kind is .Model && info.len > HEAVY && info.len <= cap { a.panes[k].held = Pose {}; a.trips.push(Trip { pane: id, path }); return }
+    let got = try read_head(path, cap)
+    let bytes: Vec<u8> = []
+    match move got {
+        .Ok(b) => bytes = b
+        .Err(_) => { a.panes[k].error = "This file could not be read. Another program may be using it."; return }
+    }
+    let cut = info.len > bytes.len()
+    match kind {
+        .Image => {
+            match open_picture(bytes.view_of(), ext_of(name), 4096) {
+                .Some(shot) => show_picture(mut a.panes[k], move shot, a.covers(path))
+                .None => a.panes[k].error = "This picture is damaged or uses a format Vein cannot draw yet."
+            }
+        }
+        .Model => {
+            if cut { a.panes[k].error = "This model is too large to show."; return }
+            a.panes[k].held = Pose {}
+            a.panes[k].model = read_model(bytes.view_of(), ext_of(name), parent_of(path))
+            if a.panes[k].model is .None { no_model(mut a, k, path) } else { redraw(mut a, k) }
+        }
+        .Book => load_book(mut a, k, bytes.view_of())
+        .Table => a.panes[k].doc = table_doc(bytes.view_of(), ext_of(name) == "tsv", cut)
+        .Markdown => a.panes[k].doc = markdown_doc(bytes.view_of(), name, cut)
+        _ => a.panes[k].doc = text_doc(bytes.view_of(), name, cut)
+    }
+    if a.panes[k].doc.hex { a.panes[k].kind = .Binary }
+}
+
+/// Up to `cap` bytes from the front of a file.
+pub fn read_head(path: str, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A pipe would keep the reader waiting for ever.
+    if std.sys.Fs.stat(path)?.kind is .Other { return [] }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    while out.len() < cap {
+        let want = cap - out.len()
+        let n = std.sys.Fs.read_at(fd, out.len(), if want > 1048576 { 1048576 } else { want }, mut out)?
+        if n == 0 { break }
+    }
+    out.view_of().to_vec()
+}
+
+/// Large pictures are scaled to fit the graphics card before they are handed over.
+priv fn show_picture(mut p: Pane, move shot: Shot, cover: bool) {
+    p.pic_w = shot.w.to_f32()
+    p.pic_h = shot.h.to_f32()
+    p.pixels = .Some(if cover { smear(move shot.pic) } else { move shot.pic })
+}
+
+/// Draws the 3D model in pane `k` as it is turned now.
+/// Without a model there may still be the picture Blender keeps of a scene, which is all there is of a text or a curve.
+priv fn no_model(mut a: App, k: u64, path: str) needs { std.sys.Fs } {
+    if ext_of(leaf_of(path)) == "blend" && blend_shot(path) is .Some(p) {
+        let s = if p.w > p.h { p.w } else { p.h }
+        show_picture(mut a.panes[k], Shot { pic: image.Image { w: s, h: s, pixels: squared(move p, s) }, w: s, h: s }, a.covers(path))
+        return
+    }
+    a.panes[k].error = "This model is damaged, or packed in a way Vein cannot read yet."
+}
+
+/// A large model has been read.
+pub fn land_model(mut a: App, move f: Fetched) needs { std.sys.Fs } {
+    let .Some(k) = a.pane_ix(f.trip.pane) else { return }
+    if a.panes[k].path() != f.trip.path || !(a.panes[k].kind is .Model) { return }
+    if f.model is .None { no_model(mut a, k, f.trip.path); return }
+    a.panes[k].model = move f.model
+    a.panes[k].rough = move f.rough
+    redraw(mut a, k)
+}
+
+/// Draws large models in full once they have stopped turning.
+pub fn rest_models(mut a: App, now: u64, mut more: bool) -> bool {
+    let hit = false
+    for k in 0..a.panes.len() {
+        if a.panes[k].turned == 0 { continue }
+        if a.panes[k].turned == 1 { a.panes[k].turned = now }
+        if now - a.panes[k].turned < 220000000 { more = true; continue }
+        a.panes[k].turned = 0
+        redraw(mut a, k)
+        hit = true
+    }
+    hit
+}
+
+/// Draws a model that is being turned.
+priv fn redraw_turning(mut a: App, k: u64) { if a.panes[k].rough is .Some(_) { a.panes[k].turned = 1 }; redraw(mut a, k) }
+
+priv fn redraw(mut a: App, k: u64) {
+    let pic = if a.panes[k].turned != 0 && a.panes[k].rough is .Some(m) { draw_model(m, a.panes[k].held, MODEL_SIDE) } else if a.panes[k].model is .Some(m) { draw_model(m, a.panes[k].held, MODEL_SIDE) } else { return }
+    if !a.panes[k].picture.is_none() { a.jobs.push(.DropPicture { image: a.panes[k].picture }) }
+    a.panes[k].picture = ui.ImageId.none()
+    a.panes[k].pic_w = pic.w.to_f32()
+    a.panes[k].pic_h = pic.h.to_f32()
+    let hide = a.covers(a.panes[k].path())
+    a.panes[k].pixels = .Some(if hide { smear(move pic) } else { move pic })
+}
+
+/// Turns, tilts or brings closer.
+priv fn spin(mut a: App, k: u64, turn: f32, tilt: f32, near: f32) {
+    let h = a.panes[k].held
+    let close = h.near * near
+    a.panes[k].held = Pose { turn: h.turn + turn, tilt: h.tilt + tilt, near: if close < 0.2 { 0.2 } else if close > 20.0 { 20.0 } else { close }, turn0: h.turn0, tilt0: h.tilt0 }
+    redraw_turning(mut a, k)
+}
+
+/// What is wrong with a document, going by how it begins, or "".
+pub fn document_fault(ext: str, head: Vec<u8>) -> str {
+    let zips = "docx docm dotx xlsx xlsm xltx pptx pptm potx ppsx vsdx vstx odt ods odp ott ots otp"
+    if !(" $zips pdf ".contains(" $ext ")) { return "" }
+    if head.is_empty() { return "This file is empty." }
+    if ext == "pdf" {
+        for i in 0..head.len() { if i + 3 < head.len() && head[i] == '%' && head[i + 1] == 'P' && head[i + 2] == 'D' && head[i + 3] == 'F' { return "" } }
+        return "This file is damaged, or is not a PDF."
+    }
+    if head.len() > 3 && head[0] == 'P' && head[1] == 'K' { return "" }
+    if head.len() > 3 && head[0] == 0xD0 && head[1] == 0xCF { return "This file needs a password, or is an older format. Open it in its own program." }
+    "This file is damaged, or is not what its name says."
+}
+
+/// A picture nobody can make out. Only a few dots of it are left, so nothing can be won back.
+pub fn smear(move pic: image.Image) -> image.Image {
+    let most = if pic.w > pic.h { pic.w } else { pic.h }
+    let wide = pic.w * 252 / most
+    let tall = pic.h * 252 / most
+    let dots = fit_picture(move pic, 3)
+    let r = try image.resample(dots, if wide < 1 { 1 } else { wide }, if tall < 1 { 1 } else { tall }, .Lanczos)
+    match move r { .Ok(big) => big, .Err(_) => dots }
+}
+
+/// Covers or uncovers every preview. Covering forgets what was shown before.
+priv fn set_blur(mut a: App, on: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    a.blur = on
+    a.shown = Set.new()
+    drop_thumbs(mut a)
+    for id in pane_ids(a) { renew(mut a, id) }
+    a.note = ""
+}
+
+/// Shows one file's preview while the rest stay covered.
+priv fn uncover(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let _ = a.shown.insert(path.clone())
+    let gone: Vec<str> = []
+    for key in a.thumb_order { if key.starts_with("$path|") { gone.push(key.clone()) } }
+    for key in gone {
+        if (try a.thumbs.get(key)).ok() is .Some(t) && !t.is_none() { a.jobs.push(.DropPicture { image: t }) }
+        let _ = a.thumbs.remove(key)
+        a.thumb_order.retain { x => x != key }
+    }
+    for id in pane_ids(a) {
+        let .Some(k) = a.pane_ix(id) else { continue }
+        if a.panes[k].path() == path { renew(mut a, id) }
+        if a.panes[k].big_path == path { drop_big(mut a, k) }
+    }
+}
+
+fn pane_ids(a: App) -> Vec<u64> { let out: Vec<u64> = []; for p in a.panes { out.push(p.id) }; out }
+
+/// Loads a pane again when covering changes what it may hold. Running programs and web pages are
+/// only hidden, never restarted.
+priv fn renew(mut a: App, id: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { return }
+    if a.panes[k].kind is .Image | .Audio | .Video | .Document { load(mut a, id) }
+    drop_big(mut a, k)
+}
+
+fn drop_big(mut a: App, k: u64) {
+    if !a.panes[k].big.is_none() { a.jobs.push(.DropPicture { image: a.panes[k].big }) }
+    a.panes[k].big = ui.ImageId.none()
+    a.panes[k].big_path = ""
+    a.panes[k].big_next = ""
+    a.panes[k].big_text = []
+    a.panes[k].big_rows = []
+}
+
+pub fn drop_thumbs(mut a: App) {
+    for key in a.thumb_order { if (try a.thumbs.get(key)).ok() is .Some(t) && !t.is_none() { a.jobs.push(.DropPicture { image: t }) } }
+    a.thumbs = Map.new()
+    a.thumb_order = []
+}
+
+pub fn fit_picture(move pic: image.Image, most: u32) -> image.Image {
+    let long = if pic.w > pic.h { pic.w } else { pic.h }
+    if long <= most { return pic }
+    let k = most.to_f64() / long.to_f64()
+    let w = (pic.w.to_f64() * k).to_u32()
+    let h = (pic.h.to_f64() * k).to_u32()
+    let r = try image.resample(pic, if w == 0 { 1 } else { w }, if h == 0 { 1 } else { h }, .Lanczos)
+    match move r { .Ok(small) => small, .Err(_) => pic }
+}
+
+priv fn release(mut a: App, k: u64) {
+    let id = a.panes[k].id
+    drop_big(mut a, k)
+    if a.panes[k].pack != 0 { a.jobs.push(.StopUnpack { which: a.panes[k].pack }) }
+    a.panes[k].pack = 0
+    a.panes[k].pack_size = 0
+    if a.panes[k].desk != 0 { stand_up(mut a, k) }
+    if a.panes[k].session { a.jobs.push(.CloseSession { pane: id }) }
+    if !a.panes[k].picture.is_none() { a.jobs.push(.DropPicture { image: a.panes[k].picture }) }
+    a.panes[k].session = false
+    a.panes[k].no_page = false
+    a.panes[k].state = STATE_NONE
+    a.panes[k].at_ms = 0
+    a.panes[k].len_ms = 0
+    a.panes[k].picture = ui.ImageId.none()
+    a.panes[k].pixels = .None
+    a.panes[k].model = .None
+    a.panes[k].rough = .None
+    a.panes[k].turned = 0
+}
+
+/// Lets go of everything that is open, for Vein to go on without its window.
+pub fn clear_panes(mut a: App) {
+    for k in 0..a.panes.len() { release(mut a, k) }
+    a.panes = []
+    a.tabs = []
+    a.tab = 0
+    a.groups = []
+    a.full = 0
+    a.ask = .None
+    a.menu.open = false
+    a.trail = false
+    a.find.open = false
+    a.note = ""
+}
+
+/// Picks a file by name in the folder in front.
+pub fn show_in_folder(mut a: App, name: str) { if a.pane_ix(a.focus()) is .Some(k) { land(mut a, k, name) } }
+
+pub fn read_folder(mut p: Pane, hidden: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let r = try list_folder(p.path())
+    match move r {
+        .Ok(es) => { p.entries = es; p.error = "" }
+        .Err(_) => { p.entries = []; p.error = "${system_name()} would not let Vein read this folder.${if std.os.target() is .MacOs { " You can allow it in System Settings, Privacy & Security, Full Disk Access." } else { "" }}" }
+    }
+    p.tagged = false
+    p.order = arrange(p.entries, p.sorting(), hidden, p.filter)
+    if p.cursor >= p.order.len() { p.cursor = if p.order.is_empty() { 0 } else { p.order.len() - 1 } }
+}
+
+/// Puts a folder in another order. What was picked stays picked, and in view.
+fn reorder(mut a: App, k: u64, to: Sorting) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let hidden = a.hidden
+    let was = name_at(a.panes[k], a.panes[k].cursor)
+    if a.panes[k].packed { a.panes[k].pack_sort = if to.by is .Added { BY_NAME } else { to } } else { a.panes[k].sort = to }
+    if !(a.panes[k].kind is .Folder) { return }
+    a.panes[k].order = arrange(a.panes[k].entries, a.panes[k].sorting(), hidden, a.panes[k].filter)
+    fill_cols(mut a, k)
+    // The way down lies elsewhere in the columns now, so each is scrolled to it again.
+    for j in 0..a.panes[k].cols.len() { a.panes[k].cols[j].fresh = true }
+    a.panes[k].big_path = ""
+    if a.panes[k].picked.is_empty() {
+        // The top of the new order is what someone wants to see.
+        a.panes[k].cursor = 0
+        a.panes[k].anchor = 0
+        a.panes[k].want_y = .Some(0.0)
+        return
+    }
+    let at = row_of(a.panes[k], was) ?? 0
+    a.panes[k].cursor = at
+    a.panes[k].anchor = at
+    reveal_cursor(mut a, k)
+}
+
+fn name_at(p: Pane, i: u64) -> str { if i < p.order.len() { p.entries[p.order[i]].name.clone() } else { "" } }
+fn row_of(p: Pane, name: str) -> Option<u64> {
+    if name == "" { return .None }
+    for i in 0..p.order.len() { if p.entries[p.order[i]].name == name { return .Some(i) } }
+    .None
+}
+
+/// How many files share a row, the first file in sight, and how tall a row is.
+fn top_row(p: Pane, r: ui.Rect) -> (u64, u64, f32) {
+    let across = if p.grid { p.columns(r) } else { 1 }
+    (across, (p.y / if p.grid { TILE_H } else { ROW_H }).to_u64() * across, if p.grid { TILE_H } else { ROW_H })
+}
+
+/// Selects `name` and brings it into view.
+priv fn land(mut a: App, k: u64, name: str) {
+    for i in 0..a.panes[k].order.len() {
+        if a.panes[k].entries[a.panes[k].order[i]].name == name {
+            a.panes[k].picked = Set.new()
+            let _ = a.panes[k].picked.insert(name.clone())
+            a.panes[k].cursor = i
+            a.panes[k].anchor = i
+            reveal_cursor(mut a, k)
+            return
+        }
+    }
+}
+
+/// Reads the folders above for the column view, the outermost first.
+fn fill_cols(mut a: App, k: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let old = std.mem.replace(mut a.panes[k].cols, [])
+    if !a.panes[k].in_cols || !(a.panes[k].kind is .Folder) { return }
+    let at = a.panes[k].path()
+    // An archive is a world of its own: above its top lies only Vein's own folder.
+    let top = a.pack_of(at)
+    let out: Vec<Col> = []
+    while out.len() < 8 && at != top {
+        let up = parent_of(at)
+        if up == "" || up == at { break }
+        let es = (try list_folder(up)).ok() ?? []
+        let c = Col { dir: up.clone(), on: leaf_of(at), rows: [] }
+        for i in arrange(es, a.panes[k].sorting(), a.hidden, "") { c.rows.push(Row { name: es[i].name.clone(), kind: es[i].kind, folder: es[i].folder, modified: es[i].modified }) }
+        for o in old { if o.dir == c.dir && o.on == c.on { c.fresh = o.fresh } }
+        out.push(c)
+        at = up
+    }
+    out.reverse()
+    a.panes[k].cols = out
+}
+
+/// Reads folders again after a change, keeping each pane's place and selection.
+pub fn refresh_folders(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    a.find.stale = true
+    a.led = "" // the file in front may only now be in the list
+    let hidden = a.hidden
+    for k in 0..a.panes.len() {
+        if !(a.panes[k].kind is .Folder) { continue }
+        // A new file comes in on top. The keyboard stays on its file, and what is in sight stays where it is.
+        let held = !a.panes[k].picked.is_empty()
+        let was = name_at(a.panes[k], a.panes[k].cursor)
+        let began = name_at(a.panes[k], a.panes[k].anchor)
+        let r = a.rect_of(a.panes[k].id)
+        let (across, first, tall) = top_row(a.panes[k], r)
+        let top = name_at(a.panes[k], first)
+        read_folder(mut a.panes[k], hidden)
+        if held {
+            if row_of(a.panes[k], was) is .Some(i) { a.panes[k].cursor = i }
+            if row_of(a.panes[k], began) is .Some(i) { a.panes[k].anchor = i }
+        }
+        if a.panes[k].y > 0.0 && r.w > 0.0 && row_of(a.panes[k], top) is .Some(i) { a.panes[k].nudge += ((i / across).to_f32() - (first / across).to_f32()) * tall }
+        fill_cols(mut a, k)
+    }
+}
+
+pub fn go(mut a: App, id: u64, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { return }
+    a.panes[k].hist.visit(path)
+    load(mut a, id)
+}
+
+/// Opens `path` in a split next to `id`: an existing neighbour if there is one, else a new split.
+fn go_beside(mut a: App, id: u64, path: str, fresh_pane: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let all: Vec<u64> = []
+    Tree.leaves(a.tabs[a.tab].tree, mut all)
+    if a.wing {
+        // Beside the grid, every file opened joins it. One that is open already only becomes the large one.
+        let to = 0u64
+        for p in all { if a.pane_ix(p) is .Some(k) && a.panes[k].path() == path { to = p } }
+        if to == 0 { to = if all.len() < PANE_CAP { split(mut a, id, path, true) } else { let m = a.main_pane(); go(mut a, m, path); m } }
+        a.tabs[a.tab].main = to
+        return to
+    }
+    let pick: Option<u64> = .None
+    if fresh_pane && a.even { return if has_room(mut a) { split(mut a, id, path, true) } else { id } }
+    for p in all {
+        if p == id { continue }
+        let .Some(k) = a.pane_ix(p) else { continue }
+        if pick is .None || !(a.panes[k].kind is .Folder) { pick = .Some(p) }
+    }
+    match pick {
+        .Some(p) => { go(mut a, p, path); p }
+        .None => split(mut a, id, path, true)
+    }
+}
+
+fn split(mut a: App, id: u64, path: str, across: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let pane = add_pane(mut a, path)
+    let cut = fresh(mut a)
+    let next = Tree.split(a.tabs[a.tab].tree, id, pane, across, cut)
+    a.tabs[a.tab].tree = move next
+    a.full = 0
+    if a.even { let t = a.tab; even_out(mut a, t) }
+    pane
+}
+
+priv fn drop_pane(mut a: App, id: u64) {
+    let .Some(k) = a.pane_ix(id) else { return }
+    release(mut a, k)
+    let _ = (try a.panes.remove(k)).ok()
+}
+
+fn close_pane(mut a: App, id: u64) {
+    let all: Vec<u64> = []
+    Tree.leaves(a.tabs[a.tab].tree, mut all)
+    if all.len() < 2 {
+        let t = a.tab
+        close_tab(mut a, t)
+        return
+    }
+    let next = Tree.close(a.tabs[a.tab].tree, id)
+    a.tabs[a.tab].tree = move next
+    let left: Vec<u64> = []
+    Tree.leaves(a.tabs[a.tab].tree, mut left)
+    // The one before it is next, so closing several in a row stays in one corner.
+    if a.tabs[a.tab].focus == id { let was = 0u64; for i in 0..all.len() { if all[i] == id { was = i } }; a.tabs[a.tab].focus = left[if was > 0 { was - 1 } else { 0 }] }
+    if a.even { let t = a.tab; even_out(mut a, t) }
+    drop_pane(mut a, id)
+}
+
+priv fn close_tab(mut a: App, t: u64) {
+    if a.tabs.len() < 2 || t >= a.tabs.len() { return }
+    let all: Vec<u64> = []
+    Tree.leaves(a.tabs[t].tree, mut all)
+    for id in all { drop_pane(mut a, id) }
+    let _ = (try a.tabs.remove(t)).ok()
+    if a.tab > t || a.tab >= a.tabs.len() { a.tab -= 1 }
+}
+
+/// Scrolls just far enough to show the row the keyboard is on.
+priv fn reveal_cursor(mut a: App, k: u64) {
+    let r = a.rect_of(a.panes[k].id)
+    let p = a.panes[k]
+    let view = p.view_h(r)
+    let (top, tall) = if p.grid {
+        ((p.cursor / p.columns(r)).to_f32() * TILE_H, TILE_H + 12.0)
+    } else {
+        (p.cursor.to_f32() * ROW_H, ROW_H + 8.0)
+    }
+    if top < p.y { a.panes[k].want_y = .Some(top) }
+    else if top + tall > p.y + view { a.panes[k].want_y = .Some(ui.nonneg_f32(top + tall - view)) }
+}
+
+/// Typing the start of a name goes to it. The same letter again goes to the next one with it.
+priv fn type_ahead(mut a: App, ch: u32) needs { std.sys.Clock } {
+    let id = a.focus()
+    let .Some(k) = a.pane_ix(id) else { return }
+    if !(a.panes[k].kind is .Folder) || !(a.ask is .None) { return }
+    let now = std.sys.Clock.now()
+    if now - a.typed_at > 1000000000 { a.typed = "" }
+    a.typed_at = now
+    let one = std.text.from_scalar(ch).lower()
+    let again = a.typed == one
+    if !again { a.typed.push(one) }
+    let n = a.panes[k].order.len()
+    if n == 0 { return }
+    let p = a.panes[k]
+    let from = if a.typed == one && !p.picked.is_empty() { p.cursor + 1 } else { p.cursor }
+    for j in 0..n {
+        let i = (from + j) % n
+        if p.entries[p.order[i]].name.lower().starts_with(a.typed) { pick(mut a.panes[k], i, false, false); reveal_cursor(mut a, k); return }
+    }
+}
+
+priv fn step_cursor(mut a: App, k: u64, by: i64, extend: bool) {
+    let n = a.panes[k].order.len().to_i64()
+    if n == 0 { return }
+    let at = a.panes[k].cursor.to_i64() + by
+    // The first arrow press on an untouched folder picks the first file rather than the second.
+    // With the preview panel up, the first file is shown already.
+    let shown = a.panes[k].strip_w(a.rect_of(a.panes[k].id)) > 0.0
+    if a.panes[k].picked.is_empty() && by > 0 && !shown { at = a.panes[k].cursor.to_i64() }
+    if at < 0 { at = 0 }
+    if at >= n { at = n - 1 }
+    pick(mut a.panes[k], at.to_u64(), false, extend)
+    reveal_cursor(mut a, k)
+}
+
+priv fn pick(mut p: Pane, ix: u64, add: bool, range: bool) {
+    if ix >= p.order.len() { return }
+    let name = p.entries[p.order[ix]].name.clone()
+    if range {
+        let lo = if p.anchor < ix { p.anchor } else { ix }
+        let hi = if p.anchor < ix { ix } else { p.anchor }
+        if !add { p.picked = Set.new() }
+        for i in lo..hi + 1 { if i < p.order.len() { let _ = p.picked.insert(p.entries[p.order[i]].name.clone()) } }
+    } else if add {
+        if p.picked.contains(name) { let _ = p.picked.remove(name) } else { let _ = p.picked.insert(name) }
+        p.anchor = ix
+    } else {
+        p.picked = Set.new()
+        let _ = p.picked.insert(name)
+        p.anchor = ix
+    }
+    p.cursor = ix
+}
+
+/// Next or previous file in the same folder, so pictures and clips can be paged through.
+priv fn sibling(mut a: App, id: u64, by: i64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(k) = a.pane_ix(id) else { return }
+    let path = a.panes[k].path()
+    let dir = parent_of(path)
+    let es: Vec<Entry> = (try list_folder(dir)).ok() ?? []
+    // The next picture is the next one in the list it was opened from: one in sight, or the one this pane came from.
+    a.panes[k].packed = a.pack_of(dir) != ""
+    let how = a.panes[k].sorting()
+    let leaves: Vec<u64> = []
+    Tree.leaves(a.tabs[a.tab].tree, mut leaves)
+    for p in leaves { if a.pane_ix(p) is .Some(f) && a.panes[f].kind is .Folder && a.panes[f].path() == dir { how = a.panes[f].sorting(); break } }
+    let order = arrange(es, how, a.hidden, "")
+    let files: Vec<str> = []
+    for i in order { if !es[i].folder { files.push(es[i].name.clone()) } }
+    let here = leaf_of(path)
+    for i in 0..files.len() {
+        if files[i] == here {
+            let to = i.to_i64() + by
+            if to >= 0 && to < files.len().to_i64() { go(mut a, id, join(dir, files[to.to_u64()])) }
+            return
+        }
+    }
+}
+
+priv fn open_chosen(mut a: App, id: u64, beside: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    // While someone waits for a file, opening one means that one.
+    if a.give.on && a.give.pane == id && a.give.want is .File | .Files && hand_over(mut a) { return }
+    let .Some(k) = a.pane_ix(id) else { return }
+    if !(a.panes[k].kind is .Folder) {
+        if a.panes[k].kind is .App { launch(mut a, id) }
+        return
+    }
+    let list = a.panes[k].chosen()
+    let path = if !list.is_empty() { list[0].clone() } else if a.panes[k].strip_w(a.rect_of(id)) > 0.0 && a.panes[k].big_ix() is .Some(i) { a.panes[k].path_at(i) } else { return }
+    let folder = kind_at(a.panes[k], leaf_of(path)) is .Folder
+    a.note = ""
+    if !beside && a.beside && open_panel(mut a, id, path, folder) { return }
+    let to = if beside || (a.beside && !folder) { go_beside(mut a, id, path, beside) } else { go(mut a, id, path); id }
+    // Double-clicking a program means running it.
+    let .Some(z) = a.pane_ix(to) else { return }
+    if a.panes[z].kind is .App && a.panes[z].path() == path { launch(mut a, to) }
+}
+
+priv fn kind_at(p: Pane, name: str) -> Kind {
+    for e in p.entries { if e.name == name { return e.kind } }
+    .Binary
+}
+
+priv fn launch(mut a: App, id: u64) {
+    let .Some(k) = a.pane_ix(id) else { return }
+    if a.panes[k].session { return }
+    let path = a.panes[k].path()
+    if !a.native { a.note = "Vein cannot start programs on this system."; return }
+    a.jobs.push(.Start { pane: id, path, outside: false })
+}
+
+/// One program as it is now.
+pub fn stamp_of(path: str) -> str needs { std.sys.Fs } {
+    let s = (try std.sys.Fs.stat(path)).ok()
+    if s is .Some(i) { "${i.len}|${i.modified.ns}|$path" } else { "" }
+}
+
+/// Starts what was waiting for a yes.
+pub fn start_now(mut a: App) {
+    let path = a.start.path.clone()
+    let id = a.start.pane
+    let outside = a.start.outside
+    a.start = Start {}
+    if outside { a.jobs.push(.System { path }); return }
+    let .Some(k) = a.pane_ix(id) else { return }
+    if a.panes[k].session || a.panes[k].path() != path { return }
+    let _ = a.shown.insert(path.clone())
+    a.panes[k].session = true
+    a.panes[k].state = STATE_LOADING
+    a.jobs.push(.OpenSession { pane: id, kind: SESSION_APP, path })
+}
+
+/// The folder a pane works in: itself, or the folder holding the file it shows.
+pub fn folder_of(p: Pane) -> str {
+    if p.kind is .Folder { return p.path() }
+    if !(p.kind is .Web) { return parent_of(p.path()) }
+    // Beside a web page, "here" is the last folder this pane was in.
+    let last = p.hist.last_path()
+    if last == "" { return if std.os.target() is .Windows { "C:\\" } else { "/" } }
+    if ext_of(leaf_of(last)) == "" { last } else { parent_of(last) }
+}
+
+/// What a file action applies to: the selection, or the file a pane shows.
+pub fn subjects(p: Pane) -> Vec<str> { if p.kind is .Folder { p.chosen() } else if p.kind is .Web { [] } else { [p.path()] } }
+
+priv fn ask(mut a: App, what: Ask, text: str, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.ask = what
+    a.draft = text.clone()
+    a.drafted = text.clone()
+    a.note = "" // what was said before is not about this question
+    a.menu.open = false
+    if !(what is .Delete | .Start | .Travel | .Info | .Erase | .Ear | .Quick) { cmds.focus(ask_id(what, a.focus())) }
+    move cmds
+}
+
+/// A name Windows and Linux both accept. Returns why not, or nothing.
+pub fn bad_name(name: str) -> str {
+    if name.trim() == "" { return "Type a name." }
+    if name == "." || name == ".." { return "That name is reserved." }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+            return "A name cannot contain / \\ : * ? \" < > or |"
+        }
+    }
+    if name.ends_with(".") || name.ends_with(" ") { return "A name cannot end with a dot or a space." }
+    let parts: Vec<str> = name.lower().split(".")
+    let first: str = parts[0].trim()
+    if first == "con" || first == "prn" || first == "aux" || first == "nul" { return "Windows keeps that name for itself." }
+    if first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && first.byte(3) >= '1' && first.byte(3) <= '9' {
+        return "Windows keeps that name for itself."
+    }
+    ""
+}
+
+/// Chromium has arrived: pages that were waiting for it load.
+pub fn web_arrived(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    for id in pane_ids(a) {
+        let .Some(k) = a.pane_ix(id) else { continue }
+        if a.panes[k].waits_for_engine() { release(mut a, k); load(mut a, id) }
+    }
+}
+
+/// Something a web page asked of Vein: `kind pane text`. Returns what a key pressed there means, for
+/// the window to do: only the window can put the cursor in the address box.
+pub fn web_said(mut a: App, line: str) -> Option<Msg> needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let parts: Vec<str> = line.split(" ")
+    if parts.len() < 2 { return .None }
+    let id = parts[1].parse_u64() ?? 0
+    if a.desk_ix(id) is .Some(i) {
+        // The page of an editor speaks for the pane it is in. What voice asked it goes where voice looks.
+        if parts[0] == "a" && parts.len() > 4 && (parts[2].parse_u64() ?? 0) < PAGE_ASKS { a.bench.desks[i].hear(parts[2].parse_u64() ?? 0, line[parts[1].len() + parts[2].len() + parts[3].len() + 5..]); return .None }
+        id = a.bench.desks[i].pane
+    }
+    let .Some(k) = a.pane_ix(id) else { return .None }
+    let head = parts[0].len() + parts[1].len() + 2
+    let rest: str = if line.len() > head { line[head..].clone() } else { "" }
+    match parts[0] {
+        // A link that wants a tab of its own. Only web addresses: a page may not open files here.
+        "w" => if rest.starts_with("https://") || rest.starts_with("http://") {
+            let dir = folder_of(a.panes[k])
+            start(mut a, dir)
+            let fresh = a.focus()
+            go(mut a, fresh, rest)
+        }
+        "i" => if a.focus() != id { let _ = act_on(mut a, .Focus(id), ui.Cmds.new()) }
+        "p" => {
+            let bits: Vec<str> = rest.split(" ")
+            let want: Want = match bits[0] { "2" => .Folder, "1" => .Files, _ => .File }
+            let kinds: str = if rest.len() > bits[0].len() + 1 { rest[bits[0].len() + 1..].clone() } else { "" }
+            if a.tabs[a.tab].tree.holds(id) { begin_give(mut a, Give { want, web: id, who: if a.panes[k].kind is .Edit { leaf_of(a.panes[k].path()) } else { host_of(a.panes[k].path()) }, kinds }) }
+            else { a.jobs.push(.GiveWeb { pane: id, paths: [] }) }
+        }
+        "l" => { a.note = "Saved ${leaf_of(rest)} in ${leaf_of(parent_of(rest))}."; refresh_folders(mut a) }
+        "a" => {
+            // `number ok json`
+            let bits: Vec<str> = rest.split(" ")
+            if bits.len() < 3 { return .None }
+            let from = bits[0].len() + bits[1].len() + 2
+            if a.answers.len() > 50 { a.answers = Map.new() }
+            let _ = a.answers.insert(bits[0].parse_u64() ?? 0, rest[from..].clone())
+        }
+        "k" => {
+            let bits: Vec<str> = rest.split(" ")
+            if bits.len() < 2 { return .None }
+            let shift = (bits[1].parse_u64() ?? 0) == 3
+            let act: Act = match bits[0].parse_u64() ?? 0 {
+                37 => .Back, 39 => .Forward, 9 => .NextTab, 116 | 82 => .Refresh, 117 => .NextPane
+                76 => .Path, 84 => .NewTab, 87 => .ClosePane, 66 => .Sidebar, 73 => .Strip, 68 => .Pin, 69 => .Web, 72 => .Blur
+                187 => .ZoomIn, 189 => .ZoomOut, 48 => .ZoomFit, 220 => if shift { .SplitDown } else { .SplitRight }
+                32 => .TalkHere
+                _ => return .None
+            }
+            return .Some(.On { pane: id, act })
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// True when the folder lists exactly this name, letter for letter.
+fn holds(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let r = (try std.sys.Fs.list(dir)).ok()
+    if r is .Some(list) { for d in list { if d.name == name { return true } } }
+    false
+}
+
+/// Renames a file or folder where it is. Returns what went wrong, or nothing.
+pub fn rename_path(mut a: App, from: str, name: str) -> str needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let to = join(parent_of(from), name)
+    if leaf_of(from) == name { return "" }
+    // Changing only the case of a name finds itself on Windows, and that is fine.
+    // Where case matters, both names can be there, and then the other file must be left alone.
+    if taken(to) && (leaf_of(from).lower() != name.lower() || holds(parent_of(from), name)) { return "That name is already used here." }
+    if (try std.sys.Fs.rename(from, to)) is .Err(_) { return "It could not be renamed. A program may have it open." }
+    // Panes that show it, or something inside it, go along.
+    follow(mut a, from, to)
+    refresh_folders(mut a)
+    record(mut a, .Renamed, [Step { from: from.clone(), to }])
+    ""
+}
+
+/// Makes an empty file or a folder. Returns what went wrong, or nothing.
+pub fn create_at(mut a: App, dir: str, name: str, folder: bool) -> str needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let bad = bad_name(name)
+    if bad != "" { return bad }
+    let to = join(dir, name)
+    if taken(to) { return "That name is already used here." }
+    let r = if folder { try std.sys.Fs.create_dir(to) } else { try std.sys.Fs.write(to, []) }
+    if r is .Err(_) { return "It could not be made here." }
+    refresh_folders(mut a)
+    record(mut a, .Made, [Step { from: "", to }])
+    ""
+}
+
+priv fn confirm(mut a: App) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let id = a.focus()
+    let .Some(k) = a.pane_ix(id) else { return }
+    let what = a.ask
+    let text = a.draft.clone()
+    let dir = folder_of(a.panes[k])
+    match what {
+        .None => {}
+        .Filter => {}
+        .Path => {
+            let want = text.trim()
+            if want != a.panes[k].path() && !(is_web(want) && is_page(want)) && landing_of(text, home_of(a)) is .Some(l) {
+                if l.hits.is_empty() { a.note = l.said.clone(); return }
+                // The nearest folder is an offer in a list. Here it would only look like the wrong place.
+                if l.hits[0].why != "" && !is_shared(l.hits[0].path) { a.note = "Nothing is at that path."; return }
+                want = l.hits[0].path.clone()
+                // Never looked for on the web instead.
+                if !taken(want) { a.note = "Nothing is at that path."; return }
+            }
+            if !taken(want) {
+                let url = web_address(want)
+                // Words typed over a web page are a web search; anywhere else they never leave this PC.
+                if url == "" && a.panes[k].kind is .Web && want != "" { url = web_search(want) }
+                if url == "" { a.note = "Nothing is at that path."; return }
+                a.ask = .None
+                a.draft = ""
+                go(mut a, id, url)
+                return
+            }
+            go(mut a, id, want)
+        }
+        .Suggest => {
+            let ad = a.advice.clone()
+            let list: Vec<str> = []
+            for t in ad.tags { if ad.on.contains(t) { list.push(t.clone()) } }
+            if list.is_empty() { let _ = a.tags.remove(ad.path) } else { let _ = a.tags.insert(ad.path.clone(), list) }
+            a.note = "Tags saved."
+            a.jobs.push(.Tag { path: ad.path.clone() })
+            if ad.move_it && ad.folder != "" {
+                let showing = !(a.panes[k].kind is .Folder)
+                let up = parent_of(ad.path)
+                if showing { go(mut a, id, up) }
+                bring(mut a, [ad.path.clone()], ad.folder, true)
+            }
+        }
+        .Info | .Heard | .Ear | .Quick | .Room => {}
+        .Colors => a.palette.open = false
+        .Many => {
+            if a.many.changed == 0 { return }
+            let why = confirm_many(mut a)
+            if why != "" { a.note = why; return }
+            let names = a.many.names.clone()
+            if a.pane_ix(id) is .Some(z) && a.panes[z].kind is .Folder { pick_named(mut a, z, names); reveal_cursor(mut a, z) }
+            a.note = "Renamed ${count_text(a.many.changed)}. ${key_name("Ctrl Z")} brings the old names back."
+            a.many = Many {}
+        }
+        .Erase => { a.jobs.push(.Erase { paths: a.doomed.clone() }); a.doomed = [] }
+        .Group => {
+            if text.trim() != "" && a.group(a.naming) is .Some(g) { a.groups[g].name = text.trim().clone() }
+            pick_none(mut a)
+        }
+        .Travel => { a.ask = .None; let to = a.trip; set_out(mut a, to, true); return }
+        .Start => { let _ = a.allowed.insert(stamp_of(a.start.path)); start_now(mut a) }
+        .Delete => {
+            let paths = subjects(a.panes[k])
+            a.jobs.push(.Trash { pane: id, paths })
+        }
+        _ => {
+            let why = if what is .Rename {
+                let from = subjects(a.panes[k])
+                let bad = bad_name(text)
+                if from.is_empty() { "" } else if bad != "" { bad } else { rename_path(mut a, from[0], text) }
+            } else { create_at(mut a, dir, text, what is .NewFolder) }
+            if why != "" { a.note = why; return }
+            let .Some(z) = a.pane_ix(id) else { return }
+            if a.panes[z].kind is .Folder { land(mut a, z, text) }
+            // An empty Word file is nothing to look at, so a new one opens for writing. The editor fills it in.
+            if what is .NewFile && has_tools(text) { a.ask = .None; a.draft = ""; edit_at(mut a, id, join(dir, text)); return }
+        }
+    }
+    a.ask = .None
+    a.draft = ""
+}
+
+/// The tags on offer. A Mac's own colours come first there.
+fn choices() -> Vec<str> {
+    let out: Vec<str> = []
+    if std.os.target() is .MacOs { for t in COLOURS { out.push(t.clone()) } }
+    for t in TAGS { out.push(t.clone()) }
+    out
+}
+
+/// Opens the box that suggests a folder and tags. The model is asked by the loop.
+pub fn suggest(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let own = a.tags.get_view(path)
+    let ad = Advice { path: path.clone(), tags: choices() }
+    if own is .Some(list) { for t in list { let _ = ad.on.insert(t.clone()) } }
+    // Tags used before are offered again.
+    for (_, list) in a.tags.entries() { for t in list { if ad.tags.len() < 40 && !ad.tags.contains(t) { ad.tags.push(t.clone()) } } }
+    if !(kind_of(leaf_of(path), (try std.sys.Fs.list(path)).ok() is .Some(_)) is .Folder) { ad.folders = folders_near(path, a.pins) }
+    a.advice = ad
+    a.ask = .Suggest
+    a.menu.open = false
+    a.note = ""
+}
+
+pub fn count_text(n: u64) -> str { if n == 1 { "1 item" } else { "$n items" } }
+
+/// The large place and the folders beside it move along to the file in front.
+fn lead(mut a: App) {
+    let id = a.focus()
+    let .Some(k) = a.pane_ix(id) else { return }
+    // A folder stays usable where it is; it becomes the large one when asked to.
+    if a.panes[k].kind is .Folder { a.led = ""; return }
+    a.tabs[a.tab].main = id
+    let path = a.panes[k].path()
+    let now = "$id|$path"
+    if now == a.led { return }
+    a.led = now
+    let dir = parent_of(path)
+    let name = leaf_of(path)
+    let leaves: Vec<u64> = []
+    Tree.leaves(a.tabs[a.tab].tree, mut leaves)
+    for p in leaves {
+        let .Some(f) = a.pane_ix(p) else { continue }
+        // Several picked files are someone's work, so they stay picked.
+        if !(a.panes[f].kind is .Folder) || a.panes[f].path() != dir || a.panes[f].picked.len() > 1 { continue }
+        for i in 0..a.panes[f].order.len() {
+            if a.panes[f].entries[a.panes[f].order[i]].name != name { continue }
+            a.panes[f].picked = Set.new()
+            let _ = a.panes[f].picked.insert(name.clone())
+            a.panes[f].cursor = i
+            a.panes[f].anchor = i
+            if a.rect_of(p).w > 0.0 { reveal_cursor(mut a, f) }
+            break
+        }
+    }
+}
+
+/// One thing a person or an agent did. Wherever it led is written down, so it can be undone.
+pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let c = act_on(mut a, move msg, move cmds)
+    // Left without Done, whatever took its place: what was only tried goes back.
+    if a.palette.open && !(a.ask is .Colors) { undo_palette(mut a) }
+    lead(mut a)
+    note_view(mut a)
+    c
+}
+
+fn act_on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let id = a.focus()
+    match msg {
+        .Do(act) => { return do_act(mut a, act, move cmds) }
+        .On { pane, act } => {
+            a.tabs[a.tab].focus = pane
+            return do_act(mut a, act, move cmds)
+        }
+        .Front(p) => { if !a.tabs[a.tab].tree.holds(p) { return move cmds }; if a.full == id && id != 0 { a.full = p }; a.tabs[a.tab].focus = p; a.tabs[a.tab].main = p; a.menu.open = false; a.trail = false }
+        .Focus(p) => { a.tabs[a.tab].focus = p; a.menu.open = false; a.trail = false }
+        .Go { pane, path } => {
+            let to = if pane == 0 { id } else { pane }
+            a.tabs[a.tab].focus = to
+            a.menu.open = false
+            a.note = "" // it was about the place before
+            // "This PC" and "Network" are Explorer's own places.
+            if path.starts_with("shell:") { for p in a.places { if p.path == path { a.jobs.push(.System { path }); return move cmds } } }
+            go(mut a, to, path)
+        }
+        .Jump { pane, ix } => {
+            a.trail = false
+            let .Some(k) = a.pane_ix(pane) else { return move cmds }
+            if a.panes[k].hist.jump(ix) { load(mut a, pane) }
+        }
+        .Travel(ix) => {
+            a.trail = false
+            // One click could move a lot of files back, so that is asked first.
+            let files = a.crossing(ix)
+            if files.is_empty() { set_out(mut a, ix, true) } else { a.trip = ix; a.ask = .Travel; a.note = "" }
+        }
+        .Column { pane, dir, name, folder } => {
+            a.tabs[a.tab].focus = pane
+            a.trail = false
+            let .Some(k) = a.pane_ix(pane) else { return move cmds }
+            if folder { go(mut a, pane, join(dir, name)) } else { a.panes[k].land_on = name; go(mut a, pane, dir) }
+        }
+        .Letter(ch) => type_ahead(mut a, ch)
+        .Pick { pane, ix, add, range, twice, x, y } => {
+            a.tabs[a.tab].focus = pane
+            a.menu.open = false
+            a.trail = false
+            a.note = ""
+            let .Some(k) = a.pane_ix(pane) else { return move cmds }
+            if ix >= a.panes[k].order.len() { return move cmds }
+            let name = a.panes[k].entries[a.panes[k].order[ix]].name.clone()
+            let path = a.panes[k].path_at(ix)
+            if twice {
+                pick(mut a.panes[k], ix, false, false)
+                a.drag = Drag {}
+                // Double-clicking a file that is open here already means its own program. The preview's one press never does.
+                if !add && x > 0.0 && a.hands_over(path) { a.jobs.push(.OpenIn { paths: [path], app: "", keep: false }) } else { open_chosen(mut a, pane, add) }
+                a.showing = ""
+                return move cmds
+            }
+            a.showing = if !add && !range && a.opened().contains(path) { path } else { "" }
+            // Pressing on one of several selected files keeps them all, so they can be dragged.
+            if add || range || !a.panes[k].picked.contains(name) { pick(mut a.panes[k], ix, add, range) }
+            a.drag = Drag { armed: true, pane, ix, x, y }
+        }
+        .Context { pane, ix, item, x, y } => {
+            a.tabs[a.tab].focus = pane
+            a.trail = false
+            let .Some(k) = a.pane_ix(pane) else { return move cmds }
+            if item && ix < a.panes[k].order.len() {
+                let name = a.panes[k].entries[a.panes[k].order[ix]].name.clone()
+                if !a.panes[k].picked.contains(name) { pick(mut a.panes[k], ix, false, false) }
+            }
+            a.menu = Menu { open: true, pane, on_item: item || !(a.panes[k].kind is .Folder), x, y }
+        }
+        .DragTo { x, y } => {
+            if a.drag.armed {
+                let dx = x - a.drag.x
+                let dy = y - a.drag.y
+                if a.drag.live || dx * dx + dy * dy > 36.0 { 
+                    a.drag.live = true; a.drag.x = x; a.drag.y = y
+                    if a.native && leaves(a, x, y) {
+                        let from = a.drag.pane
+                        a.drag = Drag {}
+                        if a.pane_ix(from) is .Some(k) { let paths = a.panes[k].chosen(); if !paths.is_empty() { a.jobs.push(.DragOut { paths }) } }
+                    }
+                }
+            }
+        }
+        .Drop { x, y, copy } => {
+            let d = a.drag
+            let live = d.live
+            let from = d.pane
+            let ix = d.ix
+            a.drag = Drag {}
+            let .Some(k) = a.pane_ix(from) else { return move cmds }
+            if !live {
+                // A plain click on one of several selected files narrows the selection to it.
+                if a.panes[k].picked.len() > 1 && !copy && a.panes[k].cursor != ix { pick(mut a.panes[k], ix, false, false) }
+                // In columns one click on a folder opens it as the next column.
+                else if !copy && a.panes[k].in_cols && ix < a.panes[k].order.len() && a.panes[k].picked.len() == 1 && a.panes[k].entries[a.panes[k].order[ix]].folder { let to = a.panes[k].path_at(ix); go(mut a, from, to) }
+                return move cmds
+            }
+            let paths = a.panes[k].chosen()
+            let target = drop_target(a, x, y)
+            if target != "" && target != a.panes[k].path() { bring(mut a, paths, target, !copy) }
+        }
+        .DragOff => a.drag = Drag {}
+        .Sort { pane, by, then } => {
+            let .Some(k) = a.pane_ix(pane) else { return move cmds }
+            let s = a.panes[k].sorting()
+            reorder(mut a, k, if then && by != s.by { s.then_by(by) } else { s.first_by(by) })
+        }
+        .Order { pane, to } => { a.menu.open = false; if a.pane_ix(pane) is .Some(k) { reorder(mut a, k, to) } }
+        .OrderAll(pane) => {
+            a.menu.open = false
+            let .Some(k) = a.pane_ix(pane) else { return move cmds }
+            a.sort = a.panes[k].sort
+            let to = a.sort
+            for i in 0..a.panes.len() { if a.panes[i].packed { a.panes[i].sort = to } else if a.panes[i].sort != to { reorder(mut a, i, to) } }
+        }
+        .Ratio { split, to } => {
+            if split == 0 { let at = if a.wing_left { 1.0 - to } else { to }; a.wing_at = if at < 0.2 { 0.2 } else if at > 0.8 { 0.8 } else { at }; return move cmds }
+            let next = Tree.set_ratio(a.tabs[a.tab].tree, split, to)
+            a.tabs[a.tab].tree = move next
+        }
+        .StripAt(to) => {
+            a.strip_at = strip_share(to)
+            for k in 0..a.panes.len() { a.panes[k].strip_at = a.strip_at }
+        }
+        .SideAt(to) => a.side_at = if !(to > 120.0) { 120.0 } else if to > 480.0 { 480.0 } else { to }
+        .ColAt { pane, n, to, done } => {
+            let .Some(k) = a.pane_ix(pane) else { return move cmds }
+            let r = a.rect_of(pane)
+            if !a.panes[k].cols_drag { a.panes[k].cols_held = a.panes[k].cols_n(r); a.panes[k].cols_drag = true }
+            let all = a.panes[k].cols_held
+            if to >= 0.0 && n > 0 {
+                // All columns that are there stay there while the line moves.
+                let most = if all == 0 { 600.0 } else { (r.w - 241.0) / all.to_f32() }
+                let w = col_width(to / n.to_f32())
+                a.col_w = if w > most && most > 110.0 { most } else { w }
+                for z in 0..a.panes.len() { a.panes[z].col_w = a.col_w }
+            }
+            if done { a.panes[k].cols_drag = false }
+        }
+        .Tab(t) => if t < a.tabs.len() { pick_none(mut a); a.tab_at = t; a.tab = t; a.menu.open = false; a.trail = false }
+        .ShutTab(t) => close_tab(mut a, t)
+        .PickTab { ix, add, range } => {
+            a.menu.open = false
+            a.trail = false
+            if add || range { pick_tab(mut a, ix, add, range) } else { return act_on(mut a, .Tab(ix), move cmds) }
+        }
+        .OpenIn { pane, app, keep } => {
+            let .Some(k) = a.pane_ix(if pane == 0 { id } else { pane }) else { return move cmds }
+            a.menu.open = false
+            a.jobs.push(.OpenIn { paths: for_openers(a.panes[k]), app, keep })
+        }
+        .TopMenu { about, ix, x, y } => {
+            // These two are about a pane.
+            if about is .Openers | .Order { if a.pane_ix(ix) is .None { return move cmds }; a.tabs[a.tab].focus = ix }
+            a.trail = false
+            // A menu on a tab nobody picked is about that tab.
+            if about is .Tabs && ix < a.tabs.len() && !a.tabs[ix].picked { pick_none(mut a); a.tabs[ix].picked = a.tab != ix }
+            a.menu = Menu { open: true, pane: a.focus(), about, x, y }
+        }
+        .Fold(id) => if a.group(id) is .Some(g) { a.groups[g].shut = !a.groups[g].shut }
+        .GroupMenu { group, x, y } => {
+            a.trail = false
+            for i in 0..a.tabs.len() { a.tabs[i].picked = a.tabs[i].group == group }
+            a.menu = Menu { open: true, pane: a.focus(), about: .Tabs, x, y }
+        }
+        .Draft(s) => {
+            a.draft = s
+            a.note = ""
+            if a.ask is .Many { name_all(mut a) }
+            if a.ask is .Colors { let t = a.draft.clone(); type_color(mut a, t) }
+            if a.ask is .Filter {
+                let hidden = a.hidden
+                let .Some(k) = a.pane_ix(id) else { return move cmds }
+                a.panes[k].filter = a.draft.clone()
+                a.panes[k].order = arrange(a.panes[k].entries, a.panes[k].sorting(), hidden, a.panes[k].filter)
+                a.panes[k].cursor = 0
+                a.panes[k].picked = Set.new()
+                a.panes[k].want_y = .Some(0.0)
+            }
+        }
+        .Seek { pane, to } => {
+            let .Some(k) = a.pane_ix(pane) else { return move cmds }
+            let at = (a.panes[k].len_ms.to_f32() * to).to_u64()
+            a.panes[k].at_ms = at
+            a.jobs.push(.Command { pane, what: CMD_SEEK, value: at })
+        }
+        .Spin { pane, x, y, first } => if a.pane_ix(pane) is .Some(k) {
+            let h = a.panes[k].held
+            if first { a.panes[k].held = Pose { turn: h.turn, tilt: h.tilt, near: h.near, turn0: h.turn, tilt0: h.tilt } }
+            else { a.panes[k].held = Pose { turn: h.turn0 + x * 0.008, tilt: h.tilt0 + y * 0.008, near: h.near, turn0: h.turn0, tilt0: h.tilt0 }; redraw_turning(mut a, k) }
+        }
+        .Volume { pane, to } => {
+            let .Some(k) = a.pane_ix(pane) else { return move cmds }
+            a.panes[k].volume = to
+            a.jobs.push(.Command { pane, what: CMD_VOLUME, value: (to * 1000.0).to_u64() })
+        }
+        .Unpin(p) => a.pins.retain { x => x != p }
+        .Eject(p) => if a.leaving == "" { a.note = "Ejecting ${place_name(a, p)}…"; a.leaving = p.clone(); a.jobs.push(.Eject { path: p }) }
+        .Query(q) => { a.find.query = q; a.find.recent = false; a.find.dirty = true; a.find.at = 0; if a.find.spoken { a.find.spoken = false; a.find.want = ""; a.find.when = "" } }
+        .Spoken { query, want, when, root } => {
+            a.find.query = query
+            a.find.spoken = want != "" || when != ""
+            a.find.want = want
+            a.find.when = when
+            if root != "" { a.find.root = root }
+            a.find.recent = false
+            a.find.dirty = true
+            a.find.at = 0
+        }
+        .Hit(i) => {
+            if i < a.find.hits.len() {
+                let hit = a.find.hits[i].clone()
+                a.find.open = false
+                if hit.typed { land_at(mut a, id, hit.path) } else { go(mut a, id, hit.path) }
+            }
+        }
+        .ToggleTag(t) => { if !a.advice.on.remove(t) { let _ = a.advice.on.insert(t) } }
+        .Uncover(path) => uncover(mut a, path)
+        .AgentPanel => a.agent.panel = !a.agent.panel
+        .AgentAnswer { id, yes } => a.jobs.push(.AgentAnswer { id, yes })
+        .AgentCareful => a.agent.careful = !a.agent.careful
+        .AgentCovered => a.agent.sees_covered = !a.agent.sees_covered
+        .AgentOut => a.jobs.push(.AgentOut)
+        .ToggleMove => a.advice.move_it = !a.advice.move_it
+        .Tint(d) => dab(mut a, d)
+        .Room(s) => stroll(mut a, s)
+        .Many(f) => {
+            let turn = f is .Way(_)
+            fix_many(mut a, f)
+            if turn && a.many.how != .Capitals { cmds.focus(ask_id(.Many, a.focus())) }
+        }
+        .Quick(p) => { if p is .Shown { cmds.focus(bar_field()) }; bar_press(mut a, p) }
+        .Shut => { a.quick.recording = false; a.menu.open = false; a.trail = false; a.find.open = false; a.ask = .None }
+    }
+    move cmds
+}
+
+/// The folder under the pointer: a folder row, a sidebar place, or the pane's own folder.
+/// True where a drag is no longer Vein's own: outside the window, or over a page or program inside it.
+fn leaves(a: App, x: f32, y: f32) -> bool {
+    if x < 0.0 || y < 0.0 || x > a.w || y > a.h { return true }
+    for placed in a.layout().panes {
+        let r = placed.rect
+        if x < r.x || x > r.x + r.w || y < r.y + HEAD_H || y > r.y + r.h { continue }
+        if a.pane_ix(placed.pane) is .Some(k) { return a.panes[k].session && a.panes[k].kind is .Web | .App }
+    }
+    false
+}
+
+/// Files the system asks Vein to open, each in a tab of its own. One that is open already comes to the front.
+pub fn open_handed(mut a: App, paths: Vec<str>) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    for p in paths {
+        let there: Option<u64> = .None
+        for i in 0..a.tabs.len() { if a.pane_ix(a.tabs[i].focus) is .Some(k) { if a.panes[k].path() == p { there = .Some(i) } } }
+        if there is .Some(i) { a.tab = i } else { start(mut a, p) }
+    }
+}
+
+/// Goes straight to a pasted path: into a folder, or to a file in its folder, with the file open beside it.
+pub fn land_at(mut a: App, from: u64, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { a.note = "Nothing is at $path."; return }
+    a.note = ""
+    // From an open file it is the folder beside that moves, so list and file keep their sides.
+    let id = from
+    if a.pane_ix(from) is .Some(k) && !(a.panes[k].kind is .Folder) {
+        let all: Vec<u64> = []
+        Tree.leaves(a.tabs[a.tab].tree, mut all)
+        for p in all { if id == from && a.pane_ix(p) is .Some(z) && a.panes[z].kind is .Folder { id = p } }
+    }
+    a.tabs[a.tab].focus = id
+    if s.kind is .Dir && !is_bundle(leaf_of(path)) { go(mut a, id, path); return }
+    let dir = parent_of(path)
+    go(mut a, id, dir)
+    if a.pane_ix(id) is .Some(k) { land(mut a, k, leaf_of(path)) }
+    // A program is only shown. Starting it takes a second, deliberate step.
+    if starts_things(leaf_of(path)) || is_bundle(leaf_of(path)) { return }
+    let to = go_beside(mut a, id, path, false)
+    a.tabs[a.tab].focus = to
+}
+
+/// The same from outside the window: in the tab that shows the folder already, or a new one.
+pub fn arrive_in_tab(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { a.note = "Nothing is at $path."; return }
+    open_handed(mut a, [if s.kind is .Dir && !is_bundle(leaf_of(path)) { path.clone() } else { parent_of(path) }])
+    let id = a.focus()
+    land_at(mut a, id, path)
+}
+
+/// Files let go over the window, from anywhere.
+pub fn dropped(mut a: App, paths: Vec<str>, x: f32, y: f32, moving: bool) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let to = drop_target(a, x, y)
+    if to == "" || paths.is_empty() { a.note = "Let go over a folder."; return }
+    if moving && parent_of(paths[0]) == to { return }
+    bring(mut a, paths, to, moving)
+}
+
+/// What a place in the sidebar is called.
+pub fn place_name(a: App, path: str) -> str {
+    for p in a.places { if p.path == path { return p.name.clone() } }
+    leaf_of(path)
+}
+
+/// The disk `path` is out. Panes that showed something on it go home, and the rest of Vein forgets it.
+pub fn disk_left(mut a: App, path: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let home = home_of(a)
+    let on_it: Vec<u64> = []
+    for p in a.panes { if !is_web(p.path()) && is_within(p.path(), path) { on_it.push(p.id) } }
+    for id in on_it { go(mut a, id, home) }
+}
+
+pub fn drop_target(a: App, x: f32, y: f32) -> str {
+    for placed in a.layout().panes {
+        let r = placed.rect
+        if x < r.x || x > r.x + r.w || y < r.y || y > r.y + r.h { continue }
+        let .Some(k) = a.pane_ix(placed.pane) else { return "" }
+        let p = a.panes[k]
+        if !(p.kind is .Folder) { return "" }
+        let cols = p.cols_n(r)
+        if x < r.x + p.cols_w(r) { return p.cols[p.cols.len() - cols + (ui.nonneg_f32(x - r.x) / p.col_w).to_u64()].dir.clone() }
+        let top = r.y + head_h(r) + (if p.grid { 0.0 } else { cols_h(r) })
+        if y > top && x < r.x + r.w - p.strip_w(r) {
+            let at = y - top + p.y
+            let ix = if p.grid { (at / TILE_H).to_u64() * p.columns(r) + (ui.nonneg_f32(x - r.x - 8.0) / p.tile_w(r)).to_u64() } else { (at / ROW_H).to_u64() }
+            if ix < p.order.len() && p.entries[p.order[ix]].folder && !p.picked.contains(p.entries[p.order[ix]].name) { return p.path_at(ix) }
+        }
+        return p.path()
+    }
+    ""
+}
+
+priv fn do_act(mut a: App, act: Act, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Clock, Arrivals } {
+    let id = a.focus()
+    let .Some(k) = a.pane_ix(id) else { return move cmds }
+    let folder = a.panes[k].kind is .Folder
+    let was_menu = a.menu.open
+    a.menu.open = false
+    match act {
+        .Talk | .TalkHere => { a.jobs.push(.Talk { here: act is .TalkHere }); return move cmds }
+        .FetchEar | .StopFetchEar => { a.jobs.push(.FetchEar { go: act is .FetchEar }); return move cmds }
+        .Cancel => if a.voice.on { a.jobs.push(.Hush); return move cmds }
+        .Confirm | .Open => if a.ask is .Heard {
+            let text = a.draft.trim()
+            if text != "" { a.ask = .None; a.draft = ""; a.jobs.push(.Obey { text }) }
+            return move cmds
+        } else if a.ask is .Ear { a.jobs.push(.FetchEar { go: true }); return move cmds }
+        .QuickBar => { a.quick.todo.push(.Show); return move cmds }
+        .QuickKey => { a.find.open = false; a.quick.note = ""; return ask(mut a, .Quick, "", move cmds) }
+        .Heard => { a.find.open = false; let t = a.draft.clone(); return ask(mut a, .Heard, t, move cmds) }
+        .SearchWeb => {
+            let q = a.draft.trim()
+            if !(a.ask is .Heard) || q == "" { return move cmds }
+            a.ask = .None
+            visit(mut a, web_search(q), false)
+            a.note = "Searched the web for “$q”."
+            return move cmds
+        }
+        _ => {}
+    }
+    if a.find.open {
+        match act {
+            .CursorUp => { if a.find.at > 0 { a.find.at -= 1 }; return move cmds }
+            .CursorDown => { if a.find.at + 1 < a.find.hits.len() { a.find.at += 1 }; return move cmds }
+            .Open | .Confirm => { let i = a.find.at; return act_on(mut a, .Hit(i), move cmds) }
+            .Cancel | .Find => { a.find.open = false; return move cmds }
+            .Fetch | .StopFetch => { a.jobs.push(.Fetch { go: act is .Fetch }); return move cmds }
+            .FetchWeb | .StopFetchWeb => { a.jobs.push(.FetchWeb { go: act is .FetchWeb }); return move cmds }
+            _ => {}
+        }
+    }
+    if !(a.ask is .None) {
+        match act {
+            .Fetch | .StopFetch => { a.jobs.push(.Fetch { go: act is .Fetch }); return move cmds }
+            .FetchWeb | .StopFetchWeb => { a.jobs.push(.FetchWeb { go: act is .FetchWeb }); return move cmds }
+            .Confirm | .Open => { if !((a.ask is .Erase || (a.ask is .Start && a.start.strong)) && act is .Open) { confirm(mut a) }; return move cmds }
+            .Cancel => {
+                a.start = Start {}
+                a.quick.recording = false
+                if a.ask is .Filter && a.draft != "" { let c = act_on(mut a, .Draft(""), move cmds); a.ask = .None; return c }
+                a.ask = .None
+                a.note = ""
+                return move cmds
+            }
+            .CursorUp | .CursorDown => {}
+            _ => {}
+        }
+    }
+    match act {
+        .Talk | .TalkHere | .Heard | .SearchWeb | .FetchEar | .StopFetchEar | .QuickBar | .QuickKey => {} // above
+        .Back => if a.panes[k].kind is .Web && a.panes[k].web_back { a.jobs.push(.Command { pane: id, what: CMD_WEB_BACK, value: 0 }) }
+        else if a.panes[k].kind is .Web { if a.panes[k].hist.leave_web() { load(mut a, id) } }
+        else {
+            let left = a.panes[k].path()
+            if a.panes[k].hist.back() { a.panes[k].land_on = leaf_of(left); load(mut a, id) }
+        }
+        .Forward => if a.panes[k].kind is .Web && a.panes[k].web_forward { a.jobs.push(.Command { pane: id, what: CMD_WEB_FORWARD, value: 0 }) }
+        else if a.panes[k].hist.forward() { load(mut a, id) }
+        .Up => if !(a.panes[k].kind is .Web) {
+            let left = a.panes[k].path()
+            // The way out of an archive leads to the folder it lies in.
+            left = a.packs.get(left) ?? left
+            let up = parent_of(left)
+            if up != "" && up != left { a.panes[k].land_on = leaf_of(left); go(mut a, id, up) }
+        }
+        .Refresh => if a.panes[k].kind is .Web && a.panes[k].state == STATE_FAILED { release(mut a, k); load(mut a, id) } else if a.panes[k].kind is .Web { a.jobs.push(.Command { pane: id, what: CMD_WEB_RELOAD, value: 0 }) } else if folder { refresh_folders(mut a) } else { load(mut a, id) }
+        .Open => open_chosen(mut a, id, false)
+        .OpenSplit => {
+            if folder { open_chosen(mut a, id, true) }
+        }
+        .SplitRight | .SplitDown => {
+            if !has_room(mut a) { return move cmds }
+            let path = a.panes[k].path()
+            // A file cannot be shown twice if it is a running program, so its folder opens instead.
+            if a.panes[k].kind is .App { path = parent_of(path) }
+            let fresh = split(mut a, id, path, act is .SplitRight)
+            a.tabs[a.tab].focus = fresh
+        }
+        .ClosePane => close_pane(mut a, id)
+        .NextPane => {
+            let all: Vec<u64> = []
+            Tree.leaves(a.tabs[a.tab].tree, mut all)
+            for i in 0..all.len() { if all[i] == id { let to = all[(i + 1) % all.len()]; if a.full == id { a.full = to }; a.tabs[a.tab].focus = to; a.tabs[a.tab].main = to; break } }
+        }
+        .NewTab => { let path = folder_of(a.panes[k]); start(mut a, path) }
+        .CloseTab => { let t = a.tab; close_tab(mut a, t) }
+        .NextTab => {
+            let from = a.tab
+            loop { a.tab = (a.tab + 1) % a.tabs.len(); let here = a.tab; if here == from { break }; a.tab = from; let shown = a.tab_shown(here); a.tab = here; if shown { break } }
+        }
+        .Wing | .WingFlip => {
+            a.menu.open = false
+            a.full = 0
+            if act is .WingFlip && a.wing { a.wing_left = !a.wing_left } else {
+                a.wing = !a.wing
+                if act is .WingFlip { a.wing_left = true }
+                if a.wing { a.even = true }
+            }
+            if a.even { let t = a.tab; even_out(mut a, t) }
+        }
+        .Even => { a.even = !a.even; a.full = 0; a.menu.open = false; if a.even { let t = a.tab; even_out(mut a, t) } }
+        .Full => { a.menu.open = false; a.led = ""; a.full = if a.full == id || count_panes(a) < 2 { 0 } else { id } }
+        .Fill4 | .Fill8 | .Fill16 | .Fill32 | .Fill64 => { a.menu.open = false; fill_to(mut a, match act { .Fill4 => 4, .Fill8 => 8, .Fill16 => 16, .Fill32 => 32, _ => 64 }) }
+        .PaneLeft | .PaneRight | .PaneUp | .PaneDown => {
+            a.full = 0
+            let to = beside_of(a, id, if act is .PaneLeft { -1.0 } else if act is .PaneRight { 1.0 } else { 0.0 }, if act is .PaneUp { -1.0 } else if act is .PaneDown { 1.0 } else { 0.0 })
+            a.tabs[a.tab].focus = to
+        }
+        .TabsAll | .TabsCopy | .TabsPaths | .TabsEvery | .TabsLinks | .TabsGroup | .TabsName | .TabsUngroup | .TabsJoin | .TabsApart | .TabsShut | .TabsOthers => {
+            a.menu.open = false
+            a.note = ""
+            if do_tabs(mut a, act) && a.group(a.naming) is .Some(g) { let was = a.groups[g].name.clone(); if act is .TabsGroup { was = "" }; return ask(mut a, .Group, was, move cmds) }
+        }
+        .Grid | .AsList | .AsGrid | .AsBoth | .AsCols | .Strip => {
+            let p = a.panes[k]
+            let to = match act {
+                .Grid => if p.grid { Act.AsList } else { Act.AsGrid }
+                .Strip => if p.strip && !p.grid && !p.in_cols { Act.AsList } else { Act.AsBoth }
+                _ => act
+            }
+            a.grid = to == .AsGrid
+            a.in_cols = to == .AsCols
+            a.strip = to == .AsBoth || to == .AsCols
+            a.panes[k].grid = a.grid
+            a.panes[k].in_cols = a.in_cols
+            a.panes[k].strip = a.strip
+            fill_cols(mut a, k)
+            a.panes[k].want_y = .Some(0.0)
+            reveal_cursor(mut a, k)
+        }
+        .Hidden => { a.hidden = !a.hidden; refresh_folders(mut a) }
+        .Sidebar => a.sidebar = !a.sidebar
+        .Light => { a.light = !a.light; if a.ask is .Colors { take_slot(mut a) } }
+        .Colors => open_palette(mut a)
+        .Room => {
+            let one = subjects(a.panes[k])
+            let path = if a.panes[k].kind is .Folder && one.len() == 1 && (try std.sys.Fs.list(one[0])).ok() is .Some(_) { one[0].clone() } else { folder_of(a.panes[k]) }
+            a.menu.open = false
+            if path != "" && !is_web(path) { a.jobs.push(.Room { path, disk: false }) }
+        }
+        .RoomHere | .RoomDisk => {
+            let path = folder_of(a.panes[k])
+            if is_web(path) || path == "" { path = home_of(a) }
+            a.menu.open = false
+            a.jobs.push(.Room { path, disk: act is .RoomDisk })
+        }
+        .Beside => a.beside = !a.beside
+        .Blur => { let on = !a.blur; set_blur(mut a, on) }
+        .Uncover => {
+            let s = subjects(a.panes[k])
+            if !s.is_empty() { uncover(mut a, s[0]) } else { let here = a.panes[k].path(); uncover(mut a, here) }
+        }
+        .Web => {
+            // The folder goes first in the history, so Back leads out of the web again.
+            let dir = folder_of(a.panes[k])
+            start(mut a, dir)
+            let fresh = a.focus()
+            go(mut a, fresh, WEB_START)
+        }
+        .AsPage => {
+            let s = subjects(a.panes[k])
+            if !s.is_empty() { let url = file_address(s[0]); go(mut a, id, url) }
+        }
+        .Trail => a.trail = !a.trail
+        .Copy | .Cut => {
+            let paths = subjects(a.panes[k])
+            if !paths.is_empty() {
+                let verb = if act is .Cut { "Ready to move" } else { "Copied" }
+                a.note = "$verb ${count_text(paths.len())}."
+                a.jobs.push(.ClipPut { paths, cut: act is .Cut })
+            }
+        }
+        .Paste => a.jobs.push(.Paste { pane: id })
+        .Delete => if !subjects(a.panes[k]).is_empty() { return ask(mut a, .Delete, "", move cmds) }
+        .Rename => {
+            let s = subjects(a.panes[k])
+            if s.len() > 1 { a.draft = ""; open_many(mut a, k); return ask(mut a, .Many, "", move cmds) }
+            if !s.is_empty() { let n = leaf_of(s[0]); return ask(mut a, .Rename, n, move cmds) }
+        }
+        .Suggest => {
+            let s = subjects(a.panes[k])
+            if !s.is_empty() { suggest(mut a, s[0]) }
+        }
+        .Fetch | .StopFetch => a.jobs.push(.Fetch { go: act is .Fetch })
+        .RenewNow => a.jobs.push(.RenewNow)
+        .FetchWeb | .StopFetchWeb => a.jobs.push(.FetchWeb { go: act is .FetchWeb })
+        .NewFolder => { let n = free_name(folder_of(a.panes[k]), "New folder"); return ask(mut a, .NewFolder, n, move cmds) }
+        .NewFile => { let n = free_name(folder_of(a.panes[k]), "New file.txt"); return ask(mut a, .NewFile, n, move cmds) }
+        .NewDoc => { let n = free_name(folder_of(a.panes[k]), "New document.docx"); return ask(mut a, .NewFile, n, move cmds) }
+        .NewSheet => { let n = free_name(folder_of(a.panes[k]), "New spreadsheet.xlsx"); return ask(mut a, .NewFile, n, move cmds) }
+        .NewSlides => { let n = free_name(folder_of(a.panes[k]), "New presentation.pptx"); return ask(mut a, .NewFile, n, move cmds) }
+        .NewScene => { let n = free_name(folder_of(a.panes[k]), "New 3D scene.glb"); return ask(mut a, .NewFile, n, move cmds) }
+        .NewPicture => { let n = free_name(folder_of(a.panes[k]), "New picture.png"); return ask(mut a, .NewFile, n, move cmds) }
+        .Path => { let n = a.panes[k].path(); return ask(mut a, .Path, n, move cmds) }
+        .Filter => if folder { let n = a.panes[k].filter.clone(); return ask(mut a, .Filter, n, move cmds) }
+        .Find => {
+            a.find.open = true
+            a.find.opening = true
+            a.find.recent = false
+            a.find.root = folder_of(a.panes[k])
+            a.find.dirty = true
+            cmds.focus(ui.key("root").child("find").child("box").child("query"))
+        }
+        .SelectAll => if folder {
+            for i in a.panes[k].order.clone() { let _ = a.panes[k].picked.insert(a.panes[k].entries[i].name.clone()) }
+        }
+        .CursorUp | .CursorDown | .PageUp | .PageDown | .Home | .End | .ExtendUp | .ExtendDown => {
+            let r = a.rect_of(id)
+            let p = a.panes[k]
+            let view = p.view_h(r)
+            if folder {
+                let line: i64 = if p.grid { p.columns(r).to_i64() } else { 1 }
+                let page = line * (view / (if p.grid { TILE_H } else { ROW_H })).to_i64()
+                let by: i64 = match act {
+                    .CursorUp | .ExtendUp => -line, .CursorDown | .ExtendDown => line
+                    .PageUp => -page, .PageDown => page, .Home => -1000000000, _ => 1000000000
+                }
+                step_cursor(mut a, k, by, act is .ExtendUp | .ExtendDown)
+            } else if a.panes[k].kind is .Model {
+                match act { .CursorUp => spin(mut a, k, 0.0, 0.15, 1.0), .CursorDown => spin(mut a, k, 0.0, -0.15, 1.0), .PageUp => spin(mut a, k, 0.0, 0.0, 1.25), .PageDown => spin(mut a, k, 0.0, 0.0, 0.8), _ => {} }
+            } else {
+                let y = match act {
+                    .CursorUp | .ExtendUp => p.y - 60.0, .CursorDown | .ExtendDown => p.y + 60.0
+                    .PageUp => p.y - view * 0.9, .PageDown => p.y + view * 0.9, .Home => 0.0, _ => 1.0e9
+                }
+                a.panes[k].want_y = .Some(ui.nonneg_f32(y))
+            }
+        }
+        .CursorLeft | .CursorRight => {
+            let by: i64 = if act is .CursorLeft { -1 } else { 1 }
+            if folder && a.panes[k].in_cols {
+                if by < 0 { return act_on(mut a, .Do(.Up), move cmds) }
+                let p = a.panes[k]
+                if p.cursor < p.order.len() && p.entries[p.order[p.cursor]].folder { let to = p.path_at(p.cursor); go(mut a, id, to); if !a.panes[k].order.is_empty() { pick(mut a.panes[k], 0, false, false) } }
+            } else if folder && a.panes[k].grid { step_cursor(mut a, k, by, false) }
+            else if by < 0 && folder && a.leader(id) != 0 { let to = a.leader(id); a.tabs[a.tab].focus = to }
+            else if folder { let to = a.panes[k].side; if by > 0 && to != 0 && a.pane_ix(to) is .Some(_) { enter_panel(mut a, to) } }
+            else if a.panes[k].kind is .Model { spin(mut a, k, by.to_f32() * 0.2, 0.0, 1.0) } else if a.panes[k].kind is .Book { turn_page(mut a, k, by) } else if !(a.panes[k].kind is .Web) { sibling(mut a, id, by) }
+        }
+        .Pin => {
+            let s = subjects(a.panes[k])
+            let path = if a.panes[k].kind is .Web { a.panes[k].path() } else if folder && !s.is_empty() && was_menu { s[0].clone() } else { folder_of(a.panes[k]) }
+            // A folder inside an archive is gone when Vein closes, so the archive itself is pinned.
+            path = a.source(path)
+            if !a.pins.contains(path) { a.pins.push(path) }
+        }
+        .CopyPath => {
+            let s = subjects(a.panes[k])
+            let text = if s.is_empty() { a.said(a.panes[k].path()) } else { lines_of(s) }
+            a.note = "Path copied."
+            a.jobs.push(.CopyText { text })
+        }
+        .Reveal => for s in subjects(a.panes[k]) { a.jobs.push(.Reveal { path: s.clone() }); break }
+        .Properties => {
+            let s = subjects(a.panes[k])
+            let path = if s.is_empty() { a.panes[k].path() } else { s[0].clone() }
+            if is_web(path) { return move cmds }
+            if std.os.target() is .Windows { a.jobs.push(.Properties { path }) } else { a.jobs.push(.Info { path }) }
+        }
+        .External => if a.panes[k].kind is .Web { let path = a.panes[k].path(); a.jobs.push(.System { path }) } else {
+            let files = for_openers(a.panes[k])
+            let rest: Vec<str> = []
+            for s in subjects(a.panes[k]) {
+                if starts_things(leaf_of(s)) { a.jobs.push(.Start { pane: id, path: s.clone(), outside: true }) }
+                else if files.contains(s) { rest.push(s.clone()) }
+                else { a.jobs.push(.System { path: s.clone() }) }
+            }
+            if !rest.is_empty() { a.jobs.push(.OpenIn { paths: rest, app: "", keep: false }) }
+        }
+        .OpenWith => if !for_openers(a.panes[k]).is_empty() {
+            let _ = a.openers.remove(opener_key(for_openers(a.panes[k])[0])) // something may have been installed since
+            let r = a.rect_of(id)
+            a.menu = Menu { open: true, pane: id, about: .Openers, x: if was_menu { a.menu.x } else { r.x + 60.0 }, y: if was_menu { a.menu.y } else { r.y + HEAD_H } }
+        }
+        .SortMenu => if a.panes[k].kind is .Folder {
+            let r = a.rect_of(id)
+            a.menu = Menu { open: true, pane: id, about: .Order, x: if was_menu { a.menu.x } else { r.x + 60.0 }, y: if was_menu { a.menu.y } else { r.y + HEAD_H } }
+        }
+        .OpenOther => for s in for_openers(a.panes[k]) { a.jobs.push(.OpenOther { path: s.clone() }); break }
+        .Edit => toggle_edit(mut a, id)
+        .Save => save_edit(mut a, id)
+        .Revert => if a.panes[k].kind is .Edit { stop_edit(mut a, id, true) }
+        .Undo => undo(mut a)
+        .Redo => redo(mut a)
+        .StopCopy => for i in 0..a.hauls.len() { a.hauls[i].stop = true }
+        .Forget => { a.past = Past {}; a.trail = false; begin(mut a) }
+        .Compress => {
+            let s = subjects(a.panes[k])
+            if s.is_empty() { return move cmds }
+            let dir = folder_of(a.panes[k])
+            let name = free_name(dir, if s.len() == 1 { "${leaf_of(s[0])}.zip" } else { "Archive.zip" })
+            for h in a.hauls { if h.pack { a.note = "One archive at a time."; return move cmds } }
+            a.hauls.push(Haul { pack: true, left: [Step { from: lines_of(s), to: join(dir, name) }] })
+        }
+        .AirDrop => { let paths = subjects(a.panes[k]); if !paths.is_empty() { a.jobs.push(.AirDrop { paths }) } }
+        .Recents | .Shared => {
+            let home = home_of(a)
+            a.find.open = true
+            a.find.opening = true
+            a.find.recent = true
+            a.find.shared = act is .Shared
+            a.find.asked = true
+            a.find.query = ""
+            a.find.said = ""
+            a.find.hits = []
+            a.find.at = 0
+            a.find.root = if home != "" { home } else { folder_of(a.panes[k]) }
+            a.jobs.push(if a.find.shared { .Shared } else { .Recents })
+            cmds.focus(ui.key("root").child("find").child("box").child("query"))
+        }
+        .Bin => for p in a.places { if p.kind == "trash" { let path = p.path.clone(); if path.starts_with("shell:") { a.jobs.push(.System { path }) } else { go(mut a, id, path) }; break } }
+        .Duplicate => {
+            let s = subjects(a.panes[k])
+            let dir = folder_of(a.panes[k])
+            if !s.is_empty() { bring(mut a, s, dir, false) }
+        }
+        .PlayPause => {
+            // A name can have a space in it.
+            if folder && a.typed != "" && std.sys.Clock.now() - a.typed_at < 1000000000 { type_ahead(mut a, ' '); return move cmds }
+            if folder { return act_on(mut a, .Do(.OpenSplit), move cmds) }
+            let what = if a.panes[k].state == STATE_READY { CMD_PAUSE } else { CMD_PLAY }
+            if a.panes[k].session { a.jobs.push(.Command { pane: id, what, value: 0 }) }
+        }
+        .Bytes => a.panes[k].raw = !a.panes[k].raw
+        .PopOut => a.jobs.push(.Command { pane: id, what: CMD_POP_OUT, value: 0 })
+        .ZoomIn | .ZoomOut | .ZoomFit if a.panes[k].kind is .Web => a.jobs.push(.Command { pane: id, what: if act is .ZoomIn { CMD_WEB_LARGER } else if act is .ZoomOut { CMD_WEB_SMALLER } else { CMD_WEB_NORMAL }, value: 0 })
+        .ZoomIn | .ZoomOut if a.panes[k].kind is .Model => spin(mut a, k, 0.0, 0.0, if act is .ZoomIn { 1.25 } else { 0.8 })
+        .ZoomFit if a.panes[k].kind is .Model => {
+            a.panes[k].held = Pose {}
+            redraw(mut a, k)
+        }
+        .ZoomIn | .ZoomOut => {
+            let now = if a.panes[k].zoom == 0.0 { fit_zoom(a.panes[k], a.rect_of(id)) } else { a.panes[k].zoom }
+            let next = if act is .ZoomIn { now * 1.25 } else { now / 1.25 }
+            a.panes[k].zoom = if next > 16.0 { 16.0 } else if next < 0.02 { 0.02 } else { next }
+        }
+        .ZoomFit => a.panes[k].zoom = if a.panes[k].zoom == 0.0 { 1.0 } else { 0.0 }
+        .UseFile => if a.give.on && !hand_over(mut a) { a.note = "That can't be used here." }
+        .SkipFile => end_give(mut a)
+        .Helper => { a.helper = !a.helper; if !a.helper && a.give.web == 0 { end_give(mut a) } }
+        .RenewSwitch => { a.renews = !a.renews; a.renew.stage = .Idle; a.renew.next = 1 }
+        .FoldersHere => a.jobs.push(.Folders { on: !a.folders })
+        .Confirm => {}
+        .Cancel => {
+            if a.give.on && !was_menu && !a.trail { end_give(mut a) }
+            a.trail = false
+            a.note = ""
+            if !was_menu && folder { a.panes[k].picked = Set.new() }
+        }
+    }
+    move cmds
+}
+
+pub fn fit_zoom(p: Pane, r: ui.Rect) -> f32 {
+    if p.pic_w <= 0.0 || p.pic_h <= 0.0 { return 1.0 }
+    let x = (r.w - 24.0) / p.pic_w
+    let y = (p.view_h(r) - 24.0) / p.pic_h
+    let k = if x < y { x } else { y }
+    if k > 1.0 { 1.0 } else if k < 0.01 { 0.01 } else { k }
+}

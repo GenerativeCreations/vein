@@ -1,0 +1,21 @@
+namespace vein
+
+test "a path inside an archive reads as if the archive were a folder" {
+    let a = App {}
+    let _ = a.packs.insert("/own/7/photos.zip", "/home/me/photos.zip")
+    let _ = a.packs.insert("/own/8/old.7z", "/own/7/photos.zip/more/old.7z")
+    assert a.pack_of("/own/7/photos.zip/a/b.jpg") == "/own/7/photos.zip"
+    assert a.pack_of("/home/me/b.jpg") == ""
+    assert a.said("/own/7/photos.zip/a/b.jpg") == "/home/me/photos.zip/a/b.jpg"
+    assert a.said("/own/8/old.7z/x.txt") == "/home/me/photos.zip/more/old.7z/x.txt"
+    assert a.source("/own/8/old.7z/x.txt") == "/home/me/photos.zip"
+    assert a.source("/home/me/x.txt") == "/home/me/x.txt"
+}
+
+test "archives are told by name, and by bytes when the name is wrong" {
+    assert kind_of("a.zip", false) is .Archive
+    assert kind_of("backup.tar.gz", false) is .Archive
+    assert kind_of("report.docx", false) is .Document
+    assert kind_of("tool.jar", false) is .App
+    assert sniff([0x50u8, 0x4B, 3, 4, 20, 0]).kind is .Archive
+}

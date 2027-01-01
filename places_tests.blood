@@ -1,0 +1,84 @@
+namespace vein
+
+test "a place says which icon it has and whether it can be ejected, and old lines still count" {
+    let p = read_places("house|Home|/h\nfolder|Desktop|/h/Desktop|desktop\ndrive|STICK|/Volumes/STICK|usb|out\ndrive|HD|/|disk\nbroken|line\na|b|c|d|e|f\n")
+    assert p.len() == 4
+    assert p[0].look == "" && !p[0].out && place_icon(p[0]) == .Home
+    assert place_icon(p[1]) == .Desktop && !p[1].out
+    assert place_icon(p[2]) == .Stick && p[2].out
+    assert place_icon(p[3]) == .Drive && !p[3].out
+}
+
+test "This PC opens in the system's own window and leaves the pane alone" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = App { w: 1200.0, h: 800.0 }
+        a.places = read_places("house|Home|${t.path()}\ndrive|PC|shell:MyComputerFolder|computer")
+        start(mut a, t.path().clone())
+        begin(mut a)
+        a.jobs = []
+        let _ = on(mut a, .Go { pane: 0, path: "shell:MyComputerFolder" }, ui.Cmds.new())
+        assert a.jobs.len() == 1 && a.jobs[0] is .System { .. }
+        assert a.panes[a.pane_ix(a.focus()) ?? 0].path() == t.path()
+        // Only the sidebar's own places go that way.
+        a.jobs = []
+        let _ = on(mut a, .Go { pane: 0, path: "shell:Startup" }, ui.Cmds.new())
+        for j in a.jobs { assert !(j is .System { .. }) }
+    }
+}
+
+test "one disk is ejected at a time, and panes on it go home" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let disk = join(t.path(), "STICK")
+        let near = join(t.path(), "STICK 2")
+        for d in [join(disk, "deep"), near.clone()] { let _ = (try std.sys.Fs.make_dir_all(d)).ok() }
+        let a = App { w: 1200.0, h: 800.0 }
+        a.places = read_places("house|Home|${t.path()}\ndrive|STICK|$disk|usb|out")
+        start(mut a, join(disk, "deep"))
+        start(mut a, near)
+        begin(mut a)
+        a.jobs = []
+        let _ = on(mut a, .Eject(disk.clone()), ui.Cmds.new())
+        let _ = on(mut a, .Eject(near.clone()), ui.Cmds.new())
+        assert a.leaving == disk && a.jobs.len() == 1 && a.note == "Ejecting STICK…"
+        disk_left(mut a, disk)
+        let at: Vec<str> = []
+        for p in a.panes { at.push(p.path().clone()) }
+        assert at.contains(t.path()) && at.contains(near) && !at.contains(join(disk, "deep"))
+    }
+}
+
+test "Shared and Recents fill the same list, one at a time" {
+    provide { std.sys.Host, Arrivals } {
+        let a = App { w: 1200.0, h: 800.0 }
+        start(mut a, "/")
+        begin(mut a)
+        let _ = on(mut a, .Do(.Shared), ui.Cmds.new())
+        assert a.find.open && a.find.recent && a.find.shared
+        let _ = on(mut a, .Do(.Recents), ui.Cmds.new())
+        assert a.find.recent && !a.find.shared
+    }
+}
+
+test "a link to a folder opens like one, and a link to nowhere harms nothing" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let real = join(t.path(), "real")
+        let _ = (try std.sys.Fs.make_dir_all(join(real, "deep"))).ok()
+        let _ = (try std.sys.Fs.symlink(real, join(t.path(), "link"))).ok()
+        let _ = (try std.sys.Fs.symlink(join(t.path(), "gone"), join(t.path(), "lost"))).ok()
+        let seen = 0u64
+        for e in (try list_folder(t.path())).ok() ?? [] {
+            if e.name == "link" { assert e.folder && e.kind is .Folder; seen += 1 }
+            if e.name == "lost" { assert !e.folder; seen += 1 }
+        }
+        assert seen == 2u64
+        let in_it = (try list_folder(join(t.path(), "link"))).ok() ?? []
+        assert in_it.len() == 1 && in_it[0].name == "deep"
+    }
+}

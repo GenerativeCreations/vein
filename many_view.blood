@@ -1,0 +1,103 @@
+/// The box where a group of files gets new names, with every new name in it before anything happens.
+namespace vein
+
+/// Most names shown. Those that can't be had come first.
+const MANY_ROWS: u64 = 200
+
+fn many_box(a: App, mut v: ui.View<Msg>, c: Paint) {
+    let m = a.many
+    let w: f32 = if a.w > 700.0 { 640.0 } else { a.w - 40.0 }
+    let h: f32 = if a.h > 640.0 { 540.0 } else { a.h - 80.0 }
+    let top = (a.h - h) * 0.4
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.35)) })
+    v.stack("ask", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        v.rect("veil", ui.Box { w: .Fill, h: .Fill, style: veil })
+        v.on_click(.Do(.Cancel))
+    }
+    let st = v.style(ui.Style { overlay: true, radius: 12.0, bg: .Some(c.raised), border_w: 1.0, border: .Some(c.line), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
+    v.col("askbox", ui.Box { w: .Fill, h: .Fill, pad: at((a.w - w) / 2.0, top) }) { mut v =>
+        v.col("box", ui.Box { w: fixed(w), h: fixed(h), gap: 11.0, style: st, pad: ui.Insets.all(18.0) }) { mut v =>
+            line(mut v, "t", "Rename ${count_text(m.from.len())}", .Fill, 22.0, 15.0, ui.FACE_SEMIBOLD, c.text)
+            v.row("ways", ui.Box { w: .Fill, h: fixed(28.0), gap: 6.0 }) { mut v =>
+                chip(mut v, c, "r", "Replace text", m.how == .Replace, .Hug, .Many(.Way(.Replace)))
+                chip(mut v, c, "a", "Add text", m.how == .Add, .Hug, .Many(.Way(.Add)))
+                chip(mut v, c, "n", "Number", m.how == .Count, .Hug, .Many(.Way(.Count)))
+                chip(mut v, c, "c", "Capitals", m.how == .Capitals, .Hug, .Many(.Way(.Capitals)))
+            }
+            let half = (w - 36.0 - 10.0) / 2.0
+            match m.how {
+                .Replace => {
+                    v.row("names", ui.Box { w: .Fill, h: fixed(16.0), gap: 10.0 }) { mut v => small(mut v, c, "l", "Find", half); small(mut v, c, "r", "Replace with", half) }
+                    // The first field keeps the one name every box has for it, so dictation finds it.
+                    v.row("pair", ui.Box { w: .Fill, h: fixed(32.0), gap: 10.0 }) { mut v => first_field(a, mut v, c, half, "Find"); second_field(mut v, c, half, "Replace with", m.put, false) }
+                    v.row("more", ui.Box { w: .Fill, h: fixed(28.0), gap: 6.0 }) { mut v =>
+                        chip(mut v, c, "x", "Match capitals", m.exact, .Hug, .Many(.Exact))
+                        chip(mut v, c, "e", "Change endings too", m.endings, .Hug, .Many(.Endings))
+                    }
+                }
+                .Add => {
+                    v.row("names", ui.Box { w: .Fill, h: fixed(16.0) }) { mut v => small(mut v, c, "l", "Text to add", half) }
+                    v.row("pair", ui.Box { w: .Fill, h: fixed(32.0) }) { mut v => first_field(a, mut v, c, w - 36.0, "Text to add") }
+                    v.row("more", ui.Box { w: .Fill, h: fixed(28.0), gap: 6.0 }) { mut v =>
+                        chip(mut v, c, "b", "After the name", !m.front, .Hug, .Many(.Front(false)))
+                        chip(mut v, c, "f", "Before the name", m.front, .Hug, .Many(.Front(true)))
+                    }
+                }
+                .Count => {
+                    v.row("names", ui.Box { w: .Fill, h: fixed(16.0), gap: 10.0 }) { mut v => small(mut v, c, "l", "Name", half); small(mut v, c, "r", "First number", half) }
+                    v.row("pair", ui.Box { w: .Fill, h: fixed(32.0), gap: 10.0 }) { mut v => first_field(a, mut v, c, half, "Name"); second_field(mut v, c, half, "First number", m.start, true) }
+                    v.row("more", ui.Box { w: .Fill, h: fixed(28.0), gap: 6.0 }) { mut v =>
+                        chip(mut v, c, "b", "Number last", !m.front, .Hug, .Many(.Front(false)))
+                        chip(mut v, c, "f", "Number first", m.front, .Hug, .Many(.Front(true)))
+                    }
+                }
+                .Capitals => v.row("more", ui.Box { w: .Fill, h: fixed(28.0), gap: 6.0 }) { mut v =>
+                    chip(mut v, c, "s", "small letters", m.letters == .Small, .Hug, .Many(.Case(.Small)))
+                    chip(mut v, c, "b", "CAPITALS", m.letters == .Big, .Hug, .Many(.Case(.Big)))
+                    chip(mut v, c, "f", "First Letters", m.letters == .First, .Hug, .Many(.Case(.First)))
+                }
+            }
+            let ls = v.style(ui.Style { overlay: true, radius: 8.0, bg: .Some(c.card), border_w: 1.0, border: .Some(c.line) })
+            v.col("list", ui.Box { w: .Fill, h: .Fill, style: ls }) { mut v => v.scroll("rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0) }) { mut v =>
+                let shown = 0u64
+                for bad in [true, false] { for i in 0..m.from.len() {
+                    if (m.why[i] != "") != bad || shown >= MANY_ROWS { continue }
+                    shown += 1
+                    let same = m.names[i] == leaf_of(m.from[i])
+                    v.row("n$i", ui.Box { w: .Fill, h: fixed(if bad { 42.0 } else { 26.0 }), align: .Center, gap: 10.0, pad: sides(6.0) }) { mut v =>
+                        line(mut v, "o", leaf_of(m.from[i]), fixed(half - 22.0), 18.0, 12.5, ui.FACE_REGULAR, c.soft)
+                        v.col("w", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            line(mut v, "to", if same { "stays as it is" } else { m.names[i].clone() }, .Fill, 18.0, 12.5, if same { ui.FACE_REGULAR } else { ui.FACE_MEDIUM }, if same { c.faint } else { c.text })
+                            if bad { line(mut v, "y", m.why[i], .Fill, 16.0, 11.5, ui.FACE_REGULAR, c.accent) }
+                        }
+                    }
+                } }
+                if m.from.len() > MANY_ROWS { line(mut v, "rest", "and ${m.from.len() - MANY_ROWS} more", .Fill, 26.0, 12.0, ui.FACE_REGULAR, c.faint) }
+            } }
+            front_keys(mut v)
+            v.row("go", ui.Box { w: .Fill, h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                let said = if a.note != "" { a.note.clone() } else if m.bad > 0 { "${count_text(m.bad)} can't have the new name." } else { "" }
+                line(mut v, "e", said, .Fill, 32.0, 11.5, ui.FACE_REGULAR, c.accent)
+                big(mut v, c, "no", "Cancel", false, .Do(.Cancel))
+                let able = m.bad == 0 && m.changed > 0
+                if able { big(mut v, c, "yes", "Rename ${count_text(m.changed)}", true, .Do(.Confirm)) }
+                else {
+                    let s = v.style(ui.Style { overlay: true, radius: 9.0, bg: .Some(c.card), color: .Some(c.faint), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+                    v.row("yes", ui.Box { w: .Hug, h: fixed(34.0), align: .Center, justify: .Center, style: s, pad: sides(16.0) }) { mut v => v.text("t", "Rename", s) }
+                }
+            }
+        }
+    }
+}
+
+fn small(mut v: ui.View<Msg>, c: Paint, key: str, text: str, w: f32) { line(mut v, key, text, fixed(w), 16.0, 11.5, ui.FACE_REGULAR, c.soft) }
+
+fn first_field(a: App, mut v: ui.View<Msg>, c: Paint, w: f32, name: str) {
+    let fs = v.style(ui.Style { overlay: true, radius: 7.0, bg: .Some(c.card), border_w: 1.0, border: .Some(c.accent), color: .Some(c.text), pad: sides(10.0) })
+    v.field("draft", name, a.draft, ui.FieldSpec { w: fixed(w), h: fixed(32.0), font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)), style: fs }) { move s => .Draft(s) }
+}
+
+fn second_field(mut v: ui.View<Msg>, c: Paint, w: f32, name: str, text: str, number: bool) {
+    let fs = v.style(ui.Style { overlay: true, radius: 7.0, bg: .Some(c.card), border_w: 1.0, border: .Some(c.line), color: .Some(c.text), pad: sides(10.0) })
+    v.field("second", name, text, ui.FieldSpec { w: fixed(w), h: fixed(32.0), font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)), style: fs }) { move s => .Many(if number { .Start(s) } else { .Put(s) }) }
+}

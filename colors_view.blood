@@ -1,0 +1,109 @@
+/// The box where a person picks Vein's colors. Nothing dims behind it, so each change is seen at once.
+namespace vein
+
+const COLORS_W: f32 = 352.0
+const COLORS_H: f32 = 474.0
+/// How many pieces a rail is drawn in.
+const RAIL: u64 = 40
+
+fn colors_box(a: App, mut v: ui.View<Msg>, c: Paint) {
+    let now = a.tints()
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
+    v.stack("colorsveil", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        v.rect("veil", ui.Box { w: .Fill, h: .Fill, style: veil })
+        v.on_click(.Do(.Confirm))
+    }
+    let st = v.style(ui.Style { overlay: true, radius: 12.0, bg: .Some(c.raised), border_w: 1.0, border: .Some(c.line), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
+    v.col("colors", ui.Box { w: .Fill, h: .Fill, pad: at(ui.nonneg_f32(a.w - COLORS_W - 14.0), TOP_H + 4.0) }) { mut v =>
+        v.col("box", ui.Box { w: fixed(COLORS_W), h: fixed(COLORS_H), gap: 11.0, style: st, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                line(mut v, "t", "Colors", .Fill, 22.0, 15.0, ui.FACE_SEMIBOLD, c.text)
+                chip(mut v, c, "dark", "Dark", !a.light, .Hug, if a.light { .Do(.Light) } else { .DragOff })
+                chip(mut v, c, "light", "Light", a.light, .Hug, if a.light { .DragOff } else { .Do(.Light) })
+            }
+            let all = themes()
+            v.col("themes", ui.Box { w: .Fill, h: fixed(118.0), gap: 6.0 }) { mut v => for r in 0..2u64 {
+                v.row("r$r", ui.Box { w: .Fill, h: fixed(56.0), gap: 6.0 }) { mut v => for i in r * 4..r * 4 + 4 {
+                    let look = if a.light { all[i].light } else { all[i].dark }
+                    swatch(mut v, c, "h$i", all[i].name, look, now == look, .Tint(.Theme(i)))
+                } }
+            } }
+            v.row("slots", ui.Box { w: .Fill, h: fixed(48.0), gap: 6.0 }) { mut v => for i in 0..4u64 {
+                let on = a.palette.slot == i
+                let s = v.style(ui.Style { overlay: true, radius: 8.0, bg: .Some(if on { c.picked } else { c.card }), hover_bg: .Some(c.picked), border_w: 1.0, border: .Some(if on { c.accent } else { c.line }) })
+                v.col("s$i", ui.Box { w: fixed(75.5), h: fixed(48.0), align: .Center, justify: .Center, gap: 3.0, style: s }) { mut v =>
+                    let dot = v.style(ui.Style { overlay: true, radius: 8.0, bg: .Some(rgb(now.at(i))), border_w: 1.0, border: .Some(c.faint) })
+                    v.rect("d", ui.Box { w: fixed(34.0), h: fixed(16.0), style: dot })
+                    let words = ink(mut v, 11.0, ui.FACE_MEDIUM, if on { c.text } else { c.soft })
+                    v.text("n", SLOTS[i], words)
+                }
+                v.on_click(.Tint(.Slot(i)))
+            } }
+            let m = a.palette.mix
+            rail(mut v, c, "hue", "Color", m.hue, { x => Mixer { hue: x, strength: 0.75, bright: 0.9 }.color() }, 1, a.palette.held)
+            rail(mut v, c, "str", "Strength", m.strength, { x => Mixer { strength: x, ..m }.color() }, 2, a.palette.held)
+            rail(mut v, c, "bri", "Brightness", m.bright, { x => Mixer { bright: x, ..m }.color() }, 3, a.palette.held)
+            v.row("code", ui.Box { w: .Fill, h: fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+                line(mut v, "l", "Code", fixed(66.0), 18.0, 12.0, ui.FACE_REGULAR, c.soft)
+                let good = read_color(a.draft) is .Some(_)
+                let fs = v.style(ui.Style { overlay: true, radius: 7.0, bg: .Some(c.card), border_w: 1.0, border: .Some(if good { c.line } else { c.accent }), color: .Some(c.text), pad: sides(10.0) })
+                v.field("draft", "Color code", a.draft, ui.FieldSpec { w: fixed(110.0), h: fixed(30.0), font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)), style: fs }) { move s => .Draft(s) }
+            }
+            let note = v.style(ui.Style { overlay: true, font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c.soft) })
+            v.text_box("note", settled_note(now), .Fill, fixed(30.0), note)
+            front_keys(mut v)
+            v.row("go", ui.Box { w: .Fill, h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.space()
+                big(mut v, c, "no", "Cancel", false, .Do(.Cancel))
+                big(mut v, c, "yes", "Done", true, .Do(.Confirm))
+            }
+        }
+    }
+}
+
+/// A ready-made theme in its own colors.
+fn swatch(mut v: ui.View<Msg>, c: Paint, key: str, name: str, t: Tints, on: bool, move msg: Msg) {
+    let p = paint_from(t)
+    let st = v.style(ui.Style { overlay: true, radius: 8.0, bg: .Some(p.card), border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { c.accent } else { c.line }) })
+    v.col(key, ui.Box { w: fixed(75.5), h: fixed(56.0), align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
+        v.row("d", ui.Box { w: .Hug, h: fixed(12.0), gap: 4.0, align: .Center }) { mut v =>
+            for (k, x) in [("a", p.fill), ("b", p.soft), ("c", p.line)] { let s = v.style(ui.Style { overlay: true, radius: 6.0, bg: .Some(x) }); v.rect(k, ui.Box { w: fixed(12.0), h: fixed(12.0), style: s }) }
+        }
+        let words = ink(mut v, 11.5, ui.FACE_MEDIUM, p.text)
+        v.text("n", name, words)
+    }
+    v.on_click(move msg)
+}
+
+fn send_of(which: u64, x: f32) -> Dab { match which { 1 => .Hue(x), 2 => .Strength(x), _ => .Bright(x) } }
+
+/// A line to drag along, in the colors it leads to.
+fn rail(mut v: ui.View<Msg>, c: Paint, key: str, name: str, now: f32, shade: |f32| -> u32, which: u64, held: u64) {
+    v.row(key, ui.Box { w: .Fill, h: fixed(20.0), align: .Center, gap: 8.0 }) { mut v =>
+        line(mut v, "l", name, fixed(66.0), 18.0, 12.0, ui.FACE_REGULAR, c.soft)
+        let w: f32 = COLORS_W - 32.0 - 74.0
+        let step = w / RAIL.to_f32()
+        let at_now = (now * (RAIL - 1).to_f32() + 0.5).to_u64()
+        v.stack("rail", ui.Box { w: fixed(w), h: fixed(20.0) }) { mut v =>
+            v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                for i in 0..RAIL {
+                    let s = v.style(ui.Style { overlay: true, radius: if i == at_now { 3.0 } else { 0.0 }, bg: .Some(rgb(shade(i.to_f32() / (RAIL - 1).to_f32()))), border_w: if i == at_now { 2.0 } else { 0.0 }, border: .Some(c.text) })
+                    v.rect("p$i", ui.Box { w: fixed(step), h: fixed(if i == at_now { 20.0 } else { 10.0 }), style: s })
+                }
+            }
+            // The pieces would keep the pointer to themselves, so this lies over them.
+            let over = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
+            v.rect("grip", ui.Box { w: .Fill, h: .Fill, style: over })
+            // The press itself already counts, and the pointer may leave the rail while it is held.
+            v.on_input_masked(ui.InputMask.pointer()) { move e =>
+                let x = e.x / w
+                match e.kind {
+                    .Down { button, .. } => if button is .Left { .Send(.Tint(send_of(which, x))) } else { .Pass }
+                    .Move => if held == which { .Send(.Tint(send_of(which, x))) } else { .Pass }
+                    .Up { .. } | .Cancel => if held != 0 { .Send(.Tint(.LetGo)) } else { .Pass }
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}

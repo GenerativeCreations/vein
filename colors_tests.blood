@@ -1,0 +1,99 @@
+namespace vein
+
+/// Words and what they stand on, for every color a box, a list or a button uses.
+fn worst(t: Tints) -> f32 {
+    let s = shades_of(t)
+    let least: f32 = 21.0
+    for g in [s.t.back, s.t.card, s.raised] { for w in [s.t.text, s.soft, s.faint, s.accent] { let c = contrast(w, g); if c < least { least = c } } }
+    let b = contrast(s.on_accent, s.t.accent)
+    if b < least { b } else { least }
+}
+
+test "whatever four colors are picked, words can be read" {
+    let seed = 7u64
+    for _ in 0..3000u64 {
+        let four: Vec<u32> = []
+        for _ in 0..4u64 { seed = (seed * 48271) % 2147483647; four.push((seed % 16777216).to_u32()) }
+        let t = Tints { back: four[0], card: four[1], text: four[2], accent: four[3] }
+        if worst(t) < 4.4 { dbg(tints_text(t)); dbg(worst(t)) }
+        assert worst(t) >= 4.4
+    }
+    for c in [0x000000u32, 0xFFFFFF, 0x777777, 0x808080, 0x00FF00] { assert worst(Tints { back: c, card: c, text: c, accent: c }) >= 4.4 }
+}
+
+test "ready-made themes are used as they are" {
+    for h in themes() { for t in [h.dark, h.light] { assert settled_note(t) == ""; assert worst(t) >= 4.4 } }
+}
+
+test "a color survives the mixer, the code and the settings file" {
+    let seed = 3u64
+    for _ in 0..2000u64 {
+        seed = (seed * 48271) % 2147483647
+        let c = (seed % 16777216).to_u32()
+        assert mixer_of(c).color() == c
+        assert read_color(color_text(c)) == .Some(c)
+    }
+    assert read_color("#1ac") == .Some(0x11AACC)
+    assert read_color("#12345") == .None && read_color("red") == .None && read_color("") == .None
+    let a = App { sort: LIKE_A_BOOK }
+    a.dark_tints = themes()[1].dark
+    let b = App { sort: LIKE_A_BOOK }
+    read_settings(mut b, settings_text(a))
+    assert b.dark_tints == a.dark_tints && b.light_tints == PLAIN_LIGHT
+    assert read_tints("#111111 #222222 nonsense #333333", PLAIN_DARK) == PLAIN_DARK
+}
+
+test "cancel puts back every color, done keeps them" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = App { sort: LIKE_A_BOOK }
+        start(mut a, t.path())
+        for keep in [false, true] {
+            click(mut a, .Do(.Colors))
+            click(mut a, .Tint(.Theme(2)))
+            click(mut a, .Do(.Light))
+            click(mut a, .Tint(.Hue(0.5)))
+            assert a.light_tints.accent != themes()[2].light.accent && mixer_of(a.light_tints.accent).hue > 0.49 && a.palette.held == 1
+            click(mut a, .Tint(.LetGo))
+            click(mut a, .Tint(.Slot(0)))
+            click(mut a, .Draft("#102030"))
+            assert a.light_tints.back == 0x102030 && a.light_tints.card == themes()[2].light.card
+            click(mut a, .Do(if keep { .Confirm } else { .Cancel }))
+            assert a.ask is .None && a.light == keep
+            assert (a.light_tints == PLAIN_LIGHT) == !keep && (a.dark_tints == PLAIN_DARK) == !keep
+        }
+    }
+}
+
+test "the editor is told every color, and none with Vein's own" {
+    let a = App { sort: LIKE_A_BOOK, light: true }
+    assert a.page_look() == "\"light\":true,\"paint\":{}"
+    a.light_tints = themes()[1].dark
+    let look = a.page_look()
+    // A dark set picked for the light look is a dark one to the page as well.
+    assert look.starts_with("\"light\":false,\"paint\":{\"back\":\"#0B1620\"")
+    let v = std.json.decode<std.json.Value>("{$look}")?
+    let .Some(p) = v.get_view("paint") else { assert false; return }
+    for name in ["back", "card", "raised", "line", "text", "soft", "faint", "accent", "fill", "on-fill", "picked"] { assert text_at(p, name).starts_with("#") }
+}
+
+test "colors only tried go back when another box takes the place, and a theme set from outside leaves typed words alone" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.write(join(t.path(), "report.txt"), [])?
+        let a = App {}
+        start(mut a, t.path())
+        click(mut a, .Do(.SelectAll))
+        click(mut a, .Do(.Colors))
+        click(mut a, .Tint(.Theme(3)))
+        click(mut a, .Do(.Colors))
+        click(mut a, .Do(.Rename))
+        assert a.ask is .Rename && a.dark_tints == PLAIN_DARK
+        click(mut a, .Tint(.Theme(3)))
+        assert a.draft == "report.txt" && a.dark_tints == themes()[3].dark
+        click(mut a, .Do(.Cancel))
+        assert a.dark_tints == themes()[3].dark
+    }
+}

@@ -1,0 +1,159 @@
+/// Icons drawn from lines, so every system shows the same ones. The grid is 16 by 16.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Icon {
+    Left, Right, Up, UpSmall, DownSmall, Clock, Again, Search, Plus, Minus, Close, Sidebar, Beside, SplitRight, SplitDown
+    Filter, Grid, List, Eye, Sun, Pin, Home, Folder, Drive, External, Play, Pause, Warning, Globe, Cover, Both, Cols, Trash, Panes, Full, Pencil, Tick, Mic, Sort
+    /// The places in the sidebar.
+    Shared, Apps, Desktop, Page, Download, Photo, Note, Film, Cloud, Laptop, Computer, Stick, Disc, NetDrive, Eject, Pie
+}
+
+pub fn glyph(mut v: ui.View<Msg>, key: str, i: Icon, size: f32, ink: ui.Color, over: bool) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut g =>
+        if over { g.set_overlay(true) }
+        let k = size / 16.0
+        let st = ui.canvas.StrokeStyle { width: 1.5 * (if k < 0.8 { 0.9 } else if k > 1.6 { k * 0.8 } else { 1.0 }), ink, caps: ui.CAP_ROUND }
+        match i {
+            .Left => path(mut g, k, st, [10.0, 3.0, 5.0, 8.0, 10.0, 13.0])
+            .Right => path(mut g, k, st, [6.0, 3.0, 11.0, 8.0, 6.0, 13.0])
+            .Up => { path(mut g, k, st, [8.0, 13.0, 8.0, 3.0]); path(mut g, k, st, [4.0, 7.0, 8.0, 3.0, 12.0, 7.0]) }
+            .Mic => {
+                path(mut g, k, st, [6.0, 4.0, 6.0, 7.5, 6.6, 9.0, 8.0, 9.6, 9.4, 9.0, 10.0, 7.5, 10.0, 4.0, 9.4, 2.5, 8.0, 1.9, 6.6, 2.5, 6.0, 4.0])
+                path(mut g, k, st, [3.4, 7.6, 4.2, 10.4, 6.0, 11.9, 8.0, 12.3, 10.0, 11.9, 11.8, 10.4, 12.6, 7.6])
+                path(mut g, k, st, [8.0, 12.3, 8.0, 14.4])
+            }
+            .UpSmall => path(mut g, k, st, [3.0, 11.0, 8.0, 5.0, 13.0, 11.0])
+            .DownSmall => path(mut g, k, st, [3.0, 5.0, 8.0, 11.0, 13.0, 5.0])
+            .Clock => { ring(mut g, k, st, 8.0, 8.0, 6.0); path(mut g, k, st, [8.0, 4.8, 8.0, 8.0, 10.4, 9.6]) }
+            .Again => { path(mut g, k, st, [13.0, 8.0, 11.5, 11.5, 8.0, 13.0, 4.5, 11.5, 3.0, 8.0, 4.5, 4.5, 8.0, 3.0, 11.2, 4.2, 13.0, 6.0]); path(mut g, k, st, [13.0, 2.6, 13.0, 6.0, 9.6, 6.0]) }
+            .Search => { ring(mut g, k, st, 7.0, 7.0, 4.6); path(mut g, k, st, [10.5, 10.5, 14.0, 14.0]) }
+            .Plus => { path(mut g, k, st, [8.0, 3.0, 8.0, 13.0]); path(mut g, k, st, [3.0, 8.0, 13.0, 8.0]) }
+            .Minus => path(mut g, k, st, [3.0, 8.0, 13.0, 8.0])
+            .Close => { path(mut g, k, st, [3.5, 3.5, 12.5, 12.5]); path(mut g, k, st, [12.5, 3.5, 3.5, 12.5]) }
+            .Sidebar => { frame(mut g, k, st); path(mut g, k, st, [6.0, 3.0, 6.0, 13.0]) }
+            .Beside => { frame(mut g, k, st); path(mut g, k, st, [8.0, 3.0, 8.0, 13.0]); path(mut g, k, st, [10.4, 6.0, 12.0, 8.0, 10.4, 10.0]) }
+            .SplitRight => { frame(mut g, k, st); path(mut g, k, st, [8.0, 3.0, 8.0, 13.0]) }
+            .SplitDown => { frame(mut g, k, st); path(mut g, k, st, [2.0, 8.0, 14.0, 8.0]) }
+            .Filter => { path(mut g, k, st, [2.0, 4.5, 14.0, 4.5]); path(mut g, k, st, [4.5, 8.0, 11.5, 8.0]); path(mut g, k, st, [6.8, 11.5, 9.2, 11.5]) }
+            .Grid => for x in [2.5f32, 9.0] { for y in [2.5f32, 9.0] { path(mut g, k, st, [x, y, x + 4.5, y, x + 4.5, y + 4.5, x, y + 4.5, x, y]) } }
+            .List => for y in [4.0f32, 8.0, 12.0] { path(mut g, k, st, [2.5, y, 3.0, y]); path(mut g, k, st, [6.0, y, 13.5, y]) }
+            .Eye => {
+                g.quad_bezier(pt(k, 1.5, 8.0), pt(k, 8.0, 0.5), pt(k, 14.5, 8.0), st)
+                g.quad_bezier(pt(k, 1.5, 8.0), pt(k, 8.0, 15.5), pt(k, 14.5, 8.0), st)
+                ring(mut g, k, st, 8.0, 8.0, 1.9)
+            }
+            .Sun => {
+                ring(mut g, k, st, 8.0, 8.0, 2.8)
+                for a in 0..8u64 {
+                    let t = a.to_f32() * 0.7853982
+                    let x = std.f32.cos(t)
+                    let y = std.f32.sin(t)
+                    path(mut g, k, st, [8.0 + x * 5.2, 8.0 + y * 5.2, 8.0 + x * 6.6, 8.0 + y * 6.6])
+                }
+            }
+            .Pin => { path(mut g, k, st, [5.0, 2.5, 11.0, 2.5]); path(mut g, k, st, [6.2, 2.5, 6.2, 7.0, 4.0, 9.5, 12.0, 9.5, 9.8, 7.0, 9.8, 2.5]); path(mut g, k, st, [8.0, 9.5, 8.0, 14.0]) }
+            .Home => { path(mut g, k, st, [1.8, 8.0, 8.0, 2.3, 14.2, 8.0]); path(mut g, k, st, [3.7, 7.0, 3.7, 13.6, 12.3, 13.6, 12.3, 7.0]); path(mut g, k, st, [6.6, 13.4, 6.6, 9.8, 9.4, 9.8, 9.4, 13.4]); path(mut g, k, st, [11.6, 3.0, 11.6, 5.0]) }
+            .Folder => {
+                let r = 1.1f32
+                block(mut g, k, ink, r + 0.5, 3.0, 5.4, 3.0)
+                block(mut g, k, ink, r + 0.5, 4.6, 14.4 - r, 8.6)
+            }
+            .Globe => {
+                ring(mut g, k, st, 8.0, 8.0, 6.0)
+                path(mut g, k, st, [2.2, 8.0, 13.8, 8.0])
+                g.quad_bezier(pt(k, 8.0, 2.0), pt(k, 2.6, 8.0), pt(k, 8.0, 14.0), st)
+                g.quad_bezier(pt(k, 8.0, 2.0), pt(k, 13.4, 8.0), pt(k, 8.0, 14.0), st)
+            }
+            .Cover => {
+                g.quad_bezier(pt(k, 1.5, 8.0), pt(k, 8.0, 0.5), pt(k, 14.5, 8.0), st)
+                g.quad_bezier(pt(k, 1.5, 8.0), pt(k, 8.0, 15.5), pt(k, 14.5, 8.0), st)
+                path(mut g, k, st, [3.0, 13.5, 13.0, 2.5])
+            }
+            .Both => {
+                for y in [3.5f32, 8.0, 12.5] { path(mut g, k, st, [1.5, y, 7.0, y]) }
+                for y in [2.5f32, 9.0] { path(mut g, k, st, [10.0, y, 14.5, y, 14.5, y + 4.5, 10.0, y + 4.5, 10.0, y]) }
+            }
+            .Panes => { frame(mut g, k, st); path(mut g, k, st, [8.0, 3.0, 8.0, 13.0]); path(mut g, k, st, [2.0, 8.0, 14.0, 8.0]) }
+            .Full => { path(mut g, k, st, [9.5, 3.0, 13.0, 3.0, 13.0, 6.5]); path(mut g, k, st, [6.5, 13.0, 3.0, 13.0, 3.0, 9.5]); path(mut g, k, st, [13.0, 3.0, 9.3, 6.7]); path(mut g, k, st, [3.0, 13.0, 6.7, 9.3]) }
+            .Trash => { path(mut g, k, st, [2.5, 4.5, 13.5, 4.5]); path(mut g, k, st, [6.0, 4.5, 6.0, 2.5, 10.0, 2.5, 10.0, 4.5]); path(mut g, k, st, [4.0, 4.5, 4.8, 13.5, 11.2, 13.5, 12.0, 4.5]) }
+            .Cols => { frame(mut g, k, st); path(mut g, k, st, [6.0, 3.0, 6.0, 13.0]); path(mut g, k, st, [10.0, 3.0, 10.0, 13.0]) }
+            .Drive => { disk(mut g, k, st, 0.0); path(mut g, k, st, [11.0, 11.1, 11.6, 11.1]) }
+            .NetDrive => { disk(mut g, k, st, -2.4); path(mut g, k, st, [8.0, 11.2, 8.0, 14.0]); path(mut g, k, st, [2.5, 14.0, 13.5, 14.0]) }
+            .Stick => { round(mut g, k, st, 4.4, 6.2, 7.2, 8.0, 1.6); path(mut g, k, st, [5.8, 6.0, 5.8, 1.8, 10.2, 1.8, 10.2, 6.0]); path(mut g, k, st, [7.4, 3.8, 7.4, 3.9]); path(mut g, k, st, [8.6, 3.8, 8.6, 3.9]) }
+            .Disc => { ring(mut g, k, st, 8.0, 8.0, 6.2); ring(mut g, k, st, 8.0, 8.0, 1.6) }
+            .Eject => { path(mut g, k, st, [3.0, 9.3, 8.0, 3.4, 13.0, 9.3, 3.0, 9.3]); path(mut g, k, st, [3.0, 12.6, 13.0, 12.6]) }
+            .Pie => { ring(mut g, k, st, 8.0, 8.0, 6.2); path(mut g, k, st, [8.0, 2.0, 8.0, 8.0, 12.4, 12.4]); path(mut g, k, st, [8.0, 8.0, 2.0, 8.0]) }
+            .Apps => {
+                for p in [(2.2f32, 2.2f32), (2.2, 9.2), (9.2, 9.2)] { round(mut g, k, st, p.0, p.1, 4.6, 4.6, 1.2) }
+                path(mut g, k, st, [11.5, 1.2, 14.8, 4.5, 11.5, 7.8, 8.2, 4.5, 11.5, 1.2])
+            }
+            .Desktop => { round(mut g, k, st, 1.6, 2.8, 12.8, 10.4, 1.8); path(mut g, k, st, [1.8, 5.6, 14.2, 5.6]); path(mut g, k, st, [5.0, 10.7, 11.0, 10.7]) }
+            .Page => { path(mut g, k, st, [9.4, 1.8, 3.6, 1.8, 3.6, 14.2, 12.4, 14.2, 12.4, 4.8, 9.4, 1.8]); path(mut g, k, st, [9.2, 2.0, 9.2, 5.1, 12.3, 5.1]) }
+            .Download => { ring(mut g, k, st, 8.0, 8.0, 6.3); path(mut g, k, st, [8.0, 4.7, 8.0, 11.0]); path(mut g, k, st, [5.4, 8.5, 8.0, 11.1, 10.6, 8.5]) }
+            .Photo => { round(mut g, k, st, 1.6, 2.8, 12.8, 10.4, 1.8); ring(mut g, k, st, 5.3, 6.2, 1.0); path(mut g, k, st, [2.2, 12.0, 6.2, 9.2, 7.8, 10.4, 10.8, 7.2, 14.0, 10.4]) }
+            .Note => { ring(mut g, k, st, 4.4, 12.0, 1.8); ring(mut g, k, st, 11.4, 10.6, 1.8); path(mut g, k, st, [6.2, 12.0, 6.2, 3.6, 13.2, 2.2, 13.2, 10.6]); path(mut g, k, st, [6.2, 6.2, 13.2, 4.8]) }
+            .Film => { round(mut g, k, st, 1.6, 2.8, 12.8, 10.4, 1.8); path(mut g, k, st, [4.7, 3.0, 4.7, 13.0]); path(mut g, k, st, [11.3, 3.0, 11.3, 13.0]); path(mut g, k, st, [4.7, 8.0, 11.3, 8.0]); for x in [1.8f32, 11.5] { for y in [6.2f32, 9.8] { path(mut g, k, st, [x, y, x + 2.7, y]) } } }
+            .Cloud => {
+                // Three bumps on a flat foot. Angles run clockwise from the right.
+                g.arc(pt(k, 4.3, 9.9), 2.9 * k, 1.5707964, 4.6, st)
+                g.arc(pt(k, 7.6, 7.2), 3.9 * k, 3.2, 5.95, st)
+                g.arc(pt(k, 11.9, 9.9), 2.9 * k, 4.6, 7.853982, st)
+                path(mut g, k, st, [4.3, 12.8, 11.9, 12.8])
+            }
+            .Laptop => { round(mut g, k, st, 2.8, 3.2, 10.4, 7.6, 1.3); path(mut g, k, st, [1.2, 12.9, 14.8, 12.9]) }
+            .Computer => { round(mut g, k, st, 1.6, 2.4, 12.8, 8.6, 1.4); path(mut g, k, st, [8.0, 11.2, 8.0, 13.6]); path(mut g, k, st, [5.0, 13.8, 11.0, 13.8]) }
+            .Shared => {
+                path(mut g, k, st, [7.6, 13.0, 1.6, 13.0, 1.6, 3.4, 5.6, 3.4, 7.0, 5.0, 8.4, 5.0])
+                path(mut g, k, st, [1.6, 7.4, 7.6, 7.4])
+                ring(mut g, k, st, 11.9, 5.4, 1.9)
+                g.arc(pt(k, 11.9, 12.4), 3.0 * k, 3.1415927, 6.2831855, st)
+                path(mut g, k, st, [8.9, 12.6, 14.9, 12.6])
+            }
+            .External => { path(mut g, k, st, [7.0, 3.5, 3.0, 3.5, 3.0, 13.0, 12.5, 13.0, 12.5, 9.0]); path(mut g, k, st, [7.5, 8.5, 13.5, 2.5]); path(mut g, k, st, [9.5, 2.5, 13.5, 2.5, 13.5, 6.5]) }
+            .Play => g.tri_solid(pt(k, 4.5, 2.5), pt(k, 13.5, 8.0), pt(k, 4.5, 13.5), ink, 0)
+            .Pause => { let fat = ui.canvas.StrokeStyle { width: 3.0 * k, ..st }; path(mut g, k, fat, [5.0, 4.0, 5.0, 12.0]); path(mut g, k, fat, [11.0, 4.0, 11.0, 12.0]) }
+            .Pencil => { path(mut g, k, st, [3.0, 13.0, 3.8, 9.8, 10.8, 2.8, 13.2, 5.2, 6.2, 12.2, 3.0, 13.0]); path(mut g, k, st, [9.2, 4.4, 11.6, 6.8]) }
+            .Sort => { path(mut g, k, st, [5.0, 3.0, 5.0, 13.0]); path(mut g, k, st, [2.5, 10.4, 5.0, 13.0, 7.5, 10.4]); path(mut g, k, st, [9.0, 4.0, 14.0, 4.0]); path(mut g, k, st, [9.0, 8.0, 12.6, 8.0]); path(mut g, k, st, [9.0, 12.0, 11.2, 12.0]) }
+            .Tick => path(mut g, k, st, [3.0, 8.5, 6.5, 12.0, 13.0, 4.0])
+            .Warning => { path(mut g, k, st, [8.0, 2.0, 14.5, 13.5, 1.5, 13.5, 8.0, 2.0]); path(mut g, k, st, [8.0, 6.5, 8.0, 9.5]); path(mut g, k, st, [8.0, 11.5, 8.0, 11.6]) }
+        }
+    }
+    v.decorative()
+}
+
+priv fn pt(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k, y * k) }
+
+/// Joins `x, y` pairs with straight lines.
+priv fn path(mut g: ui.canvas.Ctx, k: f32, st: ui.canvas.StrokeStyle, p: [f32]) {
+    let i = 0u64
+    while i + 3 < p.len {
+        g.line(pt(k, p[i], p[i + 1]), pt(k, p[i + 2], p[i + 3]), st)
+        i += 2
+    }
+}
+
+/// A filled box with softly cut corners, from two triangles and an outline.
+priv fn block(mut g: ui.canvas.Ctx, k: f32, ink: ui.Color, x: f32, y: f32, w: f32, h: f32) {
+    g.tri_solid(pt(k, x, y), pt(k, x + w, y), pt(k, x + w, y + h), ink, 0)
+    g.tri_solid(pt(k, x, y), pt(k, x + w, y + h), pt(k, x, y + h), ink, 0)
+    let st = ui.canvas.StrokeStyle { width: 1.2 * k, ink, caps: ui.CAP_ROUND }
+    path(mut g, k, st, [x, y, x + w, y, x + w, y + h, x, y + h, x, y])
+}
+
+/// An outlined box with round corners.
+priv fn round(mut g: ui.canvas.Ctx, k: f32, st: ui.canvas.StrokeStyle, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    path(mut g, k, st, [x + r, y, x + w - r, y]); path(mut g, k, st, [x + w, y + r, x + w, y + h - r])
+    path(mut g, k, st, [x + w - r, y + h, x + r, y + h]); path(mut g, k, st, [x, y + h - r, x, y + r])
+    g.arc(pt(k, x + r, y + r), r * k, 3.1415927, 4.712389, st); g.arc(pt(k, x + w - r, y + r), r * k, 4.712389, 6.2831855, st)
+    g.arc(pt(k, x + w - r, y + h - r), r * k, 0.0, 1.5707964, st); g.arc(pt(k, x + r, y + h - r), r * k, 1.5707964, 3.1415927, st)
+}
+
+/// A disk seen from the front and a little above, `up` from its usual place.
+priv fn disk(mut g: ui.canvas.Ctx, k: f32, st: ui.canvas.StrokeStyle, up: f32) {
+    path(mut g, k, st, [1.8, 8.9 + up, 4.0, 3.2 + up, 12.0, 3.2 + up, 14.2, 8.9 + up])
+    round(mut g, k, st, 1.8, 8.9 + up, 12.4, 4.4, 1.2)
+}
+
+priv fn ring(mut g: ui.canvas.Ctx, k: f32, st: ui.canvas.StrokeStyle, x: f32, y: f32, r: f32) { g.arc(pt(k, x, y), r * k, 0.0, 6.2831855, st) }
+priv fn frame(mut g: ui.canvas.Ctx, k: f32, st: ui.canvas.StrokeStyle) { path(mut g, k, st, [2.0, 3.0, 14.0, 3.0, 14.0, 13.0, 2.0, 13.0, 2.0, 3.0]) }

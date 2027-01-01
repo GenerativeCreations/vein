@@ -1,0 +1,96 @@
+/// The words inside Word, Excel and PowerPoint files, for previews, search and agents. Such a file is
+/// a zip with XML in it; only the parts that hold text are unpacked, and never more than a set amount.
+namespace vein
+
+const MOST_OFFICE: u64 = 25165824
+const MOST_PART: u64 = 4194304
+
+pub fn is_office(ext: str) -> bool { ext == "epub" || ext == "docx" || ext == "docm" || ext == "xlsx" || ext == "xlsm" || ext == "pptx" || ext == "pptm" }
+
+/// The text of the file at `path`, or "" when it has none or is damaged.
+pub fn office_text(path: str) -> str needs { std.sys.Fs } {
+    let ext = ext_of(leaf_of(path))
+    if !is_office(ext) { return "" }
+    let info = (try std.sys.Fs.stat(path)).ok()
+    let .Some(st) = info else { return "" }
+    if st.len > MOST_OFFICE { return "" }
+    let b = (try read_head(path, MOST_OFFICE)).ok() ?? []
+    text_in_office(ext, b.view_of())
+}
+
+pub fn text_in_office(ext: str, b: [u8]) -> str {
+    if ext == "epub" { return book_words(b) }
+    if ext.starts_with("doc") { return xml_words(part_of(b, "word/document.xml"), "w:t", "/w:p") }
+    if ext.starts_with("xls") { return xml_words(part_of(b, "xl/sharedStrings.xml"), "t", "/si") }
+    let out = ""
+    for i in 1..41u64 {
+        let x = part_of(b, "ppt/slides/slide$i.xml")
+        if x.is_empty() { break }
+        out.push(xml_words(x, "a:t", "/a:p"))
+        out.push("\n")
+    }
+    out
+}
+
+/// One file out of a zip, or nothing. Every position is checked, since the zip may say anything.
+fn part_of(b: [u8], name: str) -> Vec<u8> {
+    let n = b.len
+    if n < 22 { return [] }
+    let end = n - 22
+    let last = if n > 65557 { n - 65557 } else { 0 }
+    while std.bytes.load_u32_le(b, end) != 0x06054b50u32 {
+        if end == last { return [] }
+        end -= 1
+    }
+    let count = std.bytes.load_u16_le(b, end + 10).to_u64()
+    let at = std.bytes.load_u32_le(b, end + 16).to_u64()
+    let want = std.bytes.of_str(name)
+    for _ in 0..count {
+        if at + 46 > n || std.bytes.load_u32_le(b, at) != 0x02014b50u32 { return [] }
+        let how = std.bytes.load_u16_le(b, at + 10)
+        let size = std.bytes.load_u32_le(b, at + 20).to_u64()
+        let long = std.bytes.load_u16_le(b, at + 28).to_u64()
+        let rest = std.bytes.load_u16_le(b, at + 30).to_u64() + std.bytes.load_u16_le(b, at + 32).to_u64()
+        let head = std.bytes.load_u32_le(b, at + 42).to_u64()
+        if at + 46 + long > n { return [] }
+        if std.text.from_utf8_lossy(b[at + 46..at + 46 + long]) == name {
+            if head + 30 > n || std.bytes.load_u32_le(b, head) != 0x04034b50u32 { return [] }
+            let from = head + 30 + std.bytes.load_u16_le(b, head + 26).to_u64() + std.bytes.load_u16_le(b, head + 28).to_u64()
+            if from + size > n { return [] }
+            if how == 0u16 { return b[from..from + size].to_vec() }
+            if how != 8u16 { return [] }
+            return (try std.compress.deflate.inflate(b[from..from + size], std.compress.deflate.Options { max_out: MOST_PART })).ok() ?? []
+        }
+        at += 46 + long + rest
+    }
+    []
+}
+
+/// What stands between `<tag>` and its end, with a new line at every `stop`.
+fn xml_words(x: Vec<u8>, tag: str, stop: str) -> str {
+    let out = ""
+    let on = false
+    let i = 0u64
+    let n = x.len()
+    while i < n {
+        if x[i] == '<' {
+            let j = i + 1
+            while j < n && x[j] != '>' && x[j] != ' ' { j += 1 }
+            let name = std.text.from_utf8_lossy(x.view_of()[i + 1..j])
+            while j < n && x[j] != '>' { j += 1 }
+            let shut = j > 0 && j < n && x[j - 1] == '/'
+            if name == tag { on = !shut } else if name == "/$tag" { on = false }
+            else if name == stop || name == "w:br" || name == "w:br/" || name == "a:br" || name == "a:br/" { out.push("\n") }
+            else if name == "w:tab" || name == "w:tab/" { out.push("  ") }
+            i = j + 1
+        } else {
+            let j = i
+            while j < n && x[j] != '<' { j += 1 }
+            if on { out.push(plain_xml(std.text.from_utf8_lossy(x.view_of()[i..j]))) }
+            i = j
+        }
+    }
+    out
+}
+
+fn plain_xml(t: str) -> str { if t.contains("&") { t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&") } else { t } }
