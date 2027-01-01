@@ -85,6 +85,8 @@ export class Package {
     }
     this.put(at, d)
   }
+  /** What kind of thing a part is, where the file says so for this one part. */
+  typeOf(p: string): string { return kids(this.xml('[Content_Types].xml')?.documentElement).find((e) => e.getAttribute('PartName')?.toLowerCase() === '/' + p.toLowerCase())?.getAttribute('ContentType') ?? '' }
   drop(p: string) {
     for (const q of [p, relsOf(p)]) if (this.has(q)) { delete this.files[q]; this.order = this.order.filter((x) => x !== q) }
     const ct = this.xml('[Content_Types].xml')!

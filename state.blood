@@ -115,7 +115,7 @@ pub fn Row.entry(r: Row) -> Entry { Entry { name: r.name.clone(), folder: r.fold
 pub struct Tab { pub tree: Tree, pub focus: u64, pub group: u64 = 0, pub picked: bool = false, pub main: u64 = 0 }
 
 @derive(Copy, Eq, Show)
-pub enum Ask { None, Rename, NewFolder, NewFile, Path, Filter, Delete, Suggest, Start, Travel, Info, Heard, Ear, Group, Erase, Quick, Colors, Many, Room }
+pub enum Ask { None, Rename, NewFolder, NewFile, Path, Filter, Delete, Suggest, Start, Travel, Info, Heard, Ear, Group, Erase, Quick, Colors, Many, Room, Friend }
 
 /// What Get Info shows about one file.
 pub struct Facts { pub path: str = "", pub rows: Vec<(str, str)> = [], pub folder: bool = false, pub size: u64 = 0, pub count: u64 = 0, pub done: bool = true }
@@ -231,6 +231,9 @@ pub struct App {
     pub folders: bool = false
     /// The search bar that comes up over any program (`quick.blood`).
     pub quick: Quick = Quick {}
+    /// The reaper and the slime on the desktop (`friend.blood`), and whether this system can have them.
+    pub friends: Company = Company {}
+    pub befriends: bool = false
     pub facts: Facts = Facts {}
     /// Where earlier versions of edited files are kept.
     pub kept: str = ""
@@ -252,6 +255,13 @@ pub struct App {
     pub den: str = ""
     pub packs: Map<str, str> = Map.new()
     pub opened: Map<str, str> = Map.new()
+    /// Archives changed since Vein started, with where each one's version before lies.
+    pub repacked: Map<str, str> = Map.new()
+    /// Archives that are only read, and why.
+    pub packs_fixed: Map<str, str> = Map.new()
+    /// On the way out: 0 nothing asked, 1 archives are being saved, 2 all saved, 3 one could not be, and when a person heard that.
+    pub pack_end: i32 = 0
+    pub pack_heard: u64 = 0
     /// The person's own tags, by path.
     /// Finder has had every tag set in Vein, so what it says counts.
     pub linked: bool = false
@@ -278,6 +288,8 @@ pub enum Job {
     Unpack { pane: u64, path: str }
     RenewNow
     StopUnpack { which: u32 }
+    PackMoved { dir: str, to: str }
+    PackAlone { dir: str, from: str }
     Reveal { path: str }
     Properties { path: str }
     ClipPut { paths: Vec<str>, cut: bool }
@@ -320,7 +332,7 @@ pub enum Act {
     ExtendUp, ExtendDown, Pin, CopyPath, Reveal, Properties, External
     /// The menu with other programs for a file, and the system's own way to pick one.
     OpenWith, OpenOther
-    Wing, WingFlip, Suggest, RenewNow, RenewSwitch, Fetch, StopFetch, FetchWeb, StopFetchWeb, Strip, Blur, Uncover, Web, AsPage
+    Wing, WingFlip, Suggest, RenewNow, RenewSwitch, RenewLook, Fetch, StopFetch, FetchWeb, StopFetchWeb, Strip, Blur, Uncover, Web, AsPage
     PlayPause, PopOut, ZoomIn, ZoomOut, ZoomFit
     /// Hands the selection to whoever asks for files, or says no; and the two switches about other programs.
     UseFile, SkipFile, Helper, FoldersHere
@@ -335,6 +347,8 @@ pub enum Act {
     QuickBar, QuickKey
     /// The box where Vein's colors are picked.
     Colors
+    /// The box where the friends on the desktop are picked.
+    Friends
     /// The menu about the order of a folder.
     SortMenu
     /// The picture of what fills the picked folder, the one on show, or its whole disk.
@@ -417,6 +431,8 @@ pub enum Msg {
     Room(Stroll)
     /// In the quick search bar, or in the box about it.
     Quick(Press)
+    /// Who stands on the desktop.
+    Friend(Friends)
 }
 
 pub fn App.pane_ix(a: App, id: u64) -> Option<u64> {

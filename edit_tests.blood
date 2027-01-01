@@ -164,6 +164,44 @@ test "a copy made on the way out does not pass for the file" {
     }
 }
 
+test "a file never turns into another format under its own name" {
+    provide { std.sys.Host, Arrivals } {
+        let t = std.test.TempDir.with_prefix("vein")?
+        defer std.test.TempDir.close_quiet(move t)
+        let old: Vec<u8> = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+        let zip: Vec<u8> = [0x50, 0x4B, 3, 4, 20, 0, 0, 0]
+        let jpg: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 74, 70]
+        let tif: Vec<u8> = [0x49, 0x49, 42, 0, 16, 0, 0, 0]
+        let heic: Vec<u8> = [0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]
+        let words = b("From: a@example.com")
+        // What lies there, what the page gives, and where it goes. "" is over the file.
+        for (name, was, now, to) in [
+            ("a.xls", old.clone(), zip.clone(), "a.xlsx"), ("b.XLT", old.clone(), zip.clone(), "b.xlsx"), ("c.doc", old.clone(), zip.clone(), "c.docx"), ("d.ppt", old.clone(), zip.clone(), "d.pptx")
+            ("e.msg", old.clone(), words.clone(), "e.eml"), ("f.cr2", tif.clone(), jpg.clone(), "f.jpg"), ("g.heic", heic.clone(), jpg.clone(), "g.jpg"), ("h.gif", b("GIF89a"), jpg.clone(), "h.jpg")
+            ("i.docx", zip.clone(), old.clone(), "i (edited).docx"), ("j.xls", zip.clone(), zip.clone(), ""), ("k.xlsx", zip.clone(), zip.clone(), ""), ("l.png", jpg.clone(), jpg.clone(), ""), ("m.jpg", tif.clone(), jpg.clone(), ""), ("n.txt", b("PK is a name"), b("rtf"), "")
+            ("o.csv", words.clone(), b("a,b"), ""), ("p.doc", b("{\\rtf1 one}"), b("{\\rtf1 two}"), ""), ("q.xlsx", [], zip.clone(), "")
+        ] {
+            let f = join(t.path(), name)
+            std.sys.Fs.write(f, was)?
+            let a = study(t.path())
+            a.bench.desks[0].path = f.clone()
+            a.bench.desks[0].stamp = mark_of(f)
+            assert put_down(mut a, 0, now.clone()) == ""
+            let now_there = std.sys.Fs.read(f)?
+            if to == "" { assert now_there == now } else {
+                assert now_there == was
+                assert std.sys.Fs.read(join(t.path(), to))? == now
+                assert a.bench.desks[0].own
+                goes_on(mut a, 0)
+                assert a.bench.desks[0].path == join(t.path(), to)
+            }
+        }
+        // Every kind of zip that is no folder of files opens as what it is.
+        let seen = sniff(zip.view_of())
+        for e in "docx docm dotx xlsx xlsm xltx pptx pptm potx ppsx odt ott ods ots odp otp vsdx vstx epub".split(" ") { assert " ${seen.ends} ".contains(" $e ") }
+    }
+}
+
 test "a second close leaves what cannot be saved, a late one asks again" {
     provide { std.sys.Host, Arrivals } {
         let t = std.test.TempDir.with_prefix("vein")?
@@ -209,7 +247,7 @@ test "a message for the page survives both kinds of quoting" {
 }
 
 test "which files have a pencil" {
-    for (n, yes) in [("a.docx", true), ("a.XLSX", true), ("a.pptx", true), ("a.ppt", false), ("a.pdf", true), ("a.svg", true), ("a.psd", true), ("a.tiff", true), ("a.TGA", true), ("a.qoi", true), ("a.pbm", true), ("a.ico", true), ("a.cur", true), ("a.exr", false), ("a.rs", true), ("a.csv", true), ("a.mp4", false), ("a.doc", false), ("a.exe", false), ("a.zip", false), ("a.glb", true), ("a.OBJ", true), ("a.blend", true), ("a.fbx", true)] {
+    for (n, yes) in [("a.docx", true), ("a.XLSX", true), ("a.pptx", true), ("a.odt", true), ("a.OTT", true), ("a.rtf", true), ("a.xls", true), ("a.XLT", true), ("a.ods", true), ("a.OTS", true), ("a.odp", true), ("a.OTP", true), ("a.ppt", false), ("a.pdf", true), ("a.svg", true), ("a.psd", true), ("a.tiff", true), ("a.TGA", true), ("a.qoi", true), ("a.pbm", true), ("a.ico", true), ("a.cur", true), ("a.exr", true), ("a.hdr", true), ("a.eml", true), ("a.msg", true), ("a.epub", true), ("a.dds", true), ("a.avif", true), ("a.jxl", true), ("a.heic", true), ("a.NEF", true), ("a.cr2", true), ("a.x3f", true), ("a.cr3", false), ("a.rs", true), ("a.csv", true), ("a.mp4", false), ("a.doc", false), ("a.exe", false), ("a.zip", false), ("a.glb", true), ("a.OBJ", true), ("a.blend", true), ("a.fbx", true)] {
         assert can_edit(n, kind_of(n, false)) == yes
     }
 }

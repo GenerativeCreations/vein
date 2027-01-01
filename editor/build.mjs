@@ -74,10 +74,14 @@ let Engine = class Engine extends`],
     ['        for (const handler of imageResources_1.resourceHandlers) {', '        for (const o of imageResources.others ?? []) { writeSignature(writer, o.signature); writeUint16(writer, o.id); writeUint8(writer, o.name.length); writeBytes(writer, o.name); if (o.name.length % 2 === 0) writeUint8(writer, 0); writeSection(writer, 2, () => writeBytes(writer, o.data)); }\n        for (const handler of imageResources_1.resourceHandlers) {'],
     // This part was a few bytes short of where the next one is looked for.
     ["key === 'lmfx' ||", "key === 'extn' || key === 'lmfx' ||"]]],
+  // Halves next to whole numbers in one picture: each channel has a width of its own.
+  [/EXRLoader\.js$/, [["( info.inputChannels.length * info.type ) );\n\t\t\tconst bitmap", "info.inputChannels.reduce( ( n, c ) => n + ( c.pixelType || 2 ), 0 ) );\n\t\t\tconst bitmap"],
+    ["pizChannelData[ i ][ 'size' ] = info.type;", "pizChannelData[ i ][ 'size' ] = info.inputChannels[ i ].pixelType || 2;"],
+    ['byteOffset += channel.pixelType * 2;', 'byteOffset += channel.pixelType * 2 || 4;']]],
 ]
 const fixed = new Set()
 const fixes = { name: 'fixes', setup(b) {
-  b.onLoad({ filter: /@univerjs\/(engine-render|sheets-ui|sheets-data-validation-ui|sheets-conditional-formatting)\/lib\/es\/(index|doc-skeleton[^/]*)\.js$|ag-psd\/dist(-es)?\/psd(Reader|Writer)\.js$|rxjs\/dist\/esm5\/internal\/operators\/bufferTime\.js$/ }, (a) => {
+  b.onLoad({ filter: /@univerjs\/(engine-render|sheets-ui|sheets-data-validation-ui|sheets-conditional-formatting)\/lib\/es\/(index|doc-skeleton[^/]*)\.js$|ag-psd\/dist(-es)?\/psd(Reader|Writer)\.js$|three\/examples\/jsm\/loaders\/EXRLoader\.js$|rxjs\/dist\/esm5\/internal\/operators\/bufferTime\.js$/ }, (a) => {
     let s = readFileSync(a.path, 'utf8')
     for (const [f, list] of FIX) if (f.test(a.path)) for (const [was, now] of list) { if (s.split(was).length !== 2) throw new Error('The library changed: ' + was.slice(0, 60)); s = s.replace(was, () => now); fixed.add(was) }
     return { contents: s, loader: 'js' }
@@ -99,12 +103,16 @@ const parts = {
   scene: await one('src/scene.ts', { define: { 'process.env.NODE_ENV': '"production"', 'import.meta.url': '"file:///vein/"' } }),
   dracojs: readFileSync(here + 'node_modules/three/examples/jsm/libs/draco/gltf/draco_wasm_wrapper.js', 'utf8'),
   dracowasm: readFileSync(here + 'node_modules/three/examples/jsm/libs/draco/gltf/draco_decoder.wasm').toString('base64'),
+  hub: await one('src/hub.ts'),
   jxldata: readFileSync(here + 'node_modules/jxl-oxide-wasm/jxl_oxide_wasm_bg.wasm').toString('base64'),
+  press: await one('src/press.ts', { define: { 'process.env.NODE_ENV': '"production"', 'import.meta.url': '"file:///vein/"' } }),
+  avifpress: readFileSync(here + 'node_modules/@jsquash/avif/codec/enc/avif_enc_simd.wasm').toString('base64'),
+  jxlpress: readFileSync(here + 'node_modules/@jsquash/jxl/codec/enc/jxl_enc_simd.wasm').toString('base64'),
   worker,
   pdfdata: JSON.stringify(Object.fromEntries(['cmaps', 'standard_fonts', 'wasm'].flatMap((d) => readdirSync(here + 'node_modules/pdfjs-dist/' + d).filter((f) => /\.(bcmap|pfb|ttf|wasm)$/.test(f) && !/quickjs|Liberation/.test(f)).map((f) => [f, readFileSync(here + 'node_modules/pdfjs-dist/' + d + '/' + f).toString('base64')])))),
 }
 const main = await one('src/main.ts')
-if (fixed.size !== FIX.flatMap(([, l]) => l).length) throw new Error('Not every change to the grid went in.')
+if (fixed.size !== FIX.flatMap(([, l]) => l).length) throw new Error('Not every change to the libraries went in: ' + FIX.flatMap(([, l]) => l).filter(([w]) => !fixed.has(w)).map(([w]) => w.slice(0, 60)))
 const css = readFileSync(here + 'src/look.css', 'utf8')
 const pack = (s) => deflateRawSync(Buffer.from(s), { level: 9 }).toString('base64')
 const safe = (s) => s.replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--')
@@ -136,6 +144,7 @@ if (process.argv.includes('--licenses')) {
   const apache = readFileSync(used.get('@e965/xlsx') + '/LICENSE', 'utf8'), jsm = here + 'node_modules/three/examples/jsm/libs/'
   rows.push('| Draco decoder, inside three | Apache-2.0 |', '| meshoptimizer decoder, inside three | MIT |')
   add('Draco decoder (Copyright The Draco Authors)', apache); add('meshoptimizer decoder', readFileSync(jsm + 'meshopt_decoder.module.js', 'utf8').split('\n').filter((l) => /^\/\/ /.test(l)).slice(0, 4).join('\n') + '\n\n' + readFileSync(used.get('three') + '/LICENSE', 'utf8').replace(/Copyright.*\n/, 'Copyright (c) 2016-2025 Arseny Kapoulkine\n'))
+  for (const [f, who, kind] of [['libavif', 'libavif, inside @jsquash/avif', 'BSD-2-Clause'], ['libaom', 'libaom, inside @jsquash/avif', 'BSD-2-Clause'], ['libjxl', 'libjxl, inside @jsquash/jxl', 'BSD-3-Clause'], ['tex-decoder', 'Tables of BC6H and BC7, from tex-decoder', 'MIT']]) { rows.push(`| ${who} | ${kind} |`); add(who, readFileSync(here + `notices/${f}.txt`, 'utf8')) }
   const to = here + '../licenses/Editor-third-party.md'
   writeFileSync(to, `# What the editor is built from\n\nMade by \`npm run licenses\` in \`editor/\` from what the build packs into \`editor.html\`.\n\n| Part | License |\n|---|---|\n${rows.join('\n')}\n\n${[...groups].map(([t, w]) => `## ${w.join(', ')}\n\n\`\`\`\n${t}\n\`\`\``).join('\n\n')}\n`)
   console.log(rows.length, 'parts,', groups.size, 'texts')

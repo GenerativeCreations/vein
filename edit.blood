@@ -124,7 +124,7 @@ pub struct Bench {
 }
 
 /// Files the editor has tools for. Everything that is text comes on top of these.
-const EDITS: str = "docx docm dotx xlsx xlsm xltx pptx pptm potx ppsx csv tsv md markdown mdx pdf svg png jpg jpeg jpe jfif gif bmp webp psd psb tif tiff tga qoi ppm pgm pbm pnm pam ico cur $SCENES"
+const EDITS: str = "docx docm dotx odt ott rtf xlsx xlsm xltx xls xlt ods ots pptx pptm potx ppsx odp otp csv tsv md markdown mdx pdf svg png jpg jpeg jpe jfif gif bmp webp psd psb tif tiff tga qoi ppm pgm pbm pnm pam ico cur hdr exr dds avif jxl heic heif cr2 nef x3f eml msg epub $SCENES"
 /// 3D files. The page turns those that cannot hold a change into a .glb beside them.
 const SCENES: str = "glb gltf vrm obj stl ply fbx blend"
 
@@ -249,7 +249,7 @@ pub fn sit_down(mut a: App, k: u64, path: str) needs { std.sys.Fs, std.sys.Clock
         let n = a.next
         a.next += 1
         // A folder inside an archive is a copy, and nothing goes back into the archive.
-        a.bench.desks.push(Desk { id: n, pane: id, path: path.clone(), stamp: mark, bytes, fixed: a.pack_of(path) != "", cooking })
+        a.bench.desks.push(Desk { id: n, pane: id, path: path.clone(), stamp: mark, bytes, fixed: a.pack_fixed(path), cooking })
         if cooking { a.trips.push(Trip { path: path.clone(), desk: n }) }
         at = .Some(a.bench.desks.len() - 1)
         if found is .Some(l) {
@@ -293,7 +293,7 @@ pub fn look_at(mut a: App, k: u64, path: str) -> bool needs { std.sys.Fs, std.sy
         }
     }
     let .Some(i) = at else { return false }
-    a.bench.desks[i].fixed = a.pack_of(path) != ""
+    a.bench.desks[i].fixed = a.pack_fixed(path)
     a.bench.desks[i].pane = id
     a.bench.desks[i].rest = 0
     a.panes[k].desk = a.bench.desks[i].id
@@ -370,11 +370,14 @@ pub fn move_desks(mut a: App, from: str, to: str) {
 pub fn close_up(mut a: App) -> bool {
     let any = false
     for i in 0..a.bench.desks.len() { a.bench.desks[i].leave = true; a.bench.desks[i].looked = false; a.bench.desks[i].stuck = ""; any = true }
+    // What changed inside open archives goes back into them too.
+    if !a.packs.is_empty() { any = true }
+    a.pack_end = 0
     a.bench.shutting = any
     any
 }
 /// What still keeps Vein from closing, once `close_up` was called.
-pub fn App.closing(a: App) -> bool { for d in a.bench.desks { if d.stuck == "" { return true } }; false }
+pub fn App.closing(a: App) -> bool { for d in a.bench.desks { if d.stuck == "" { return true } }; a.pack_end < 2 && !a.packs.is_empty() && a.bench.desks.is_empty() }
 
 pub fn App.at_work(a: App) -> bool {
     for d in a.bench.desks { if d.waiting || d.want || d.phase != .Idle || d.order != "" || (d.leave && d.stuck == "") { return true } }
@@ -646,7 +649,7 @@ priv fn next_words(mut a: App, i: u64, now: u64) -> bool needs { std.sys.Fs, std
         a.bench.desks[i].want = true
     }
     if a.bench.desks[i].want {
-        if a.bench.desks[i].fixed { no_luck(mut a, i, now, "Files inside an archive cannot be changed. Save a copy instead."); if a.bench.desks[i].leave { shut_desk(mut a, i) }; return true }
+        if a.bench.desks[i].fixed { no_luck(mut a, i, now, "This archive cannot be written again. Save a copy somewhere else instead."); if a.bench.desks[i].leave { shut_desk(mut a, i) }; return true }
         if a.bench.desks[i].asked == 0 { a.bench.desks[i].asked = now; ask_desk(mut a.bench.desks[i], "{\"save\":1,\"leave\":${a.bench.desks[i].leave}}", now); return false }
         if now - a.bench.desks[i].asked > SLOW { no_luck(mut a, i, now, "Saving took too long."); return true }
     }
@@ -789,6 +792,13 @@ pub fn put_down(mut a: App, i: u64, bytes: Vec<u8>) -> str needs { std.sys.Fs, s
         a.bench.desks[i].to = copy.clone()
         a.bench.desks[i].own = true
     }
+    // Whatever the page says, a file never turns into one of another format under its old name. The page names such a file
+    // itself; this is for the day it does not.
+    if copy == "" && taken(path) && foreign_form(leaf_of(path), (try read_head(path, 16)).ok() ?? [], bytes) {
+        copy = true_name(leaf_of(path), bytes)
+        a.bench.desks[i].to = copy.clone()
+        a.bench.desks[i].own = true
+    }
     // On the way out the page gives a copy when the file itself cannot be written, as with a moving picture.
     if leaving && copy != "" && !a.bench.desks[i].own { copy = beside_name(copy) }
     let mark = mark_of(path)
@@ -892,6 +902,47 @@ fn is_scene(b: [u8]) -> bool { b.len() >= 4 && b[0] == 103 && b[1] == 108 && b[2
 fn scene_name(name: str) -> str {
     let e = ext_of(name)
     match e { "obj" | "stl" | "ply" | "fbx" | "blend" => "${name[0..name.len() - e.len() - 1]}.glb", _ => name.clone() }
+}
+
+/// The format of a file by its first bytes, for those the editor writes or must never write over. "" is text, or one without a mark.
+/// Marks made of plain letters count only where the name agrees, because a text may begin with them too.
+fn form_of(name: str, b: [u8]) -> str {
+    let e = " ${ext_of(name)} "
+    if b.len() < 4 { return "" }
+    if b[0] == 0x50 && b[1] == 0x4B && b[2] < 9 && b[3] < 9 { return "zip" }
+    if b[0] == 0xD0 && b[1] == 0xCF && b[2] == 0x11 && b[3] == 0xE0 { return "old" }
+    if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return "jpg" }
+    if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return "png" }
+    if (b[0] == 0x49 && b[1] == 0x49 && (b[2] == 42 || b[2] == 43) && b[3] == 0) || (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0 && (b[3] == 42 || b[3] == 43)) { return "tif" }
+    if b[0] == 0x52 && b[1] == 0x61 && b[2] == 0x72 && b[3] == 0x21 && b.len() > 4 && b[4] == 0x1A { return "rar" }
+    if b[0] == 0x46 && b[1] == 0x4F && b[2] == 0x56 && b[3] == 0x62 && e == " x3f " { return "x3f" }
+    if b.len() >= 8 && b[0] == 0 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return "ftyp" }
+    if b[0] == 0x7B && b[1] == 0x5C && b[2] == 0x72 && b[3] == 0x74 && " rtf doc dot ".contains(e) { return "rtf" }
+    ""
+}
+/// Whether new bytes for a file are of another format than both what lies there and what its name promises.
+fn foreign_form(name: str, old: [u8], new: [u8]) -> bool {
+    if old.is_empty() { return false }
+    let got = form_of(name, new)
+    let e = " ${ext_of(name)} "
+    let due = if " docx docm dotx xlsx xlsm xltx pptx pptm potx ppsx odt ott ods ots odp otp epub zip ".contains(e) { "zip" }
+        else if " jpg jpeg jpe jfif ".contains(e) { "jpg" } else if e == " png " { "png" } else if " tif tiff ".contains(e) { "tif" } else if e == " rtf " { "rtf" } else if e == " avif " { "ftyp" } else { "" }
+    got != form_of(name, old) && (got != due || " $NEVER ".contains(e))
+}
+/// Kinds the editor reads and cannot write.
+const NEVER: str = "doc dot xls xlt ppt pps pot msg cr2 nef x3f heic heif rar"
+/// The name such bytes should have, as far as they say it.
+fn true_name(name: str, new: [u8]) -> str {
+    let e = ext_of(name)
+    let to = match form_of(name, new) {
+        "zip" => match e { "doc" | "dot" => "docx", "xls" | "xlt" => "xlsx", "ppt" | "pps" | "pot" => "pptx", _ => "" }
+        "jpg" => "jpg"
+        "png" => "png"
+        "rtf" => "rtf"
+        "" => if e == "msg" { "eml" } else { "" }
+        _ => ""
+    }
+    if to == "" || to == e { beside_name(name) } else { "${name[0..name.len() - e.len() - 1]}.$to" }
 }
 
 fn beside_name(name: str) -> str {

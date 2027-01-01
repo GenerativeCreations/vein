@@ -8,7 +8,7 @@ import { UniverSheetsConditionalFormattingPreset } from '@univerjs/preset-sheets
 import { UniverSheetsDataValidationPreset } from '@univerjs/preset-sheets-data-validation'
 import { UniverSheetsHyperLinkPreset } from '@univerjs/preset-sheets-hyper-link'
 import { UniverSheetsDrawingPreset } from '@univerjs/preset-sheets-drawing'
-import { CustomCommandExecutionError, ICommandService, IUndoRedoService, type IWorkbookData } from '@univerjs/core'
+import { CustomCommandExecutionError, ICommandService, IUndoRedoService, type IWorkbookData, numfmt } from '@univerjs/core'
 import en1 from '@univerjs/preset-sheets-core/locales/en-US'
 import en2 from '@univerjs/preset-sheets-sort/locales/en-US'
 import en3 from '@univerjs/preset-sheets-filter/locales/en-US'
@@ -41,6 +41,8 @@ import type { Kind } from './chart'
 ;(globalThis as unknown as { veinFonts: (n: string) => string }).veinFonts = fontsLike
 const PINK = { 50: '#fdeef0', 100: '#fbdbe0', 200: '#f6b8c1', 300: '#f094a2', 400: '#ea7183', 500: '#e5566b', 600: '#c8324a', 700: '#a0283b', 800: '#781e2c', 900: '#50141d' }
 
+/** A number the way a pattern writes it, for files that keep that too. */
+window.VeinNumber = (p, v) => { try { return String(numfmt.format(p, v)) } catch { return String(v) } }
 window.VeinPart.sheet = async (name, bytes, frame: Frame): Promise<Surface> => {
   const plain = /^(csv|tsv|txt)$/.test(extOf(name)), file = plain ? null : new Xlsx(bytes, name), csv = plain ? new Csv(bytes, name) : null
   if (!document.getElementById('grid-look')) document.head.append(h('style', { id: 'grid-look' }, [c1, c2, c3, c4, c5, c6, c7, c8].join('\n')))
@@ -115,9 +117,13 @@ window.VeinPart.sheet = async (name, bytes, frame: Frame): Promise<Surface> => {
   const undoable = { undos: 0, redos: 0 }
   const s1 = undoing.undoRedoStatus$.subscribe((s) => { undoable.undos = s.undos; undoable.redos = s.redos; frame.touch() })
   const MOVES: Record<string, [boolean, boolean]> = { 'sheet.mutation.insert-row': [true, false], 'sheet.mutation.remove-rows': [true, true], 'sheet.mutation.insert-col': [false, false], 'sheet.mutation.remove-col': [false, true] }
+  const aimed = new Set<string>()
   const s2 = book.onCommandExecuted((c: Readonly<ICommandInfo>) => {
     if (c.type === CommandType.OPERATION || c.type === CommandType.MUTATION) { frame.touch(); pivots?.soon() }
     if (c.type === CommandType.MUTATION) { things?.again(); pivots?.again(c.id) }
+    // A copied sheet remembers what it is a copy of, so it is saved with all the first one has. It can be copied from the menu of its tab too.
+    if (c.id === 'sheet.mutation.insert-sheet' && file) { const p = c.params as { isCopy?: boolean; index: number; sheet: { id: string } }, from = p.isCopy && book.getSheets()[p.index - 1]?.getSheetId(); if (from && !file.copies.has(p.sheet.id)) file.copies.set(p.sheet.id, from) }
+    if (c.id === 'sheet.command.copy-sheet' && file) { const last = [...file.copies].at(-1); if (last && !aimed.has(last[0])) { aimed.add(last[0]); things?.copied(last[1], last[0]); pivots?.copied(last[1], last[0]) } }
     const m = MOVES[c.id]
     if (!m || !file) return
     const p = c.params as { subUnitId: string; range: { startRow: number; endRow: number; startColumn: number; endColumn: number } }
@@ -268,6 +274,7 @@ window.VeinPart.sheet = async (name, bytes, frame: Frame): Promise<Surface> => {
       if (!as && !revision()) return bytes
       if (csv) return csv.save(s.sheets[id].cellData as never, shown, as === 'tsv' ? '\t' : as === 'csv' ? ',' : undefined)
       if (as === 'csv') return new Csv(new Uint8Array(), 'x.csv').save(s.sheets[id].cellData as never, shown)
+      if (as === 'plain') file!.plain(s)
       return file!.save(s, (q) => { const w = book.getSheetBySheetId(q)!; return w.getRange(0, 0, w.getLastRow() + 1, w.getLastColumn() + 1).getFormulas() }, pivots?.for())
     },
     revision,
@@ -400,7 +407,7 @@ window.VeinPart.sheet = async (name, bytes, frame: Frame): Promise<Surface> => {
       at('Zoom to 100%', 'View', () => w.zoom(1)),
       ...(plain ? [] : [
         at('New sheet', 'Sheets', () => { const n = new Set(book.getSheets().map((s) => s.getSheetName())); let i = n.size + 1; while (n.has('Sheet' + i)) i++; book.insertSheet('Sheet' + i) }),
-        at('Copy this sheet', 'Sheets', () => { const was = w.getSheetId(); book.duplicateActiveSheet(); things?.copied(was); pivots?.copied(was) }),
+        at('Copy this sheet', 'Sheets', () => { book.duplicateActiveSheet() }),
         at('Rename this sheet', 'Sheets', async () => { const v = await frame.ask('Rename sheet', [{ id: 'n', label: 'Name', value: w.getSheetName() }]); if (!v) return; const n = v.n.trim(); if (!n || n.length > 31 || /[\\/?*[\]:]/.test(n)) return frame.say('A sheet name has 1 to 31 letters and none of \\ / ? * [ ] :'); w.setName(n) }),
         at('Delete this sheet', 'Sheets', () => { if (book.getNumSheets() > 1) book.deleteActiveSheet(); else frame.say('A workbook needs at least one sheet.') }),
         at('Hide this sheet', 'Sheets', () => w.hideSheet()), at('Show all hidden sheets', 'Sheets', () => book.getSheets().forEach((s) => { if (s.isSheetHidden()) s.showSheet() })),

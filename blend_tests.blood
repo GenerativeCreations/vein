@@ -130,6 +130,10 @@ test "a Blender file becomes a scene for the editor, beside the window" {
             let was = read_model(raw.view_of(), "blend", "/")
             assert m is .Some(x) && was is .Some(y) && x.tint.len() == y.tint.len()
         }
+        // What is not read is said.
+        let g = blend_glb(sample("yard.blend").view_of())
+        let said = std.text.from_utf8_lossy(g.view_of()[0..120])
+        assert said.contains("veinLacks") && said.contains("\"pictures\"") && said.contains("\"movement\"")
         assert blend_glb(std.bytes.of_str("BLENDER").view_of()).is_empty()
         let e = run_trip(Trip { path: "ci/models/bench_53.blend", desk: 7 })
         assert e.scene.len() > 1000 && e.scene[0] == 'g'

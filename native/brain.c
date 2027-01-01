@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -1230,22 +1231,49 @@ static uint64_t room_at(const char *dir) {
 #endif
 }
 
-static Proc run_caged(const char *from, const char *dir) {
-    char tar[900];
+static const char IN_DIR[] = "DIR";
+// The system's `tar` with `words`, where DIR stands for the one folder it may write in.
+#ifdef _WIN32
+// This program's settings, with `dir` as the place for passing files. 7z and iso are put together in one of those
+// first, and the low integrity below lets it be nowhere else.
+static wchar_t *env_with_tmp(const char *dir) {
+    wchar_t *all = GetEnvironmentStringsW(), *d = to_wide(dir), *out = NULL;
+    if (all && d) {
+        size_t n = 0; while (all[n]) n += wcslen(all + n) + 1;
+        size_t k = 0, room = n + 2 * (wcslen(d) + 8) + 2;
+        out = malloc(room * sizeof *out);
+        if (out) {
+            for (const wchar_t *e = all; *e; e += wcslen(e) + 1) {
+                if (!_wcsnicmp(e, L"TMP=", 4) || !_wcsnicmp(e, L"TEMP=", 5)) continue;
+                size_t l = wcslen(e) + 1; memcpy(out + k, e, l * sizeof *out); k += l;
+            }
+            k += (size_t)_snwprintf(out + k, room - k, L"TEMP=%ls", d) + 1;
+            k += (size_t)_snwprintf(out + k, room - k, L"TMP=%ls", d) + 1;
+            out[k] = 0;
+        }
+    }
+    if (all) FreeEnvironmentStringsW(all);
+    free(d);
+    return out;
+}
+#endif
+static Proc run_caged(const char *const *words, const char *dir) {
+    char tar[900]; const char *argv[40]; int n = 0;
 #ifdef _WIN32
     tool_path(tar, sizeof tar, "tar");
     wchar_t cmd[8192] = L"";
-    // A password nobody uses: without one, a locked archive would wait for typing that cannot come.
-    const char *argv[] = { tar, "-x", "--passphrase", "-", "-f", from, "-C", dir, NULL };
+    argv[n++] = tar; for (; *words; words++) argv[n++] = *words == IN_DIR ? dir : *words;
+    argv[n] = NULL;
     for (int i = 0; argv[i]; i++) add_arg(cmd, 8192, argv[i]);
     // Low integrity: Windows itself then refuses writes anywhere but the folder marked for it.
     HANDLE mine = NULL, low = NULL; PSID sid = NULL; PROCESS_INFORMATION pi = { 0 };
+    wchar_t *env = env_with_tmp(dir);
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &mine)
         && DuplicateTokenEx(mine, 0, NULL, SecurityImpersonation, TokenPrimary, &low) && ConvertStringSidToSidW(L"S-1-16-4096", &sid)) {
         TOKEN_MANDATORY_LABEL l = { .Label = { .Sid = sid, .Attributes = SE_GROUP_INTEGRITY } };
         STARTUPINFOW si = { .cb = sizeof si };
         if (SetTokenInformation(low, TokenIntegrityLevel, &l, (DWORD)(sizeof l + GetLengthSid(sid)))
-            && CreateProcessAsUserW(low, NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi)) {
+            && CreateProcessAsUserW(low, NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | BELOW_NORMAL_PRIORITY_CLASS, env, NULL, &si, &pi)) {
             HANDLE j = CreateJobObjectW(NULL, NULL); // kept open for as long as Vein runs, and ends with it
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
             li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
@@ -1255,7 +1283,7 @@ static Proc run_caged(const char *from, const char *dir) {
             ResumeThread(pi.hThread); CloseHandle(pi.hThread);
         }
     }
-    LocalFree(sid); if (low) CloseHandle(low); if (mine) CloseHandle(mine);
+    LocalFree(sid); free(env); if (low) CloseHandle(low); if (mine) CloseHandle(mine);
     return pi.hProcess;
 #else
     tool_path(tar, sizeof tar, "bsdtar");
@@ -1265,21 +1293,44 @@ static Proc run_caged(const char *from, const char *dir) {
     snprintf(key, sizeof key, "DIR=%s", real);
     const char *cage = "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath (param \"DIR\")) (literal \"/dev/null\"))"
         "(deny process-exec*)(allow process-exec* (literal \"/usr/bin/bsdtar\"))";
-    const char *argv[] = { "/usr/bin/env", "LC_ALL=en_US.UTF-8", "/usr/bin/sandbox-exec", "-D", key, "-p", cage, tar, "-x", "--no-same-owner", "--no-same-permissions", "--no-xattrs", "--no-acls", "--no-fflags", "--passphrase", "-", "-f", from, "-C", real, NULL };
+    // 7z and iso are put together in a file of their own first, and the cage lets that be nowhere but here.
+    char tmp[4200]; snprintf(tmp, sizeof tmp, "TMPDIR=%s", real);
+    const char *first[] = { "/usr/bin/env", "LC_ALL=en_US.UTF-8", tmp, "/usr/bin/sandbox-exec", "-D", key, "-p", cage, tar, NULL };
+    dir = real;
 #else
-    const char *argv[] = { "/usr/bin/env", "LC_ALL=C.UTF-8", tar, "-x", "--no-same-owner", "--no-same-permissions", "--no-xattrs", "--no-acls", "--no-fflags", "--passphrase", "-", "-f", from, "-C", dir, NULL };
+    const char *first[] = { "/usr/bin/env", "LC_ALL=C.UTF-8", tar, NULL };
 #endif
+    for (int i = 0; first[i]; i++) argv[n++] = first[i];
+    for (; *words; words++) argv[n++] = *words == IN_DIR ? dir : *words;
+    argv[n] = NULL;
     // The language setting is for names: without it the unpacker drops every file with an accent in its name.
     lock_on(&g_lock); Proc p = run(argv); lock_off(&g_lock);
     return p;
 #endif
 }
 
+#ifdef _WIN32
+static int is_there(const char *p) { wchar_t *w = to_wide(p); int y = w && GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES; free(w); return y; }
+static int move_dir(const char *a, const char *b) { wchar_t *f = to_wide(a), *t = to_wide(b); int y = f && t && MoveFileW(f, t); free(f); free(t); return y; }
+#else
+static int is_there(const char *p) { struct stat s; return !lstat(p, &s); }
+static int move_dir(const char *a, const char *b) { return !rename(a, b); }
+#endif
+
+#include "repack.h"
+#include "keeper.h"
+
 THREAD pack_work(void *arg) {
     Pack *k = arg;
     uint64_t whole = size_of(k->from), most = whole * 200 > 4294967296ull ? whole * 200 : 4294967296ull;
     int state = P_FAILED, code = 1;
-    Proc p = run_caged(k->from, k->dir);
+    // A password nobody uses: without one, a locked archive would wait for typing that cannot come.
+#ifdef _WIN32
+    const char *words[] = { "-x", "--passphrase", "-", "-f", k->from, "-C", IN_DIR, NULL };
+#else
+    const char *words[] = { "-x", "--no-same-owner", "--no-same-permissions", "--no-xattrs", "--no-acls", "--no-fflags", "--passphrase", "-", "-f", k->from, "-C", IN_DIR, NULL };
+#endif
+    Proc p = run_caged(words, k->dir);
     for (int turn = 0; p; turn++) {
         if (over(p, &code)) { state = code == 0 ? P_DONE : P_FAILED; break; }
         if (k->stop) { state = P_STOPPED; break; }
@@ -1298,18 +1349,11 @@ THREAD pack_work(void *arg) {
     // A damaged archive often still gives up most of what it holds. That is worth showing.
     if (state == P_FAILED && b > 0) state = P_DONE + 8;
     if (state >= P_FAILED && state != P_DONE + 8) drop_tree(k->dir);
+    if (!k->stop && (state == P_DONE || state == P_DONE + 8)) keep_start(k->from, k->dir, state != P_DONE);
     k->state = state;
     if (k->stop) k->state = P_NONE;
     return 0;
 }
-
-#ifdef _WIN32
-static int is_there(const char *p) { wchar_t *w = to_wide(p); int y = w && GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES; free(w); return y; }
-static int move_dir(const char *a, const char *b) { wchar_t *f = to_wide(a), *t = to_wide(b); int y = f && t && MoveFileW(f, t); free(f); free(t); return y; }
-#else
-static int is_there(const char *p) { struct stat s; return !lstat(p, &s); }
-static int move_dir(const char *a, const char *b) { return !rename(a, b); }
-#endif
 
 // Makes this run's folder below `base`, and clears those left by runs that did not end well.
 uint64_t vein_den(const uint8_t *base, size_t n, uint8_t *out, size_t cap) {
@@ -1408,6 +1452,7 @@ void vein_unpack_stop(uint32_t which) { if (which >= 1 && which <= PACKS) { Pack
 void vein_den_end(void) {
     if (!g_den[0]) return;
     for (int i = 0; i < PACKS; i++) g_pack[i].stop = 1;
+    keep_end();
     for (int t = 0; t < 60; t++) { int busy = 0; for (int i = 0; i < PACKS; i++) busy |= g_pack[i].state == P_BUSY; if (!busy) break; nap(50); }
     if (LOCKED(g_den_lock)) UNLOCK(g_den_lock);
     drop_tree(g_den); g_den[0] = 0;

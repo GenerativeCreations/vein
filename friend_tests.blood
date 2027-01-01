@@ -1,0 +1,75 @@
+namespace vein
+
+priv fn rng() -> std.rand.Rng { std.rand.seeded(7) }
+
+test "who stands there, and where, is remembered" {
+    for f in FRIENDS { assert friends_of(f.word()) == f }
+    let a = App {}
+    assert !settings_text(a).contains("friend")
+    a.friends.who = .Both
+    a.friends.spots[1] = .Some(Foot { x: -1200.5, y: 40.0 })
+    let b = App {}
+    read_settings(mut b, settings_text(a))
+    assert b.friends.who == .Both && b.friends.spots[0] is .None && b.friends.spots[1] == .Some(Foot { x: -1200.5, y: 40.0 })
+    // Sent away, it still comes back to where it stood.
+    a.friends.who = .Nobody
+    let c = App {}
+    read_settings(mut c, settings_text(a))
+    assert c.friends.who == .Nobody && c.friends.spots[1] is .Some(_)
+}
+
+test "a broken line leaves them where they were" {
+    let c = Company {}
+    for l in ["", "0", "0 a b", "2 5 5", "0 1e99 4", "0 nan 4", "0 5 5 5"] { assert read_company(mut c, "friend_at", l) }
+    assert c.spots[0] is .None && c.spots[1] is .None
+    assert read_company(mut c, "friend", "dragon") && c.who == .Nobody
+    assert !read_company(mut c, "quick_key", "off")
+}
+
+test "sending one away leaves the other" {
+    assert Friends.Both.without(0) == .Slime && Friends.Both.without(1) == .Reaper
+    assert Friends.Reaper.without(0) == .Nobody && Friends.Reaper.without(1) == .Reaper
+    assert Friends.Both.has(0) && Friends.Both.has(1) && !Friends.Slime.has(0) && !Friends.Nobody.has(1)
+}
+
+test "every picture is there, and something is drawn on it" {
+    let all = friend_art()
+    assert all.len() == ART_SIZE
+    for who in 0..2u64 { for m in [Mood.Idle, .Surprised, .Love, .Hurt] { for moment in 0..2u64 {
+        let p = friend_picture(all, who, 1, m, moment)
+        assert p.len() == ART_W * ART_H * FINE * FINE * 4
+        let solid = 0u64
+        for i in 0..ART_W * ART_H { if p[i * FINE * FINE * 4 + 3] > 128 { solid += 1 } }
+        assert solid > ART_W * ART_H / 8 && solid < ART_W * ART_H * 9 / 10
+    } } }
+    assert friend_picture([], 0, 1, .Idle, 0).is_empty()
+}
+
+test "they hear what Vein does, and say nothing when nothing changed" {
+    let quiet = Scenery { panes: 1 }
+    assert friend_news(quiet, quiet) == ""
+    assert friend_news(quiet, Scenery { panes: 1, busy: true }) == "busy"
+    assert friend_news(Scenery { panes: 1, busy: true }, quiet) == "done"
+    assert friend_news(quiet, Scenery { panes: 2 }) == "opened"
+    assert friend_news(quiet, Scenery { panes: 1, said: true }) == "said"
+    assert friend_news(quiet, Scenery { panes: 1, light: true }) == "light"
+    for w in ["hello", "busy", "done", "said", "opened", "closed", "light", "night", "petted", "dropped"] { assert moods_for(w) is .Some(_) }
+}
+
+test "they rest between pictures, and fall asleep" {
+    let luck = rng()
+    let f = Friend { who: 0, turn: 1000, until: 1000 }
+    let now = 1000u64
+    let shown = 0u64
+    while now < 60000 { if f.go(now, mut luck) { shown += 1 }; let r = f.rest(now); assert r > 0; now += r }
+    assert shown > 10 && shown < 200
+    while now < 700000 { let _ = f.go(now, mut luck); now += f.rest(now) }
+    assert f.mood == .Sleepy
+    f.hear("petted", now)
+    let _ = f.go(now + 1, mut luck)
+    assert f.mood == .Love
+}
+
+test "the buttons of the mouse" {
+    assert friend_button(0) == 0 && friend_button(1u32 << 16) == 1 && friend_button((2u32 << 16) | 3) == 2
+}

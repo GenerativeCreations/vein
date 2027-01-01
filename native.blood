@@ -52,6 +52,18 @@ pub const QUICK_SEEN: u32 = 9
 pub const QUICK_CALL: u32 = 10
 pub const QUICK_CALLED: u32 = 11
 
+/// The window of a friend (`friend.blood`). `THERE` says whether this system has them at all.
+pub const FRIEND_THERE: u32 = 0
+pub const FRIEND_READY: u32 = 1
+/// The mouse picks it up; it follows, until the button is let go; whether it has moved since.
+pub const FRIEND_GRAB: u32 = 2
+pub const FRIEND_FOLLOW: u32 = 3
+pub const FRIEND_MOVED: u32 = 4
+/// Brings it back to a screen it left.
+pub const FRIEND_KEEP: u32 = 5
+/// Whether anyone can see it: not while a film or a game has the whole screen.
+pub const FRIEND_SEEN: u32 = 6
+
 /// When a file came into the folder it is in, in nanoseconds since 1970, or 0 when the disk does not say.
 /// A Mac keeps exactly that. Windows and Linux do not: there it is when this copy of the file was made, which
 /// is the same for a download, a copy or a new file, but not for one moved here from elsewhere on the same disk.
@@ -166,6 +178,12 @@ pub extern service Native {
     fn unpack(from: [u8], dir: [u8]) -> u32 = "vein_unpack"
     fn unpacked(which: u32, mut bytes: u64, mut files: u64) -> i32 = "vein_unpacked"
     fn unpack_stop(which: u32) = "vein_unpack_stop"
+    /// Keeps open archives in step with the folders they were unpacked to. `native/keeper.h` says how.
+    fn keep_place(kept: [u8]) = "vein_keep_place"
+    fn keep_alone(from: [u8], dir: [u8]) = "vein_keep_alone"
+    fn keep_moved(dir: [u8], to: [u8]) = "vein_keep_moved"
+    fn keep_told(mut out: [u8], mut len: u64) -> i32 = "vein_keep_told"
+    fn keep_flush(go: u32) -> i32 = "vein_keep_flush"
     /// Lets the browser save its cookies before Vein closes.
     fn web_end() = "vein_web_end"
     /// 1 fetches Chromium, 0 pauses that.
@@ -178,6 +196,8 @@ pub extern service Native {
     fn programs(mut out: [u8], mut len: u64) -> i32 = "vein_programs"
     /// One of the `QUICK_` things below. 1 when it was done.
     fn quick(what: u32, host: u64) -> i32 = "vein_quick"
+    /// One of the `FRIEND_` things. 1 when it was done, or is so.
+    fn friend(what: u32, host: u64) -> i32 = "vein_friend"
 }
 
 /// A place in the sidebar. `look` names its icon, and `out` says it can be ejected.

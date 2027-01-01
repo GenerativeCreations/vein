@@ -8,6 +8,10 @@ const SCENE: u32 = 0x4353
 const GLOB: u32 = 0x424F4C47
 const DATA: u32 = 0x41544144
 const DNA: u32 = 0x31414E44
+const IMAGE: u32 = 0x4D49
+const ACTION: u32 = 0x4341
+/// An image that is only a place for what Blender draws.
+const VIEWER: u64 = 5
 const SHOT: u32 = 0x54534554
 /// Steps in any one list. Damaged files can run in circles.
 const MOST_LINKS: u64 = 400000
@@ -220,6 +224,8 @@ const STILL: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
 pub struct Stage {
     pub things: Vec<Thing> = []
     pub paints: Vec<Coat> = []
+    /// What the file holds and is not read: "pictures", "movement".
+    pub lacks: Vec<str> = []
     /// Which paint a material became.
     seen: Map<u64, u32> = Map.new()
     /// How many corners its faces have.
@@ -259,6 +265,10 @@ fn stage_of(f: Blend) -> Stage {
     let scene = Lump {}
     for k in f.blocks { if k.code == GLOB { scene = f.follow(lump_of(k), "curscene") } }
     if scene.at == 0 { for k in f.blocks { if k.code == SCENE { scene = lump_of(k); break } } }
+    for k in f.blocks {
+        let what = if k.code == ACTION { "movement" } else if k.code == IMAGE && f.count(lump_of(k), "source") != VIEWER { "pictures" } else { "" }
+        if what != "" && !g.lacks.contains(what) { g.lacks.push(what) }
+    }
     for o in seen_objects(f, scene) { add_object(f, o, STILL, 0, mut g) }
     if g.size == 0 { for k in f.blocks { if k.code == OB { add_object(f, lump_of(k), STILL, 0, mut g) } } }
     // What hangs on what, for things that stand here themselves.

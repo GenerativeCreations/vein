@@ -3,19 +3,19 @@
  * pictures. The system has programs for some of these on one computer and not on the next, so here they look the same everywhere.
  */
 import { h, extOf, type Ask, type Bytes, type Find, type Frame, type Surface } from './kit'
-import { rtf } from './rtf'
 import { doc, ppt } from './legacy'
 import { eml, letter, msg } from './mail'
-import { odp, odt } from './open'
 import { vsdx } from './visio'
-import { toXlsx } from './oldtables'
+import { gone, toXlsx } from './oldtables'
 import { EXRLoader } from 'three/examples/jsm/loaders/EXRLoader.js'
 import { FloatType } from 'three'
-import init, { JxlImage } from 'jxl-oxide-wasm'
+import { openBook } from './book'
+import { openLetter } from './letter'
+import { jxlPng } from './later'
 import { decompress as unbrotli } from 'brotli/decompress'
 import { unzlibSync } from 'fflate'
 
-declare global { interface Window { VeinTables: (name: string, bytes: Bytes) => Bytes } }
+declare global { interface Window { VeinTables: (name: string, bytes: Bytes, keep?: boolean) => Bytes; VeinGone: (bytes: Bytes) => string[] } }
 
 /** What every one of them can do: be read, be searched, be shown larger. */
 function surface(frame: Frame, el: HTMLElement, what: string, zoom: (z: number) => void, more: { w?: number; h?: number; pages?: number; close?(): void } = {}): Surface {
@@ -75,11 +75,7 @@ function exr(b: Bytes): HTMLCanvasElement {
   for (let y = 0; y < hh; y++) for (let i = 0; i < w; i++) { const p = ((hh - 1 - y) * w + i) * n, q = (y * w + i) * 4; if (n >= 3) { o[q] = tone(data[p]); o[q + 1] = tone(data[p + 1]); o[q + 2] = tone(data[p + 2]); o[q + 3] = n > 3 ? 255 * Math.min(1, Math.max(0, data[p + 3])) : 255 } else { o[q] = o[q + 1] = o[q + 2] = tone(data[p]); o[q + 3] = 255 } }
   x.putImageData(img, 0, 0); return c
 }
-let ready: Promise<unknown> | null = null
-async function jxl(b: Bytes): Promise<string> {
-  ready ??= window.VeinData('jxldata').then((s) => init({ module_or_path: Uint8Array.from(atob(s), (c) => c.charCodeAt(0)) })); await ready
-  const i = new JxlImage(); try { i.forceSrgb = true; i.feedBytes(b); if (!i.tryInit() || !i.loaded && !i.numLoadedKeyframes) throw new Error('damaged'); const r = i.render(0), png = r.encodeToPng(); return url(png as Bytes, 'image/png') } catch (x) { console.warn('jxl', x); throw new Error('This picture is damaged.') } finally { i.free() }
-}
+async function jxl(b: Bytes): Promise<string> { return url((await jxlPng(b)).png, 'image/png') }
 
 /** A font as lines of writing in it, small to large, and the letters it has. */
 /** The tables of a font and where each begins. Fonts for the web come packed and are unpacked first; only the lines themselves stay as they are. */
@@ -112,12 +108,8 @@ async function font(frame: Frame, file: Bytes): Promise<Surface> {
 
 window.VeinPart.view = async (name, b, frame: Frame): Promise<Surface> => {
   const e = extOf(name), at = (...x: number[]) => x.every((y, i) => b[i] === y), count = (d: HTMLElement) => `${[...d.querySelectorAll('p,h1,h2,h3,h4,h5,h6')].reduce((n, e) => n + (e.textContent ?? '').split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length, 0)} words`, old = at(0xd0, 0xcf, 0x11, 0xe0), write = (d: HTMLElement) => paper(frame, d, count(d))
-  if (at(0x7b, 0x5c, 0x72, 0x74)) return write(rtf(b))
   switch (e) {
     case 'doc': case 'dot': { if (old) return write(doc(b)); const s = new TextDecoder().decode(b.subarray(0, 2000)); if (/<html|<body|mime-version/i.test(s)) return paper(frame, letter({ ...(/mime-version/i.test(s) ? eml(b) : { html: new TextDecoder().decode(b), text: '', files: [], from: '', to: '', cc: '', date: '' }), subject: name.replace(/^.*[\\/]/, '') }), 'Page'); throw new Error('This is not a Word file, or it is damaged.') }
-    case 'rtf': throw new Error('This is not a Rich Text file, or it is damaged.')
-    case 'odt': case 'ott': return write(odt(b))
-    case 'odp': case 'otp': return deck(frame, odp(b), 'slide')
     case 'ppt': case 'pps': case 'pot': return deck(frame, ppt(b), 'slide')
     case 'vsdx': case 'vstx': return deck(frame, vsdx(b), 'page')
     case 'eml': return paper(frame, letter(eml(b)), 'E-mail')
@@ -131,4 +123,5 @@ window.VeinPart.view = async (name, b, frame: Frame): Promise<Surface> => {
   }
   throw new Error('This kind of file cannot be shown in Vein yet.')
 }
-window.VeinTables = toXlsx
+window.VeinPart.letter = openLetter; window.VeinPart.book = openBook
+window.VeinTables = toXlsx; window.VeinGone = gone

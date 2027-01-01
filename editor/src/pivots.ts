@@ -524,7 +524,7 @@ export function pivotsOn(api: FUniver, inject: Injector, book: Book, file: Xlsx,
     ]
   }
   /** The copy of a sheet has copies of its pivot tables. */
-  function copied(was: string) { const to = sheetId(); if (to === was) return; for (const p of list().filter((q) => q.sheet === was && !q.fixed)) { const n = new Set([...all.values()].map((q) => q.name)); let i = 1; while (n.has('PivotTable' + i)) i++; const { from: _, ...rest } = p; const id = 'p' + Math.random().toString(36).slice(2, 10), q = { ...structuredClone(rest), id, name: 'PivotTable' + i, sheet: to }; try { used.set(q, dataUsed(p)); keep(id, q) } catch { /* its cells are copied all the same */ } } }
+  function copied(was: string, to: string) { if (to === was) return; for (const p of list().filter((q) => q.sheet === was && !q.fixed)) { const n = new Set([...all.values()].map((q) => q.name)); let i = 1; while (n.has('PivotTable' + i)) i++; const { from: _, ...rest } = p; const id = 'p' + Math.random().toString(36).slice(2, 10), q = { ...structuredClone(rest), id, name: 'PivotTable' + i, sheet: to }; try { used.set(q, dataUsed(p)); keep(id, q) } catch { /* its cells are copied all the same */ } } }
   return {
     panel, list: () => list().map(tell), agent, more, hit, copied, room,
     /** Something changed. A change of its own is known already. */

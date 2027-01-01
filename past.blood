@@ -331,6 +331,7 @@ pub fn record_edit(mut a: App, path: str, kept: str) needs { std.sys.Clock } {
 pub fn follow(mut a: App, from: str, to: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
     carry_tags(mut a.tags, from, to)
     move_desks(mut a, from, to)
+    move_packs(mut a, from, to)
     for id in pane_ids(a) {
         let .Some(k) = a.pane_ix(id) else { continue }
         let at = a.panes[k].path()

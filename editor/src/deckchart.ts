@@ -5,6 +5,7 @@ import type { Bytes } from './kit'
 import { att, kid, kids, deep, NS, place } from './ooxml'
 import { css, toneOf } from './dml'
 import { parse, type Deck, type Draft } from './deck'
+import { sizeIn } from './chartfile'
 
 export type Value = string | number | null
 /** The numbers as a sheet: names in the first row, categories in the first column. */
@@ -34,13 +35,13 @@ export class Workbook {
   constructor(public deck: Deck, slide: string, public part: string) {
     const d = deck.doc(part), t = deck.tones(slide), acc = [1, 2, 3, 4, 5, 6].map((i) => '#' + t.theme.colors['accent' + i])
     this.palette = [...acc, ...acc.map((c) => mix(c, -0.4)), ...acc.map((c) => mix(c, 0.4))]
-    const r = d.documentElement, def = deep(kid(r, 'txPr'), 'defRPr')[0]
+    const r = d.documentElement, def = deep(kid(r, 'txPr'), 'defRPr')[0], own = sizeIn(r)
     this.chart = read(r, () => null, (e) => { const c = e && toneOf(e, t); return c ? css(c) : null })
-    this.size = (+(att(def, 'sz') ?? 1000) / 100) * (4 / 3); this.ink = css(toneOf(kids(kid(def, 'solidFill'))[0], t), '') || '#' + (t.theme.colors[t.map.tx1 ?? 'dk1'] ?? '000000')
+    this.size = own * (4 / 3); this.ink = css(toneOf(kids(kid(def, 'solidFill'))[0], t), '') || '#' + (t.theme.colors[t.map.tx1 ?? 'dk1'] ?? '000000')
   }
   picture(w: number, h: number): string {
     // Everything in a chart goes with the size of its letters, so it is drawn at one size and scaled.
-    const k = this.size / 12, c = this.chart, first = c.series[0]?.name, o = option({ ...c, title: c.title === AUTO ? (first === undefined ? '' : lit(first).map((x) => x.t).join(' ')) : c.title }, lit, written, true, this.palette)
+    const k = this.size / 12, c = this.chart, first = c.series[0]?.name, o = option({ ...c, title: c.title === AUTO ? (first === undefined ? '' : lit(first).map((x) => x.t).join(' ')) : c.title }, lit, written, true, this.palette, Math.max(20, w / k - 16))
     const s = still(o, Math.max(20, w / k), Math.max(20, h / k)).replace(/#44474d/g, this.ink)
     return s.replace(/<svg width="[^"]*" height="[^"]*"/, `<svg width="${w}" height="${h}"`)
   }

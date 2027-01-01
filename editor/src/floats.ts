@@ -10,7 +10,7 @@ interface Spot { row: number; rowOffset: number; column: number; columnOffset: n
 export interface Line { t: string; size?: number; bold?: boolean; italic?: boolean; color?: string; align?: string }
 /** A part of a shape, with its place inside the whole from 0 to 1. */
 export interface Part { x: number; y: number; w: number; h: number; form: 'box' | 'round' | 'oval' | 'line' | 'picture' | 'note'; fill?: string; line?: string; width?: number; src?: string; lines?: Line[]; middle?: string; flip?: boolean }
-export interface Extra { /** One of Excel's old controls: a check box, a button. It is drawn, not changed. */ control?: string; chart?: Chart; /** How many row and column moves the places in `chart` already know of. */ at?: number; parts?: Part[] }
+export interface Extra { /** One of Excel's old controls: a check box, a button. It is drawn, not changed. */ control?: string; chart?: Chart; /** How many row and column moves the places in `chart` already know of. */ at?: number; parts?: Part[]; /** It is a copy of this one, and is saved with all that one has. */ like?: string }
 export interface Float {
   unitId: string; subUnitId: string; drawingId: string; drawingType: number; anchorType: string; componentKey?: string; allowTransform?: boolean; data?: Extra; source?: string; imageSourceType?: string; srcRect?: object
   transform: { left: number; top: number; width: number; height: number; angle?: number; flipX?: boolean; flipY?: boolean }
@@ -26,6 +26,8 @@ export interface Setting {
   place(f: string): string | null
   formula(place: string): string
   look(d: Data): Cell[]
+  /** A drawing as it stands in the file. */
+  origin(id: string): { e: Element; path: string; pack: Package; was: { spot: string; in: string } } | null
 }
 const sum = (n: number, size: (i: number) => number) => { let s = 0; for (let i = 0; i < n; i++) s += size(i); return s }
 
@@ -163,6 +165,13 @@ const inside = (f: Float) => JSON.stringify([f.data?.chart ?? null, f.data?.part
 export const markAll = (f: Floats[string] | undefined) => new Map((f?.order ?? []).filter((id) => f!.data[id] && f!.data[id].data?.control === undefined).map((id) => [id, { spot: mark(f!.data[id]), in: inside(f!.data[id]) }]))
 export type Marks = ReturnType<typeof markAll>
 
+/** A part of its own with the same content, and with its own copies of what only it uses. Answers its path. */
+function twin(to: Package, from: Package, p: string, deepness = 0): string {
+  const m = /^(.*?)(\d*)(\.[^.]+)$/.exec(p)!; let n = 1; while (to.has(m[1] + n + m[3]) || from.has(m[1] + n + m[3])) n++
+  const q = m[1] + n + m[3]; to.put(q, from.files[p]); const t = from.typeOf(p); if (t) to.declare({ part: q }, t)
+  const rels = from.rels(p); if (rels.size) to.setRels(q, new Map([...rels].map(([id, r]) => [id, r.outside || !from.has(r.target) || /^(image|media)$/.test(r.type) || deepness > 3 ? r : { ...r, target: twin(to, from, r.target, deepness + 1) }])))
+  return q
+}
 /** Writes the drawings of a sheet that changed. Answers the path of the drawing part when one had to be made. */
 export function writeFloats(path: string, was: Marks, now: Floats[string] | undefined, at: Setting, chartOf: (e: Extra) => Chart): string | null {
   const list = (now?.order ?? []).map((id) => now!.data[id]).filter((f) => f && f.data?.control === undefined), next = markAll(now)
@@ -187,20 +196,30 @@ export function writeFloats(path: string, was: Marks, now: Floats[string] | unde
   }
   const xfrm = (f: Float) => el('a:xfrm', { ...(f.transform.angle && { rot: Math.round((((f.transform.angle % 360) + 360) % 360) * 60000) }), ...(f.transform.flipX && { flipH: 1 }), ...(f.transform.flipY && { flipV: 1 }) }, el('a:off', { x: Math.round(f.transform.left * EMU), y: Math.round(f.transform.top * EMU) }), el('a:ext', { cx: Math.round(f.transform.width * EMU), cy: Math.round(f.transform.height * EMU) }))
   const saveChart = (p: string, c: Chart, first: boolean) => { const x = first ? new DOMParser().parseFromString(EMPTY, 'application/xml') : pack.xml(p)!; write(x, first ? null : read(x.documentElement, at.place, (e) => at.color(e)), c, at.formula, at.look); pack.put(p, x) }
+  const seat = (e: Element, f: Float): Element => {
+    const a = e.localName === 'AlternateContent' ? deep(e, 'twoCellAnchor')[0] ?? deep(e, 'oneCellAnchor')[0] ?? deep(e, 'absoluteAnchor')[0] : e, keep = kids(a).filter((k) => !/^(from|to|pos|ext)$/.test(k.localName)), n = anchor(f, keep)
+    if (f.anchorType === '1' && a.localName !== 'twoCellAnchor') n.setAttribute('editAs', 'twoCell')
+    a.replaceWith(n); if (a === e) e = n
+    const body = keep.find((k) => /^(pic|sp|cxnSp|grpSp)$/.test(k.localName)), xf = kid(kid(body, 'spPr') ?? kid(body, 'grpSpPr'), 'xfrm')
+    if (xf) { const x = xfrm(f); for (const c of kids(xf)) if (/^ch(Off|Ext)$/.test(c.localName)) x.append(c.cloneNode(true)); xf.replaceWith(x) }
+    return e
+  }
   const out: Element[] = []
   for (const f of list) {
     let e = index(f.drawingId)
     const had = was.get(f.drawingId), m = next.get(f.drawingId)!
     if (e && had) {
-      if (had.spot !== m.spot) {
-        const a = e.localName === 'AlternateContent' ? deep(e, 'twoCellAnchor')[0] ?? deep(e, 'oneCellAnchor')[0] ?? deep(e, 'absoluteAnchor')[0] : e, keep = kids(a).filter((k) => !/^(from|to|pos|ext)$/.test(k.localName)), n = anchor(f, keep)
-        if (f.anchorType === '1' && a.localName !== 'twoCellAnchor') n.setAttribute('editAs', 'twoCell')
-        a.replaceWith(n); if (a === e) e = n
-        const body = keep.find((k) => /^(pic|sp|cxnSp|grpSp)$/.test(k.localName)), xf = kid(kid(body, 'spPr') ?? kid(body, 'grpSpPr'), 'xfrm')
-        if (xf) { const x = xfrm(f); for (const c of kids(xf)) if (/^ch(Off|Ext)$/.test(c.localName)) x.append(c.cloneNode(true)); xf.replaceWith(x) }
-      }
+      if (had.spot !== m.spot) e = seat(e, f)
       if (had.in !== m.in && f.data?.parts?.length === 1) redo(e, f.data.parts[0], at)
       if (had.in !== m.in && f.data?.chart) { const c = deep(e, 'chart').find((q) => att(q, 'id')), p = pack.rels(path).get(att(c, 'id') ?? '')?.target; if (p) saveChart(p, chartOf(f.data), false) }
+      out.push(e); continue
+    }
+    const first = f.data?.like ? at.origin(f.data.like) : null
+    if (first) {
+      let e = d.importNode(first.e, true) as Element; const rels = first.pack.rels(first.path)
+      for (const x of [e, ...deep(e, '*')]) { if (x.localName === 'cNvPr') x.setAttribute('id', String(++ids)); for (const q of [...x.attributes]) if (q.namespaceURI === NS.r) { const r = rels.get(q.value); if (!r) continue; x.setAttributeNS(NS.r, q.name, pack.link(path, r.type, r.outside ? r.target : '/' + (r.type === 'chart' || r.type === 'chartEx' ? twin(pack, first.pack, r.target) : r.target), r.outside)) } }
+      if (first.was.spot !== m.spot) e = seat(e, f)
+      if (f.data?.chart) { const c = deep(e, 'chart').find((q) => att(q, 'id')), p = pack.rels(path).get(att(c, 'id') ?? '')?.target; if (p && pack.has(p)) saveChart(p, chartOf(f.data), false) } else if (first.was.in !== m.in && f.data?.parts?.length === 1) redo(e, f.data.parts[0], at)
       out.push(e); continue
     }
     const id = ++ids

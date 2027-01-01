@@ -97,7 +97,7 @@ export function over(api: FUniver, inject: Injector, book: Book, file: Xlsx, fra
     return id
   }
   function change(id: string, f: Partial<Float>) { const d = find(id); if (d) commands.syncExecuteCommand(SetSheetDrawingCommand.id, { unitId: unit, subUnitId: sheetId(), drawings: [{ ...d, ...f }] }); again() }
-  const setChart = (id: string, by: Partial<Chart>) => { const f = find(id); if (f?.data?.chart) change(id, { data: { chart: { ...chartOf(f), ...by }, at: file.moves.length } }) }
+  const setChart = (id: string, by: Partial<Chart>) => { const f = find(id); if (f?.data?.chart) change(id, { data: { ...f.data, chart: { ...chartOf(f), ...by }, at: file.moves.length } }) }
   const pickIt = (id: string | null) => { manager.focusDrawing(id ? [{ unitId: unit, subUnitId: sheetId(), drawingId: id }] : null); chosen = id; panel(); beside() }
   let chosen: string | null = null
   const s1 = manager.focus$.subscribe((l) => { const id = l.length === 1 && l[0].subUnitId === sheetId() ? l[0].drawingId : null; if (id !== chosen) { chosen = id; panel(); beside(); frame.touch() } })
@@ -193,7 +193,7 @@ export function over(api: FUniver, inject: Injector, book: Book, file: Xlsx, fra
       void C0
       fill = () => { if (!find(id)) { chosen = null; panel(); return } if (c()) inputs.forEach((q) => q()) }
     } else {
-      const p = () => find(id)?.data?.parts?.[0], set = (by: Partial<Part>) => change(id, { data: { parts: [{ ...p()!, ...by }] } }), l0 = () => p()?.lines?.[0] ?? { t: '' }
+      const p = () => find(id)?.data?.parts?.[0], set = (by: Partial<Part>) => change(id, { data: { ...find(id)?.data, parts: [{ ...p()!, ...by }] } }), l0 = () => p()?.lines?.[0] ?? { t: '' }
       const words = h('textarea', { rows: '4', 'aria-label': 'Text', onchange: () => set({ lines: words.value.split('\n').map((t, i) => ({ ...(p()!.lines?.[i] ?? l0()), t })) }) }) as HTMLTextAreaElement
       inputs.push(() => { if (document.activeElement !== words) words.value = (p()?.lines ?? []).map((l) => l.t).join('\n') })
       const each = (by: object) => set({ lines: (p()!.lines ?? [{ t: '' }]).map((l) => ({ ...l, ...by })) })
@@ -246,7 +246,7 @@ export function over(api: FUniver, inject: Injector, book: Book, file: Xlsx, fra
     if (!f) throw new Error('Nothing with that id is on this sheet.')
     if (at.x !== undefined || at.y !== undefined || at.w !== undefined || at.h !== undefined) change(id, placed(at.x ?? f.transform.left, at.y ?? f.transform.top, at.w ?? f.transform.width, at.h ?? f.transform.height))
     if (set.delete) { remove(id); return { deleted: id } }
-    if (f.data?.parts && set.text !== undefined) change(id, { data: { parts: f.data.parts.map((p, i) => (i ? p : { ...p, lines: String(set.text).split('\n').map((t, k) => ({ ...(p.lines?.[k] ?? p.lines?.[0] ?? {}), t })) })) } })
+    if (f.data?.parts && set.text !== undefined) change(id, { data: { ...f.data, parts: f.data.parts.map((p, i) => (i ? p : { ...p, lines: String(set.text).split('\n').map((t, k) => ({ ...(p.lines?.[k] ?? p.lines?.[0] ?? {}), t })) })) } })
     if (f.data?.chart) {
       if (set.kind) recast(id, set.kind as Kind)
       if (set.cells && !recell(id, String(set.cells))) throw new Error('cells has to be a range with numbers in it, such as A1:C9.')
@@ -274,7 +274,7 @@ export function over(api: FUniver, inject: Injector, book: Book, file: Xlsx, fra
   void cells
   return {
     /** The charts of a copied sheet show the copy's own cells. */
-    copied(from: string) { const to = sheetId(), l = all(to).filter((f) => f.data?.chart); if (from !== to && l.length) commands.syncExecuteCommand(SetSheetDrawingCommand.id, { unitId: unit, subUnitId: to, drawings: l.map((f) => ({ ...f, data: { chart: JSON.parse(JSON.stringify(chartOf(f)).replaceAll(JSON.stringify(from + '!').slice(0, -1), JSON.stringify(to + '!').slice(0, -1))), at: file.moves.length } })) }) },
+    copied(from: string, to: string) { const first = [...all(from)], l = all(to), same = (a: Float, b: Float) => JSON.stringify([a.transform, a.data ?? null, a.source?.length]) === JSON.stringify([b.transform, b.data ?? null, b.source?.length]), from1 = (f: Float) => { const i = first.findIndex((x) => same(x, f)); if (i < 0) return undefined; const [x] = first.splice(i, 1); return x.data?.like ?? x.drawingId }; if (from !== to && l.length) commands.syncExecuteCommand(SetSheetDrawingCommand.id, { unitId: unit, subUnitId: to, drawings: l.map((f) => ({ ...f, data: { ...f.data, like: from1(f), ...(f.data?.chart && { chart: JSON.parse(JSON.stringify(chartOf(f)).replaceAll(JSON.stringify(from + '!').slice(0, -1), JSON.stringify(to + '!').slice(0, -1))), at: file.moves.length }) } })) }) },
     again, more, agent, insertChart, insertPicture, here, list: () => all().map(tell), chosen: () => (chosen ? find(chosen) : undefined), remove: () => { if (chosen) remove(chosen) }, open: () => panel(true),
     close() { clearTimeout(due); s1.unsubscribe(); kept.dispose() },
   }

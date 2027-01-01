@@ -12,6 +12,7 @@ Vein's own code is under the [MIT License](../LICENSE). Each download carries th
 | [TinyASR](https://github.com/dkaraush/tinyasr) by dkaraush, the library Vein hears with | Apache 2.0 | [Apache.txt](Apache.txt) |
 | [FFmpeg](https://ffmpeg.org) 6.1.1, inside the library that plays what the system cannot. Built from its unchanged source by `play/build.sh`, without any part under the GPL | LGPL 2.1 or later | [LGPL-2.1.txt](LGPL-2.1.txt) |
 | The editor: CodeMirror, ProseMirror, Univer, pdf.js, pdf-lib, ag-psd and what they need | MIT, Apache 2.0, BSD, ISC, Zlib | [Editor-third-party.md](Editor-third-party.md) |
+| The reaper and the slime, the drawings in `friend_art.blood` | MIT, like the rest of Vein | [LICENSE](../LICENSE) |
 | MinGW-w64 runtime, Windows only | Permissive, several | [MinGW-w64.txt](MinGW-w64.txt) |
 | libgcc, Windows only | GPL 3 with the GCC Runtime Library Exception, which lets programs of any license include it | [gcc.gnu.org](https://www.gnu.org/licenses/gcc-exception-3.1.html) |
 

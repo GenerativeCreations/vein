@@ -28,6 +28,10 @@ export interface Scan {
   loses?: string
   /** The largest side a page may have. */
   most?: number
+  /** The file itself cannot be written. What changes goes into a new one of this kind beside it. */
+  to?: string
+  /** The JPEG the picture came out of, with what the camera noted. */
+  from?: Bytes
   /** Said at the foot of the window. */
   note?(i: number): string
 }

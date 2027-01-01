@@ -14,10 +14,11 @@
 #endif
 
 enum { WINDOW = 32768, BUFFER = WINDOW * 2 + 65536, HASHES = 32768, BLOCK = 60000, TOKENS = 30000, LOOKS = 24 };
-typedef struct { char *name; uint32_t crc, mode, stamp; uint64_t at, plain, packed; int wide, stored; } Entry;
+typedef struct { char *name; uint32_t crc, mode, stamp; uint64_t at, plain, packed; int wide, stored; uint8_t *raw; } Entry; // raw: the record it had in another archive
 struct VeinZip {
     FILE *f; int bad; uint64_t at;
     Entry *all; size_t n, room;
+    uint8_t *words; size_t many; // the note at the end
     // the file being packed
     uint8_t buf[BUFFER]; size_t from, end;           // [from, end) waits to be packed
     int32_t head[HASHES], prev[WINDOW]; int64_t base; // place in the file of buf[0]
@@ -198,8 +199,12 @@ static void header(VeinZip *z, Entry *e) {
     put(z, h, (size_t)(p - h)); put(z, e->name, k);
     if (e->wide) { p = le(h, 1, 2); p = le(p, 16, 2); p = le(p, e->plain, 8); p = le(p, e->packed, 8); put(z, h, 20); }
 }
-int vein_zip_begin(VeinZip *z, const char *name, uint32_t mode, int64_t when, uint64_t size) {
+static int more(VeinZip *z) {
     if (z->n == z->room) { size_t r = z->room ? z->room * 2 : 64; Entry *a = realloc(z->all, r * sizeof *a); if (!a) { z->bad = 1; return 0; } z->all = a; z->room = r; }
+    return 1;
+}
+int vein_zip_begin(VeinZip *z, const char *name, uint32_t mode, int64_t when, uint64_t size) {
+    if (!more(z)) return 0;
     size_t k = strlen(name);
     if (k > 65000) return 0;
     Entry *e = &z->all[z->n]; memset(e, 0, sizeof *e);
@@ -249,10 +254,52 @@ int vein_zip_end(VeinZip *z) {
     z->at = end;
     return !z->bad;
 }
+static uint64_t from_le(const uint8_t *p, int n) { uint64_t v = 0; while (n--) v = v << 8 | p[n]; return v; }
+// The file as it stands in another archive. What lies before its data comes with it, so the two agree.
+int vein_zip_as_is(VeinZip *z, const uint8_t *record, FILE *from, uint64_t at, uint64_t size) {
+    size_t n = 46 + (size_t)(from_le(record + 28, 2) + from_le(record + 30, 2) + from_le(record + 32, 2));
+    if (!more(z)) return 0;
+    Entry *e = &z->all[z->n]; memset(e, 0, sizeof *e);
+    if (!(e->raw = malloc(n))) { z->bad = 1; return 0; }
+    memcpy(e->raw, record, n); z->n++; e->at = z->at;
+    if (seek_to(from, (int64_t)at, SEEK_SET)) { z->bad = 1; return 0; }
+    while (size) {
+        size_t k = size > sizeof z->buf ? sizeof z->buf : (size_t)size;
+        if (fread(z->buf, 1, k, from) != k) { z->bad = 1; return 0; }
+        put(z, z->buf, k); size -= k;
+    }
+    return !z->bad;
+}
+// What lies in front of the first file, as the program of an archive that opens itself does.
+int vein_zip_front(VeinZip *z, const uint8_t *p, size_t n) { put(z, p, n); return !z->bad; }
+void vein_zip_words(VeinZip *z, const uint8_t *p, size_t n) { if (n && n < 65536 && (z->words = malloc(n))) { memcpy(z->words, p, n); z->many = n; } }
+// Writes a record again with the place where its file lies now.
+static void again(VeinZip *z, Entry *e) {
+    uint8_t *r = e->raw; size_t n = (size_t)from_le(r + 28, 2), x = (size_t)from_le(r + 30, 2), c = (size_t)from_le(r + 32, 2);
+    uint8_t *extra = r + 46 + n, more8[12]; int wide = from_le(r + 42, 4) == 0xffffffff, add = 0;
+    if (wide) {
+        size_t skip = (from_le(r + 24, 4) == 0xffffffff ? 8u : 0u) + (from_le(r + 20, 4) == 0xffffffff ? 8u : 0u); int found = 0;
+        for (size_t i = 0; i + 4 <= x; i += 4 + (size_t)from_le(extra + i + 2, 2))
+            if (from_le(extra + i, 2) == 1 && from_le(extra + i + 2, 2) >= skip + 8 && i + 4 + skip + 8 <= x) { le(extra + i + 4 + skip, e->at, 8); found = 1; break; }
+        if (!found) { z->bad = 1; return; }
+    } else if (e->at > 0xfffffffeu) {
+        // A second such block would not be read, so a file that has one for its sizes gets it made longer.
+        for (size_t i = 0; i + 4 <= x; i += 4 + (size_t)from_le(extra + i + 2, 2)) if (from_le(extra + i, 2) == 1) {
+            size_t k = (size_t)from_le(extra + i + 2, 2), end = i + 4 + k;
+            if (end > x) break;
+            le(r + 42, 0xffffffff, 4); le(r + 30, x + 8, 2); le(extra + i + 2, k + 8, 2);
+            put(z, r, 46 + n + end); le(more8, e->at, 8); put(z, more8, 8); put(z, extra + end, x - end + c); return;
+        }
+        le(r + 42, 0xffffffff, 4); le(r + 30, x + 12, 2); le(le(le(more8, 1, 2), 8, 2), e->at, 8); add = 12;
+    } else le(r + 42, e->at, 4);
+    put(z, r, 46 + n + x); put(z, more8, (size_t)add); put(z, extra + x, c);
+}
 int vein_zip_close(VeinZip *z) {
     uint64_t start = z->at; uint8_t h[128], *p;
     for (size_t i = 0; i < z->n; i++) {
-        Entry *e = &z->all[i]; size_t k = strlen(e->name);
+        Entry *e = &z->all[i];
+        if (e->raw) { again(z, e); continue; }
+        size_t k = strlen(e->name);
         int big = e->wide || e->at > 0xfffffffeu;
         p = le(h, 0x02014b50, 4); p = le(p, 3 << 8 | 45, 2); p = le(p, big ? 45 : 20, 2); p = le(p, 0x800, 2); p = le(p, e->stored ? 0 : 8, 2); p = le(p, e->stamp, 4); p = le(p, e->crc, 4);
         p = le(p, big ? 0xffffffff : e->packed, 4); p = le(p, big ? 0xffffffff : e->plain, 4); p = le(p, k, 2); p = le(p, big ? 28 : 0, 2); p = le(p, 0, 2); p = le(p, 0, 2); p = le(p, 0, 2);
@@ -267,10 +314,10 @@ int vein_zip_close(VeinZip *z) {
         p = le(p, 0x07064b50, 4); p = le(p, 0, 4); p = le(p, at, 8); p = le(p, 1, 4);
         put(z, h, (size_t)(p - h));
     }
-    p = le(h, 0x06054b50, 4); p = le(p, 0, 4); p = le(p, big ? 0xffff : z->n, 2); p = le(p, big ? 0xffff : z->n, 2); p = le(p, big ? 0xffffffff : size, 4); p = le(p, big ? 0xffffffff : start, 4); p = le(p, 0, 2);
-    put(z, h, (size_t)(p - h));
+    p = le(h, 0x06054b50, 4); p = le(p, 0, 4); p = le(p, big ? 0xffff : z->n, 2); p = le(p, big ? 0xffff : z->n, 2); p = le(p, big ? 0xffffffff : size, 4); p = le(p, big ? 0xffffffff : start, 4); p = le(p, z->many, 2);
+    put(z, h, (size_t)(p - h)); put(z, z->words, z->many);
     int ok = !z->bad && fflush(z->f) == 0;
-    for (size_t i = 0; i < z->n; i++) free(z->all[i].name);
-    free(z->all); free(z);
+    for (size_t i = 0; i < z->n; i++) { free(z->all[i].name); free(z->all[i].raw); }
+    free(z->words); free(z->all); free(z);
     return ok;
 }

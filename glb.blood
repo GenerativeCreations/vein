@@ -93,7 +93,10 @@ pub fn stage_glb(s: Stage) -> Vec<u8> {
         }
         listed(mut nodes, "{\"name\":${quoted(t.name)},\"matrix\":[$m]$more}")
     }
-    let text = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Vein\"},\"scene\":0,\"scenes\":[{\"nodes\":[$tops]}],\"nodes\":[$nodes]"
+    let lacks = ""
+    for l in s.lacks { listed(mut lacks, quoted(l)) }
+    // The editor tells this and takes it out again.
+    let text = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Vein\"${if lacks != "" { ",\"extras\":{\"veinLacks\":[$lacks]}" } else { "" }}},\"scene\":0,\"scenes\":[{\"nodes\":[$tops]}],\"nodes\":[$nodes]"
     if meshes != "" { text.push(",\"meshes\":[$meshes],\"accessors\":[$lists],\"bufferViews\":[$views],\"buffers\":[{\"byteLength\":${bin.len()}}]") }
     if paints != "" { text.push(",\"materials\":[$paints]") }
     if lamps != "" { text.push(",\"extensionsUsed\":[\"KHR_lights_punctual\"],\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[$lamps]}}") }

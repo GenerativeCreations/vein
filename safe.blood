@@ -41,7 +41,7 @@ pub fn sniff(b: [u8]) -> Seen {
     if reads(b, 0, "RIFF") && reads(b, 8, "AVI ") { return Seen { kind: .Video, what: "an AVI film", ends: "avi divx" } }
     if reads(b, 0, "8BPS") { return Seen { kind: .Image, what: "a Photoshop picture", ends: "psd psb" } }
     if reads(b, 0, "%PDF") { return Seen { kind: .Document, what: "a PDF", ends: "pdf ai" } }
-    if reads(b, 0, "PK") && b[2] < 9 && b[3] < 9 { return Seen { kind: .Archive, what: "a zip archive", ends: "zip docx xlsx pptx docm xlsm pptm dotx xltx potx odt ods odp odg epub jar apk ipa cbz vsdx xps kmz 3mf usdz whl nupkg crx xpi pages numbers key sketch fig aar war appx msix msixbundle appxbundle" } }
+    if reads(b, 0, "PK") && b[2] < 9 && b[3] < 9 { return Seen { kind: .Archive, what: "a zip archive", ends: "zip docx xlsx pptx docm xlsm pptm dotx xltx potx ppsx odt ods odp odg ott ots otp vstx epub jar apk ipa cbz vsdx xps kmz 3mf usdz whl nupkg crx xpi pages numbers key sketch fig aar war appx msix msixbundle appxbundle" } }
     if reads(b, 0, "Rar!") { return Seen { kind: .Archive, what: "a RAR archive", ends: "rar cbr" } }
     if marks(b, 0x37, 0x7A, 0xBC, 0xAF) { return Seen { kind: .Archive, what: "a 7-Zip archive", ends: "7z cb7" } }
     if b[0] == 0x1F && b[1] == 0x8B { return Seen { kind: .Archive, what: "a gzip archive", ends: "gz tgz svgz" } }

@@ -19,3 +19,42 @@ test "archives are told by name, and by bytes when the name is wrong" {
     assert kind_of("tool.jar", false) is .App
     assert sniff([0x50u8, 0x4B, 3, 4, 20, 0]).kind is .Archive
 }
+
+test "a saved archive gets its new mark, and one that cannot be written is saved as another" {
+    provide { std.sys.Host, Arrivals } {
+    let t = std.test.TempDir.with_prefix("vein")?
+    defer std.test.TempDir.close_quiet(move t)
+    let zip = join(t.path(), "b.zip")
+    let _ = (try std.sys.Fs.write_atomic(zip, std.bytes.of_str("PK").view_of())).ok()
+    let a = App {}
+    let _ = a.packs.insert("/own/7/a.rar", join(t.path(), "a.rar"))
+    let _ = a.opened.insert("5|1|a.rar", "/own/7/a.rar")
+    pack_told(mut a, 2, ["/own/7/a.rar", zip.clone(), "kind", ""])
+    assert a.said("/own/7/a.rar/x.txt") == join(zip, "x.txt")
+    assert a.opened.len() == 1 && (a.opened.get(stamp_of(zip)) ?? "") == "/own/7/a.rar"
+    assert a.note.contains("your changes are in b.zip") && a.repacked.is_empty()
+    pack_told(mut a, 1, ["/own/7/a.rar", zip.clone(), "", "/kept/1.kept"])
+    pack_told(mut a, 1, ["/own/7/a.rar", zip.clone(), "", ""])
+    assert (a.repacked.get(zip) ?? "") == "/kept/1.kept"
+    assert !a.pack_fixed("/own/7/a.rar/x.txt")
+    pack_told(mut a, 5, ["/own/7/a.rar", zip.clone(), "why", ""])
+    assert a.pack_fixed("/own/7/a.rar/x.txt") && !a.pack_fixed(zip)
+    }
+}
+
+test "an archive that moves takes its folder along" {
+    let a = App {}
+    let _ = a.packs.insert("/own/7/a.zip", "/home/me/old/a.zip")
+    move_packs(mut a, "/home/me/old", "/home/me/new")
+    assert (a.packs.get("/own/7/a.zip") ?? "") == "/home/me/new/a.zip"
+    assert a.jobs.len() == 1
+}
+
+test "Vein waits for open archives before it closes" {
+    let a = App {}
+    assert !close_up(mut a) && !a.closing()
+    let _ = a.packs.insert("/own/7/a.zip", "/home/me/a.zip")
+    assert close_up(mut a) && a.closing()
+    a.pack_end = 2
+    assert !a.closing()
+}

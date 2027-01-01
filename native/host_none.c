@@ -166,6 +166,7 @@ uint64_t vein_info(const uint8_t *p, size_t n, uint8_t *out, size_t cap) {
 int32_t vein_clip_open(const uint8_t *p, size_t n, const uint8_t *t, size_t m) { (void)p; (void)n; (void)t; (void)m; return 0; }
 int32_t vein_programs(uint8_t *out, size_t cap, uint64_t *len) { (void)out; (void)cap; *len = 0; return 0; }
 int32_t vein_quick(uint32_t what, uint64_t host) { (void)what; (void)host; return 0; }
+int32_t vein_friend(uint32_t what, uint64_t host) { (void)what; (void)host; return 0; }
 uint64_t vein_openers(const uint8_t *p, size_t n, uint8_t *out, size_t cap) { (void)p; (void)n; (void)out; (void)cap; return 0; }
 int32_t vein_open_in(const uint8_t *p, size_t n, const uint8_t *app, size_t m) { (void)p; (void)n; (void)app; (void)m; return 0; }
 void vein_opener_ask(const uint8_t *p, size_t n) { (void)p; (void)n; }

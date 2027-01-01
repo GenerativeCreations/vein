@@ -47,12 +47,13 @@ pub const ACTS: Vec<Act> = [
     .ExtendUp, .ExtendDown, .Pin, .CopyPath, .Reveal, .Properties, .External, .OpenWith, .OpenOther
     .Suggest, .Fetch, .StopFetch, .FetchWeb, .StopFetchWeb, .Strip, .Blur, .Uncover, .Web, .AsPage
     .PlayPause, .PopOut, .ZoomIn, .ZoomOut, .ZoomFit
-    .UseFile, .SkipFile, .Helper, .FoldersHere, .Bytes, .RenewNow, .RenewSwitch
+    .UseFile, .SkipFile, .Helper, .FoldersHere, .Bytes, .RenewNow, .RenewSwitch, .RenewLook
     .Edit, .Save, .Revert
     .Undo, .Redo, .StopCopy, .Duplicate, .Forget, .Compress, .AirDrop, .Recents, .Shared, .Bin
     .Talk, .TalkHere, .Heard, .SearchWeb, .FetchEar, .StopFetchEar, .QuickBar, .QuickKey, .Colors, .SortMenu, .Room, .RoomHere, .RoomDisk
     .Wing, .WingFlip, .Even, .Full, .Fill4, .Fill8, .Fill16, .Fill32, .Fill64, .PaneLeft, .PaneRight, .PaneUp, .PaneDown
     .TabsAll, .TabsCopy, .TabsPaths, .TabsEvery, .TabsLinks, .TabsGroup, .TabsName, .TabsUngroup, .TabsJoin, .TabsApart, .TabsShut, .TabsOthers
+    .Friends
 ]
 
 /// `SplitRight` as an agent writes it: `split_right`.
@@ -85,6 +86,8 @@ pub fn tool_for(m: Msg) -> str {
         .Tint(_) => "arrange"
         .Many(_) => "rename"
         .Room(_) => "space"
+        // Who keeps the person company is theirs to say.
+        .Friend(_) => ""
     }
 }
 
@@ -939,7 +942,7 @@ pub fn look_text(a: App, k: u64, from: u64, count: u64) -> str {
     for i in 0..p.hist.items.len() { if i + 20 >= p.hist.items.len() { if past != "" { past.push(",") }; past.push("{\"n\":$i,\"path\":${quoted(p.hist.items[i])}}") } }
     out.push(",\"history\":[$past],\"history_at\":${p.hist.at}")
     let dialog = match a.ask {
-        .None => if a.find.open { "search" } else { "" }, .Rename => "rename", .NewFolder => "new_folder", .NewFile => "new_file", .Path => "path", .Filter => "filter", .Delete => "delete", .Suggest => "suggest", .Start => "start", .Travel => "history", .Info => "info", .Heard => "heard", .Ear => "speech_model", .Group => "group", .Erase => "erase", .Quick => "quick_search_shortcut", .Colors => "colors", .Many => "rename_many", .Room => "space"
+        .None => if a.find.open { "search" } else { "" }, .Rename => "rename", .NewFolder => "new_folder", .NewFile => "new_file", .Path => "path", .Filter => "filter", .Delete => "delete", .Suggest => "suggest", .Start => "start", .Travel => "history", .Info => "info", .Heard => "heard", .Ear => "speech_model", .Group => "group", .Erase => "erase", .Quick => "quick_search_shortcut", .Colors => "colors", .Many => "rename_many", .Room => "space", .Friend => "friends"
     }
     if dialog != "" { out.push(",\"dialog\":\"$dialog\",\"dialog_text\":${quoted(if a.ask is .Start { "${leaf_of(a.start.path)}: ${commas(a.start.why)}" } else { a.draft.clone() })}") }
     if a.ask is .Info {

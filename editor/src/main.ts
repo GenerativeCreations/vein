@@ -8,8 +8,10 @@ import { h, type Ask, icon, extOf, mac, toBase64, fromBase64, type Bytes, type F
 import { openText, isText } from './text'
 import { openPage } from './page'
 
+import type { Hub } from './hub'
+
 type Open = (name: string, bytes: Bytes, frame: Frame) => Promise<Surface>
-declare global { interface Window { VeinPart: Record<string, Open>; VeinWorker: () => string; VeinData: (id: string) => Promise<string> } }
+declare global { interface Window { VeinPart: Record<string, Open>; VeinHub: Hub; VeinNumber: (pattern: string, v: number) => string; VeinWorker: () => string; VeinData: (id: string) => Promise<string> } }
 
 // ---- parts that are unpacked when first needed
 
@@ -31,31 +33,91 @@ window.VeinPart = {}
 window.VeinWorker = () => worker
 window.VeinData = unpack
 
-const PAGES = 'docx docm dotx md markdown mdx', SHEETS = 'xlsx xlsm xltx csv tsv', DECKS = 'pptx pptm potx ppsx', PICTURES = 'png jpg jpeg jpe jfif webp gif bmp avif ico cur psd psb tif tiff tga qoi ppm pgm pbm pnm pam'
+const PAGES = 'docx docm dotx md markdown mdx odt ott rtf', SHEETS = 'xlsx xlsm xltx ods ots csv tsv', DECKS = 'pptx pptm potx ppsx odp otp', PICTURES = 'png jpg jpeg jpe jfif webp gif bmp avif ico cur psd psb tif tiff tga qoi ppm pgm pbm pnm pam hdr exr dds jxl heic heif cr2 nef x3f'
 /** Shown, and not changed. `TABLES` go through the grid, as an .xlsx made from them in memory. */
-const VIEWS = 'doc dot rtf odt ott odp otp ppt pps pot vsdx vstx eml msg ttf otf woff woff2 exr jxl', TABLES = 'xls xlt ods ots', LOOKS = 'svg avif ico cur'
+const VIEWS = 'doc dot ppt pps pot vsdx vstx eml msg ttf otf woff woff2', TABLES = 'xls xlt', LIVE = 'eml msg epub', LOOKS = 'svg avif ico cur exr jxl'
 const has = (list: string, e: string) => ` ${list} `.includes(` ${e} `)
 const MODELS = 'glb gltf vrm obj stl ply fbx blend'
-export const canEdit = (name: string) => { const e = extOf(name); return has(`${PAGES} ${SHEETS} ${DECKS} ${PICTURES} ${MODELS} pdf`, e) }
+export const canEdit = (name: string) => { const e = extOf(name); return has(`${PAGES} ${SHEETS} ${TABLES} ${DECKS} ${PICTURES} ${MODELS} ${LIVE} pdf`, e) }
+
+/** Whether what is on the page was chosen for someone who only looks. Then it is no good to edit in, and `look` opens the file again. Ask `viewing()` and never `looking` wherever a surface is chosen. */
+let viewed = false
+const viewing = () => (looking ? (viewed = true) : false)
+/** The kind that takes the changes of a file which is itself never written. */
+const NEXT: Record<string, string> = { doc: 'docx', dot: 'docx', xls: 'xlsx', xlt: 'xlsx', ppt: 'pptx', pps: 'pptx', pot: 'pptx', msg: 'eml', cr2: 'jpg', nef: 'jpg', x3f: 'jpg', heic: 'jpg', heif: 'jpg' }
 
 async function surfaceFor(name: string, bytes: Bytes): Promise<Surface> {
+  viewed = false
   const e = extOf(name)
   // What a file is counts, not what it is called.
   const is = (...b: number[]) => b.every((x, i) => bytes[i] === x)
   const pdf = is(0x25, 0x50, 0x44, 0x46), picture = is(0x89, 0x50, 0x4e, 0x47) || is(0xff, 0xd8, 0xff) || is(0x38, 0x42, 0x50, 0x53) || is(0x47, 0x49, 0x46, 0x38)
   const old = is(0xd0, 0xcf, 0x11, 0xe0), zip = is(0x50, 0x4b), view = async () => { await part('view'); return window.VeinPart.view(name, bytes, frame) }
-  if ((looking && has(LOOKS, e) && !picture) || (has(VIEWS, e) && !picture && !pdf && !(zip && has('doc dot ppt pps pot', e)))) return view()
-  if (has(TABLES, e) && (old || e[0] === 'o' || !zip)) { await part('view'); const b = window.VeinTables(name, bytes); await part('sheet'); return window.VeinPart.sheet(name + '.xlsx', b, frame) }
+  // Old programs also called Rich Text .doc.
+  if (has('rtf doc dot', e) && !old && !zip) {
+    if (new TextDecoder('latin1').decode(bytes.subarray(0, 200)).includes('{\\rt')) { await part('hub'); const o = window.VeinHub.rtf(bytes); return copies(await lent(name, bytes, { file: o.docx, ext: 'docx', back: o.back }), 'odt', async (b, lost) => window.VeinHub.toOdt(b, lost), 'docx') }
+    if (e === 'rtf') throw new Error('This is not a Rich Text file, or it is damaged.')
+  }
+  if (has(LIVE, e) && (e === 'epub' || !viewing())) { await part('view'); return window.VeinPart[e === 'epub' ? 'book' : 'letter'](name, bytes, frame) }
+  if ((has(LOOKS, e) && !picture && viewing()) || (has(VIEWS, e) && !picture && !pdf && !(zip && has('doc dot ppt pps pot', e)))) return view()
+  if (has('ods ots', e) && !old) { await part('hub'); const o = window.VeinHub.ods(bytes); return lent(name, bytes, { file: o.xlsx, ext: 'xlsx', back: (b, lost) => o.back(b, window.VeinNumber, lost) }) }
+  if (has(TABLES, e) && (old || !zip)) { await part('view'); const only = viewing(), b = window.VeinTables(name, bytes, !only), gone = only ? [] : window.VeinGone(bytes); await part('sheet'); const s = await window.VeinPart.sheet(name + '.xlsx', b, frame); return only ? s : beside(s, bytes, b, 'xlsx', gone) }
   if (is(0x67, 0x6c, 0x54, 0x46) || has(MODELS, e)) { await part('scene'); return window.VeinPart.scene(name, bytes, frame) }
   if (pdf || picture || (has(PICTURES + ' pdf', e) && bytes.length)) {
     if (pdf && !worker) worker = URL.createObjectURL(new Blob([await unpack('worker')], { type: 'text/javascript' }))
     await part('board'); return window.VeinPart.board(name, bytes, frame)
   }
-  if (has(SHEETS, e) || has(TABLES, e)) { await part('sheet'); return window.VeinPart.sheet(name, bytes, frame) }
-  if (has(DECKS, e) || has('ppt pps pot', e)) { await part('deck'); return window.VeinPart.deck(name, bytes, frame) }
-  if (has(PAGES, e) || has('doc dot', e)) return openPage(name, bytes, frame)
+  if (has(SHEETS, e) || has(TABLES, e)) {
+    await part('sheet'); const s = await window.VeinPart.sheet(name, bytes, frame); if (has('csv tsv', e)) return s
+    return copies(s, 'ods', (b, lost) => window.VeinHub.toOds(b, window.VeinNumber, lost), 'plain')
+  }
+  if (has('odp otp', e) && !old) { await part('hub'); const o = window.VeinHub.odp(bytes); return lent(name, bytes, { file: o.pptx, ext: 'pptx', back: o.back }) }
+  if (has(DECKS, e) || has('ppt pps pot', e)) { await part('deck'); return copies(await window.VeinPart.deck(name, bytes, frame), 'odp', (b, lost) => window.VeinHub.toOdp(b, lost)) }
+  if (has('odt ott', e)) { await part('hub'); const o = window.VeinHub.odt(bytes); return lent(name, bytes, { file: o.docx, ext: 'docx', back: o.back }) }
+  if (has('md markdown mdx', e)) return openPage(name, bytes, frame)
+  if (has(PAGES, e) || has('doc dot', e)) {
+    return copies(copies(await openPage(name, bytes, frame), 'odt', (b, lost) => window.VeinHub.toOdt(b, lost)), 'rtf', (b, lost) => window.VeinHub.toRtf(b, lost))
+  }
   if (isText(bytes)) return openText(name, bytes, frame)
   throw new Error('This kind of file cannot be edited in Vein yet.')
+}
+
+/** Files of other programs are edited as the Office file they would be, and what was changed goes back into their own file. */
+/** A file of an old program, which the editor knows only as one of its successor. A change makes that one beside it, and the old one stays as it is. */
+function beside(s: Surface, bytes: Bytes, file: Bytes, to: string, gone: string[]): Surface {
+  const save = s.save, first = s.revision(), from = extOf(name)
+  let told = !gone.length
+  return Object.assign(s, {
+    saves: () => (extOf(name) === from && s.revision() !== first ? to : undefined),
+    async save(as?: string) {
+      if (as && as !== to) return save.call(s, as)
+      const b = await save.call(s)
+      if (!as && b === file && extOf(name) === from) return bytes
+      if (as && !told) { told = true; frame.say(`The new file has no ${gone.join(', ').replace(/, ([^,]*)$/, ' and $1')}. They stay in the old one, which is as it was.`) }
+      return b
+    },
+  })
+}
+async function lent(name: string, bytes: Bytes, hub: { file: Bytes; ext: string; back(b: Uint8Array, lost: Set<string>): Bytes | Promise<Bytes> }): Promise<Surface> {
+  let s: Surface; if (hub.ext === 'xlsx') { await part('sheet'); s = await window.VeinPart.sheet(name + '.xlsx', hub.file, frame) } else if (hub.ext === 'pptx') { await part('deck'); s = await window.VeinPart.deck(name + '.pptx', hub.file, frame) } else s = await openPage(name + '.docx', hub.file, frame)
+  const save = s.save, told = new Set<string>()
+  return Object.assign(s, {
+    formats: [hub.ext, ...(s.formats ?? [])],
+    async save(as?: string) {
+      if (as && as !== hub.ext) return save.call(s, as)
+      const b = await save.call(s)
+      if (as) return window.VeinHub.clean(b); if (b === hub.file) return bytes
+      // What the format has no word for is said once, while the other kind of file can still be chosen.
+      const lost = new Set<string>(), o = await hub.back(b, lost), news = [...lost].filter((x) => !told.has(x)); for (const x of news) told.add(x)
+      if (news.length) frame.say(`Saved without its ${news.join(' and ')}: this kind of file has no way to keep them. Saving a copy as ${{ xlsx: 'Excel', pptx: 'PowerPoint' }[hub.ext] ?? 'Word'} keeps them.`); return o
+    },
+  })
+}
+
+/** The other way round: a file of Office also saves a copy as OpenDocument or Rich Text. */
+function copies(s: Surface, ext: string, make: (b: Bytes, lost: Set<string>) => Bytes | Promise<Bytes>, by?: string): Surface {
+  const save = s.save
+  return Object.assign(s, { formats: [ext, ...(s.formats ?? [])], async save(as?: string) { if (as !== ext) return save.call(s, as); const b = await save.call(s, by); await part('hub'); const lost = new Set<string>(), o = await make(b, lost); if (lost.size) frame.say(ext === 'rtf' ? `The copy is without its ${[...lost].join(' and ')}: Rich Text has no way to keep them.` : `The copy is without its ${[...lost].join(' and ')}. OpenDocument keeps those in another way, which Vein cannot write yet.`); return o } })
 }
 
 // ---- the frame
@@ -346,7 +408,7 @@ function clear() {
 }
 async function open(file: string, bytes: Bytes, back = false) {
   let fresh = false
-  clear()
+  clear(); signal()
   const mine = opening
   drawUntil = Infinity
   if (looking) held = bytes
@@ -354,10 +416,15 @@ async function open(file: string, bytes: Bytes, back = false) {
   kept = null; keptAt = performance.now()
   try {
     // A file with nothing in it is a new one.
-    const first = bytes.length ? null : await blank(extOf(file)); if (first) { bytes = first; back = true; fresh = true }
+    const first = bytes.length ? null : await blank(extOf(file)) ?? (has('odt ott ods ots odp otp rtf', extOf(file)) ? await (await part('hub'), has('odp otp', extOf(file)) ? window.VeinHub.toOdp((await blank('pptx'))!, undefined, extOf(file) === 'otp') : window.VeinHub.blank(extOf(file))) : null); if (first) { bytes = first; back = true; fresh = true }
     const s = await surfaceFor(file, bytes)
     // Another file came while this one was still being read.
     if (mine !== opening) { s.close(); return }
+    // Looking turned into editing while it was read.
+    if (viewed && !looking) { s.close(); void open(file, bytes, back); return }
+    // A draft of an old kind is already of the new one. It still goes beside the old file and never into it.
+    const old = extOf(file), next = back && !fresh ? (NEXT[old] === 'jpg' && bytes[0] === 0x89 ? 'png' : NEXT[old]) : undefined
+    if (next && !s.saves?.()) { const more = s.saves; s.saves = () => (extOf(name) === old ? next : more?.()) }
     stage.replaceChildren(s.el)
     now = s; aside = null; saved = back ? 'none' : s.revision()
     if (back && !fresh) frame.say('Your unsaved changes from before Vein stopped are back. Save to keep them.')
@@ -413,7 +480,7 @@ function look(on: boolean) {
   findBar.hidden = true; findBar.replaceChildren()
   if (on || !now) return
   // Some kinds are drawn one way to look at and another way to edit.
-  if ((now.revision() !== saved || has(LOOKS, extOf(name))) && held) { void open(name, held); return }
+  if ((now.revision() !== saved || viewed) && held) { void open(name, held); return }
   held = null; now.look?.(); now.focus(); draw()
 }
 // The keyboard stays with Vein's list until a hand uses the page. The grid takes it by itself when it has started.
@@ -527,7 +594,7 @@ vin.addEventListener('vein', () => {
   if (m.name && m.saved === undefined) name = m.name
   if (m.take !== undefined) vout.textContent = outgoing ? outgoing.b64.slice(m.take, m.take + m.most) : ''
   if (m.to) vout.textContent = outgoing?.to ?? ''
-  if (m.saved !== undefined) { if (outgoing?.to === DRAFT) { if (m.saved) kept = outgoing.rev } else if (m.saved) { if (outgoing?.whole) saved = outgoing.rev; if (outgoing?.own) { if (m.name) name = m.name; frame.say(`Saved as ${name}. The file it came from is as it was.`) } else if (outgoing?.to) frame.say(`Saved ${outgoing.to}.`) } else frame.say('Not saved. ' + (m.why ?? '')); outgoing = null; draw(); signal(); if (again) { const a = again; again = null; void save(a.as, a.leave) } }
+  if (m.saved !== undefined) { if (outgoing?.to === DRAFT) { if (m.saved) kept = outgoing.rev } else if (m.saved) { if (outgoing?.whole) saved = outgoing.rev; if (outgoing?.own || (m.name && m.name !== name)) { if (m.name) name = m.name; frame.say(`Saved as ${name}. The file it came from is as it was.`) } else if (outgoing?.to) frame.say(`Saved ${outgoing.to}.`) } else frame.say('Not saved. ' + (m.why ?? '')); outgoing = null; draw(); signal(); if (again) { const a = again; again = null; void save(a.as, a.leave) } }
   if (m.save) void save(undefined, !!m.leave)
   if (m.order) { answer = ''; ordering = m.who || m.order.who || 'Agent'; void order(m.order).then((r) => { answer = JSON.stringify(r) }, (e) => { answer = JSON.stringify({ error: e instanceof Error ? e.message : String(e) }) }).finally(() => { ordering = null; frame.touch(); signal() }) }
   if (m.answer) vout.textContent = answer

@@ -19,6 +19,8 @@ test "only a signed, newer release for this system is taken" {
     let .Some(f) = offered(b.view_of(), "$sig\n", key, "mac-arm64", "0.9.3") else { assert false; return }
     assert f.version == "0.10.0" && f.url == "Vein-0.10.0.zip"
     assert is_whole(file.view_of(), f)
+    assert no_offer(b.view_of(), sig, key, "0.10.0") == "Vein 0.10.0 is up to date." && no_offer(b.view_of(), sig, key, "1.0.0") == "Vein 1.0.0 is up to date."
+    assert no_offer(b.view_of(), sig, key, "0.9.3").contains("not for this computer") && no_offer(b.view_of(), "", key, "1.0.0").contains("not signed")
     let other = std.bytes.of_str("the new versiom")
     assert !is_whole(other.view_of(), f)
     assert offered(b.view_of(), sig, key, "mac-arm64", "0.10.0") is .None

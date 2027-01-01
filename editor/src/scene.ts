@@ -21,6 +21,9 @@ type Three = 'position' | 'turn' | 'scale'
 async function openIt(name: string, bytes: Bytes, frame: Frame): Promise<Surface> {
   const got = await openScene(name, bytes, (n) => frame.beside(n)), first = got.doc.g, back = got.back, doc: Doc = got.doc
   const glb = extOf(name) === 'gltf' || !doc.raw || back ? writeGlb({ ...doc, g: takeIn(first, got.files) }, first, false) : doc.raw
+  // What a .blend holds and Vein does not read. Vein says so in the scene it makes of it.
+  const lacks = ((first.asset.extras as { veinLacks?: string[] })?.veinLacks ?? []).filter((x) => typeof x === 'string'); if (lacks.length) { const a = { ...first.asset }; delete a.extras; first.asset = a }
+  const lacking = lacks.length ? `The ${lacks.join(' and ')} in this Blender file ${lacks.join() === 'movement' ? 'is' : 'are'} not shown here, and will not be in the .glb.` : ''
   const stage = h('div', { class: 'scene', tabindex: '0' }), view = new View(stage, frame.light)
   try { await view.load(first, glb, got.files); view.follow(first) } catch (e) { view.close(); throw e }
 
@@ -35,7 +38,7 @@ async function openIt(name: string, bytes: Bytes, frame: Frame): Promise<Surface
   }
   /** A slider that came back to where it began says nothing, so what it tried out ends here. */
   function settle() { if (live) { g = live; live = null; show() } }
-  function step(from: typeof past, to: typeof past) { settle(); const s = from.pop(); if (!s) return; to.push({ g, rev }); g = s.g; rev = s.rev; const t = there(); picks = picks.filter((i) => t.has(i)); show() }
+  function step(from: typeof past, to: typeof past) { settle(); const s = from.pop(); if (!s) return; to.push({ g, rev }); const ids = picks.map((i) => idOf(nodes()[i])); g = s.g; rev = s.rev; const t = there(); picks = ids.map(indexOf).filter((i) => t.has(i)); build(); show() }
   const nodes = () => g.nodes ?? [], obj = (i: number) => view.objs.get(idOf(nodes()[i]))!, indexOf = (id: number) => nodes().findIndex((n) => idOf(n) === id)
   const ups = () => { const m = new Map<number, number>(); walk(g, (i, up) => m.set(i, up)); return m }
   /** Without those that lie inside another one that is picked. */
@@ -177,7 +180,8 @@ async function openIt(name: string, bytes: Bytes, frame: Frame): Promise<Surface
   const prims = (i = picks[0]) => (i === undefined || nodes()[i]?.mesh === undefined ? [] : g.meshes![nodes()[i].mesh!].primitives)
   const matOf = (i = picks[0]) => prims(i)[Math.min(part, prims(i).length - 1)]?.material, mat = (): GMaterial => { const m = matOf(); return m === undefined ? {} : g.materials![m] }
   const shared = () => { const m = matOf(); let n = 0; if (m !== undefined) walk(g, (i) => { if (prims(i).some((q) => q.material === m)) n++ }); return n }
-  function paint(change: (m: GMaterial) => GMaterial, done = true, from = g) { let to = from, m = matOf(); if (!prims().length) return; if (m === undefined) { const k = nodes()[picks[0]].mesh!; [to, m] = add(to, 'materials', { name: called(picks[0]) }); const at = Math.min(part, prims().length - 1); to = put(to, 'meshes', k, { ...to.meshes![k], primitives: to.meshes![k].primitives.map((q, i) => (i === at ? { ...q, material: m } : q)) }) } edit(put(to, 'materials', m, change(to.materials![m])), done) }
+  function paint(change: (m: GMaterial) => GMaterial, done = true, from = g) { let to = from, m = matOf(); if (!prims().length) return; if (m === undefined) { const k = nodes()[picks[0]].mesh!; [to, m] = add(to, 'materials', { name: called(picks[0]) }); const at = Math.min(part, prims().length - 1); to = put(to, 'meshes', k, { ...to.meshes![k], primitives: to.meshes![k].primitives.map((q, i) => (i === at ? { ...q, material: m } : q)) }) } const n = shared(), id = idOf(g.materials?.[m] ?? {}); edit(put(to, 'materials', m, change(to.materials![m])), done); if (done && n > 1 && !told.has(id)) { told.add(id); frame.say(`${n} things share this material, so all of them changed.`) } }
+  const told = new Set<number>()
   const pbr = (m: GMaterial, p: object): GMaterial => ({ ...m, pbrMetallicRoughness: { ...m.pbrMetallicRoughness, ...p } }), base = () => mat().pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1, 1]
   /** This one alone gets a material, and a list of shapes that names it, of its own. */
   function own() { const i = picks[0], m = matOf(); if (i === undefined || m === undefined) return; const k = nodes()[i].mesh!, at = Math.min(part, prims().length - 1); let to: Gltf, c: number, s: number; [to, c] = add(g, 'materials', { ...fresh(g.materials![m]), name: free2(g.materials![m].name || called(i)) }); [to, s] = add(to, 'meshes', { ...to.meshes![k], primitives: to.meshes![k].primitives.map((q, j) => (j === at ? { ...q, material: c } : q)) }); edit(put(to, 'nodes', i, { ...to.nodes![i], mesh: s })); build() }
@@ -228,7 +232,7 @@ async function openIt(name: string, bytes: Bytes, frame: Frame): Promise<Surface
     pn.clear(); const i = picks[0], out: (HTMLElement | null)[] = []; part = 0
     if (i === undefined) {
       out.push(pn.head('Surroundings'), pn.row('Sky', pn.color('Sky color', () => '#' + (view.scene.background as THREE.Color).getHexString(), (v) => air({ sky: v }))), pn.slide('Light from all around', 0, 200, () => Math.round(view.scene.environmentIntensity * 100), (v, d) => air({ around: v / 100 }, d)),
-        h('p', { class: 'small' }, 'Other programs may not show the sky and this light. Lamps and the sun they do.'), h('p', { class: 'small' }, `Click a thing to pick it, double-click to go deeper. Drag to look around, ${mac ? 'hold shift' : 'hold Shift'} to slide, scroll to come closer. Hold the right button and use W A S D to walk.`))
+        lacking ? h('p', { class: 'small' }, lacking) : null, h('p', { class: 'small' }, 'Other programs may not show the sky and this light. Lamps and the sun they do.'), h('p', { class: 'small' }, `Click a thing to pick it, double-click to go deeper. Drag to look around, ${mac ? 'hold shift' : 'hold Shift'} to slide, scroll to come closer. Hold the right button and use W A S D to walk.`))
     } else if (picks.length > 1) out.push(pn.head(`${picks.length} things`), pn.button('Group them', group), pn.button('Duplicate', () => copy()), pn.button('Stand on the floor', ground), pn.button('Delete', remove))
     else {
       out.push(pn.text('Name', () => called(i), (v) => edit(put(g, 'nodes', i, { ...nodes()[i], name: v }))))
@@ -245,6 +249,7 @@ async function openIt(name: string, bytes: Bytes, frame: Frame): Promise<Surface
   function stuff(): (HTMLElement | null)[] {
     const q = prims(), n = shared(), glow = () => mat().extensions?.KHR_materials_emissive_strength?.emissiveStrength ?? 1, bright = () => Math.max(...(mat().emissiveFactor ?? [0]))
     return [pn.head('Material'),
+      n > 1 ? h('p', { class: 'small' }, `${n} things share this material, so all of them change.`) : null, n > 1 ? pn.button('Change only this one', own) : null,
       q.length > 1 ? pn.row('Part', pn.pick('Part', q.map((p, k): [string, string] => [String(k), (p.material !== undefined && g.materials![p.material].name) || `Part ${k + 1}`]), () => String(part), (v) => { const k = +v; build(); part = k; fill() })) : null,
       pn.row('Color', pn.color('Color', () => hex(base()), (v) => paint((m) => pbr(m, { baseColorFactor: [...rgb(v), base()[3]] })))),
       pn.two(pn.button(mat().pbrMetallicRoughness?.baseColorTexture ? 'Other picture' : 'Put a picture on it', () => void cover()), mat().pbrMetallicRoughness?.baseColorTexture ? pn.button('Take it off', () => { paint((m) => { const { baseColorTexture: _, ...p } = m.pbrMetallicRoughness!; return { ...m, pbrMetallicRoughness: p } }); build() }) : null),
@@ -252,8 +257,7 @@ async function openIt(name: string, bytes: Bytes, frame: Frame): Promise<Surface
       pn.slide('Roughness', 0, 100, () => Math.round((mat().pbrMetallicRoughness?.roughnessFactor ?? 1) * 100), (v, d) => paint((m) => pbr(m, { roughnessFactor: v / 100 }), d)),
       pn.slide('See-through', 0, 100, () => (mat().alphaMode === 'BLEND' ? Math.round((1 - base()[3]) * 100) : 0), (v, d) => paint((m) => { const o = pbr(m, { baseColorFactor: [...base().slice(0, 3), 1 - v / 100] }); if (v) o.alphaMode = 'BLEND'; else if (o.alphaMode === 'BLEND') delete o.alphaMode; return o }, d)),
       pn.row('Glow color', pn.color('Glow color', () => hex(mat().emissiveFactor, 0), (v) => paint((m) => ({ ...m, emissiveFactor: rgb(v) })))),
-      pn.slide('Glow', 0, 100, () => (bright() ? Math.round(glow() * 10) : 0), (v, d) => paint((m) => ({ ...m, emissiveFactor: bright() ? m.emissiveFactor : [1, 1, 1], extensions: { ...m.extensions, KHR_materials_emissive_strength: { emissiveStrength: v / 10 } } }), d, v ? uses(g, 'KHR_materials_emissive_strength') : g)),
-      n > 1 ? h('p', { class: 'small' }, `${n} things share this material, so all of them change.`) : null, n > 1 ? pn.button('Change only this one', own) : null]
+      pn.slide('Glow', 0, 100, () => (bright() ? Math.round(glow() * 10) : 0), (v, d) => paint((m) => ({ ...m, emissiveFactor: bright() ? m.emissiveFactor : [1, 1, 1], extensions: { ...m.extensions, KHR_materials_emissive_strength: { emissiveStrength: v / 10 } } }), d, v ? uses(g, 'KHR_materials_emissive_strength') : g))]
   }
 
   side.addEventListener('pointerup', () => setTimeout(settle, 50))
@@ -291,7 +295,7 @@ async function openIt(name: string, bytes: Bytes, frame: Frame): Promise<Surface
     },
     more(): More[] {
       const on = (name: string, run: () => void, keys?: string, group = 'Scene'): More => ({ name, group, keys, run }), from = (name: string, x: number, y: number, z: number) => on(`Look from ${name}`, () => view.look(undefined, new THREE.Vector3(x, y, z)), undefined, 'View'), cmd = mac ? '⌘' : 'Ctrl+'
-      return [...(picks.length ? [on('Duplicate', () => copy(), cmd + 'D'), on('Group', group, cmd + 'G'), on('Ungroup', ungroup, mac ? '⇧⌘G' : 'Ctrl+Shift+G'), on('Hide or show', () => hide(), 'H'), on('Stand on the floor', ground), on('Move to the middle of the scene', centre)] : []), on('Select everything', () => pick([...there()].filter((i) => whole(i) === i)), cmd + 'A'),
+      return [...(picks.length ? [on('Duplicate', () => copy(), cmd + 'D'), ...(shared() > 1 ? [on('Change only this one', own)] : []), on('Group', group, cmd + 'G'), on('Ungroup', ungroup, mac ? '⇧⌘G' : 'Ctrl+Shift+G'), on('Hide or show', () => hide(), 'H'), on('Stand on the floor', ground), on('Move to the middle of the scene', centre)] : []), on('Select everything', () => pick([...there()].filter((i) => whole(i) === i)), cmd + 'A'),
         from('the front', 0, 0, 1), from('the back', 0, 0, -1), from('the left', -1, 0, 0), from('the right', 1, 0, 0), from('above', 0, 1, 0.0001), from('a corner', 1, 0.7, 1), on('Show or hide the grid', () => view.showGrid(), undefined, 'View'),
         ...view.clips.map((c, i) => on(`Play the movement ${c.name || i + 1}`, () => { pick([]); view.play(g, i) }, undefined, 'View')), ...(view.playing ? [on('Stop the movement', () => view.stop(g), undefined, 'View')] : [])]
     },
@@ -303,7 +307,7 @@ async function openIt(name: string, bytes: Bytes, frame: Frame): Promise<Surface
     async agent(q: Ask) {
       const find = () => { if (q.id !== undefined) return there().has(+q.id) ? +q.id : -1; if (!q.text) return picks[0] ?? -1; return [...there()].filter((i) => called(i).toLowerCase() === q.text!.toLowerCase())[q.nth ?? 0] ?? -1 }
       const say = (i: number, up: number) => { const n = nodes()[i], l = lightAt(g, n), b = view.box(obj(i)), m = prims(i).map((p) => (p.material === undefined ? undefined : g.materials![p.material])), r = (v: number[]) => v.map((x) => +x.toPrecision(5)); const o = obj(i); return { id: i, name: called(i), ...(up >= 0 && { in: up }), position: r(o.position.toArray()), turn: r(turn(o.quaternion.toArray())), scale: r(o.scale.toArray()), ...(!b.isEmpty() && { box: [r(b.min.toArray()), r(b.max.toArray())] }), ...(m.length && { materials: m.map((x) => x && { name: x.name, color: hex(x.pbrMetallicRoughness?.baseColorFactor), metal: x.pbrMetallicRoughness?.metallicFactor ?? 1, rough: x.pbrMetallicRoughness?.roughnessFactor ?? 1, picture: !!x.pbrMetallicRoughness?.baseColorTexture }) }), ...(l !== undefined && { light: { ...lightsOf(g)[l], color: hex(lightsOf(g)[l].color) } }), ...(isHidden(n) && { hidden: true }) } }
-      if (q.do === 'read') { const l: unknown[] = []; walk(g, (i, up) => { if (l.length < 400) l.push(say(i, up)) }); return { things: l, of: there().size, triangles: Math.round(view.triangles), picked: picks, movements: view.clips.map((c) => c.name), up: 'y', saves_as: fits() ? extOf(frame.name) : 'glb' } }
+      if (q.do === 'read') { const l: unknown[] = []; walk(g, (i, up) => { if (l.length < 400) l.push(say(i, up)) }); return { things: l, of: there().size, triangles: Math.round(view.triangles), picked: picks, movements: view.clips.map((c) => c.name), ...(lacking && { left_out: lacking }), up: 'y', saves_as: fits() ? extOf(frame.name) : 'glb' } }
       if (q.do === 'pick') { const i = find(); if (i < 0) throw new Error('There is no such thing in the scene.'); pick([i]); return say(i, ups().get(i)!) }
       const s = (q.set ?? {}) as Record<string, any>, three = (v: unknown, what: string) => { const l = (typeof v === 'number' && what === 'scale' ? [v, v, v] : v) as number[]; if (!Array.isArray(l) || l.length !== 3 || l.some((x) => typeof x !== 'number' || !Number.isFinite(x)) || (what === 'scale' && l.includes(0))) throw new Error(`${what} takes three numbers.`); return l }
       const KEYS = 'add name position turn scale hidden color metal rough delete in brightness'.split(' '), odd = Object.keys(s).filter((k) => !KEYS.includes(k)); if (odd.length || !Object.keys(s).length) throw new Error(`set takes: ${KEYS.join(', ')}. ${odd.length ? 'Not ' + odd.join(', ') + '.' : ''}`)
@@ -318,12 +322,14 @@ async function openIt(name: string, bytes: Bytes, frame: Frame): Promise<Surface
       if (s.color !== undefined) { if (lightIx() !== undefined) shine({ color: rgb(s.color) }); else paint((m) => pbr(m, { baseColorFactor: [...rgb(s.color), base()[3]] })) }
       if (s.metal !== undefined) paint((m) => pbr(m, { metallicFactor: Math.min(1, Math.max(0, +s.metal || 0)) })); if (s.rough !== undefined) paint((m) => pbr(m, { roughnessFactor: Math.min(1, Math.max(0, +s.rough || 0)) }))
       if (s.brightness !== undefined && lightIx() !== undefined) shine({ intensity: Math.max(0, +s.brightness || 0) })
-      build(); return say(i, ups().get(i)!)
+      build(); const many = s.color !== undefined || s.metal !== undefined || s.rough !== undefined ? shared() : 1
+      return { ...say(i, ups().get(i)!), ...(many > 1 && { note: `${many} things share this material, so all of them changed. Pick one and run "Change only this one" first to change it alone.` }) }
     },
     focus() { stage.focus({ preventScroll: true }) }, look() { hold() }, close() { land(); view.close() },
   }
   for (const i of rootsOf(g).slice(0, 40)) if (rootsOf(g).length < 6) opened.add(idOf(nodes()[i]))
   list(); build(); queueMicrotask(() => view.look(undefined, new THREE.Vector3(1, 0.65, 1.25)))
+  if (lacking && !frame.looking) setTimeout(() => frame.say(lacking), 300)
   if (got.missing.length && !frame.looking) setTimeout(() => frame.say(`Not found beside this file: ${lack(got.missing)}. What it is for shows plain.`), 300)
   return surface
 }

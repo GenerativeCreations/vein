@@ -11,6 +11,9 @@ for e in ('eml', 'msg', 'vsdx', 'ttf', 'otf', 'woff', 'woff2', 'odp', 'rtf'): m.
 for e in ('svg', 'avif', 'jxl', 'exr', 'ico'): m.picture(e, e)
 for e, f in (('doc', 'report.docx'), ('odt', 'report.docx'), ('xls', 'book.xlsx'), ('ods', 'book.xlsx'), ('ppt', 'deck.pptx')):
     subprocess.run(['soffice', f'-env:UserInstallation=file://{m.t}/lo', '--headless', '--convert-to', e, '--outdir', to + 'shown', to + f], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# The same as OpenDocument, to be edited.
+for e, f in (('ods', 'book.xlsx'), ('ods', 'charts.xlsx'), ('odt', 'review.docx')):
+    subprocess.run(['soffice', f'-env:UserInstallation=file://{m.t}/lo', '--headless', '--convert-to', e, '--outdir', to, to + f], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 # The least an OpenDocument table may hold, and how one program leaves parts out that another always writes.
 with zipfile.ZipFile(to + 'shown/least.ods', 'w') as z: z.writestr('content.xml', '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet>' + ''.join(f'<table:table><table:table-row><table:table-cell office:value-type="string"><text:p>{w}</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="12"><text:p>12</text:p></table:table-cell></table:table-row></table:table>' for w in ('Pond', 'Oak')) + '</office:spreadsheet></office:body></office:document-content>')
 for e in ('odt', 'odp', 'ods'):

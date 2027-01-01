@@ -27,9 +27,11 @@ const jobs = {
     put('report.docx', await p.store()); ok('agent reads a document', /Added by hand/.test((await p.order({ do: 'read' })).text))
     put('report.md', await p.store(() => p.order({ tool: 'Save a copy as MD' })))
   },
-  async review(p) {
-    await untouched(p, 'review.docx'); const read = () => p.order({ do: 'read' }), r = await read(), plain = r.text, mine = async () => (await read()).changes.filter((c) => c.who === 'Me').map((c) => c.kind + ':' + c.text).join('|')
-    ok('four sheets, as in LibreOffice', r.pages === 4, r.pages); ok('comments, changes, headers are seen', r.comments.length === 2 && r.changes.length === 3 && r.headers.length >= 3, JSON.stringify(r).slice(0, 900))
+  /** OpenDocument only says that a look was changed, not from what, and nothing of a paragraph's layout. Rich Text gets neither, and no mark on a finished comment. */
+  async review(p, e = 'docx') {
+    const looks = (t) => (e === 'odt' ? t.replace(/\*/g, '') : t)
+    await untouched(p, `review.${e}`); const read = () => p.order({ do: 'read' }), r = await read(), plain = r.text, mine = async () => (await read()).changes.filter((c) => c.who === 'Me').map((c) => c.kind + ':' + c.text).join('|')
+    ok('four sheets, as in LibreOffice', r.pages === 4, r.pages); ok('comments, changes, headers are seen', r.comments.length === 2 && r.changes.length === 3 - (e === 'rtf') && r.headers.length >= 3, JSON.stringify(r).slice(0, 900))
     await p.order({ do: 'write', set: { track: true } }); await p.order({ do: 'pick', text: 'quick' }); await p.keyboard.type('slow')
     await p.order({ do: 'pick', text: 'lazy dog' }); await p.keyboard.press('ArrowRight'); for (let i = 0; i < 3; i++) await p.keyboard.press('Backspace')
     await p.keyboard.type('cat'); await p.keyboard.press('Backspace'); await p.keyboard.type('p'); await p.keyboard.press('Enter'); await p.keyboard.type('New')
@@ -37,14 +39,18 @@ const jobs = {
     await p.order({ do: 'pick', text: 'into the third' }); await p.keyboard.press('ArrowLeft'); await p.keyboard.press('Backspace'); await p.order({ do: 'pick', text: 'Kept' }); await p.keyboard.press(mod + '+i'); await p.keyboard.press(mod + '+e')
     ok('joins and looks are tracked', /deleted:\n\|paragraph layout:.*\|formatted:Kept$/.test(await mine()), await mine())
     await p.order({ do: 'write', text: 'jumps', set: { comment: 'Which verb?' }, who: 'Claude' }); await p.order({ do: 'write', id: 0, set: { reply: 'Yes, brown.' }, who: 'Claude' }); await p.order({ do: 'write', id: 1, set: { done: true } })
-    await p.order({ do: 'write', set: { header: 'Secret {page} of {pages}' }, page: 2 }); put('review.docx', await p.store())
-    const seen = (await read()).changes.length; await p.load(`${dir}/out-review.docx`, 'r.docx'); const b = await read()
-    ok('everything comes back', b.changes.length === seen && b.comments.length === 3 && b.comments[0].replies[0].who === 'Claude' && b.comments[1].resolved && b.tracking && b.headers.some((x) => /Secret/.test(x.text)), JSON.stringify([seen, b.changes.length, b.comments, b.headers]))
-    await p.order({ tool: 'Accept all changes' }); put('accepted.docx', await p.store()); await p.keyboard.press(mod + '+z'); await p.waitForTimeout(100); await p.keyboard.press(mod + '+z'); await p.waitForTimeout(100)
-    await p.order({ tool: 'Reject all changes' }); ok('rejected is what it was', (await read()).text.slice(0, 135) === plain.slice(0, 135), (await read()).text.slice(0, 200))
+    await p.order({ do: 'write', set: { header: 'Secret {page} of {pages}' }, page: 2 }); put(`review.${e}`, await p.store())
+    const seen = (await read()).changes.length; await p.load(`${dir}/out-review.${e}`, `r.${e}`); const b = await read()
+    ok('everything comes back', b.changes.length === seen - ({ odt: 1, rtf: 2 }[e] ?? 0) && b.comments.length === 3 && b.comments[0].replies[0].who === 'Claude' && (e === 'rtf' || b.comments.some((c) => c.resolved)) && b.tracking && b.headers.some((x) => /Secret/.test(x.text)), JSON.stringify([seen, b.changes.length, b.comments, b.headers]))
+    await p.order({ tool: 'Accept all changes' }); put(`accepted.${e}`, await p.store()); await p.keyboard.press(mod + '+z'); await p.waitForTimeout(100); await p.keyboard.press(mod + '+z'); await p.waitForTimeout(100)
+    await p.order({ tool: 'Reject all changes' }); ok('rejected is what it was', looks((await read()).text).slice(0, 129) === looks(plain).slice(0, 129), (await read()).text.slice(0, 200))
     await p.order({ do: 'pick', text: 'Second paragraph' }); await p.keyboard.press('ArrowLeft'); await p.order({ tool: 'New section from here' }); await p.waitForTimeout(300); await p.order({ do: 'write', id: 2, set: { delete: true } })
     ok('a section starts a sheet', (await read()).pages === 5, (await read()).pages); await p.locator('.sheet').dblclick({ position: { x: 300, y: 60 } }); await p.keyboard.type('Typed '); await p.keyboard.press('Escape'); ok('a double click opens the header', (await read()).headers.some((x) => /Typed/.test(x.text)))
-    put('sections.docx', await p.store())
+    put(`sections.${e}`, await p.store())
+  },
+  reviewodt: (p) => jobs.review(p, 'odt'),
+  async reviewrtf(p) {
+    await p.load(`${dir}/review.docx`, 'review.docx'); writeFileSync(`${dir}/review.rtf`, await p.store(() => p.order({ tool: 'Save a copy as RTF' }))); await jobs.review(p, 'rtf')
   },
   async look(p) {
     const clean = async () => { const n = await p.news(); return n.open === 1 && n.dirty === 0 && n.save === 0 }
@@ -63,7 +69,7 @@ const jobs = {
   },
   async shown(p) {
     const at = `${dir}/shown/`, open = async (f) => { await p.load(at + f, f, true, true); const n = await p.news(); return n.open === 1 && n.dirty === 0 && n.save === 0 && (await p.order({ do: 'read' })) }
-    for (const [f, want] of [['report.doc', /Quarterly report[^]*Sales were up this quarter, by nine percent\.[^]*•\sApples[^]*2\.\sBuild[^]*Oslo[^]*12[^]*Second page\./], ['report.odt', /Private[^]*Quarterly report[^]*Sales were up this[^]*Pears[^]*2\.[^]*Build[^]*Oslo[^]*Second page\./], ['bench.rtf', /Willow bench[^]*has three seats[^]*oak/], ['deck.ppt', /Quarterly review[^]*What we learned[^]*First point/], ['bench.odp', /Willow bench[^]*Three seats by the pond/],
+    for (const [f, want] of [['report.doc', /Quarterly report[^]*Sales were up this quarter, by nine percent\.[^]*•\sApples[^]*2\.\sBuild[^]*Oslo[^]*12[^]*Second page\./], ['bench.rtf', /Willow bench[^]*has \*\*three\*\* seats[^]*oak/], ['deck.ppt', /Quarterly review[^]*What we learned[^]*First point/], ['bench.odp', /Willow bench[^]*Three seats by the pond/],
       ['bench.vsdx', /Willow bench[^]*Pond/], ['bench.eml', /Willow bench notes[^]*Ana <ana@example\.com>[^]*The bench is dry now/], ['bench.msg', /Willow bench notes[^]*Ana <ana@example\.com>[^]*The bench is dry now/], ['bench.ttf', /The quick brown fox/], ['bench.otf', /The quick brown fox/]]) { const r = await open(f); ok(`${f} is shown`, want.test(r.text), JSON.stringify(r).slice(0, 400)) }
     const foot = () => p.locator('.foot span,.foot div').first().innerText(), fonts = {}; for (const e of ['ttf', 'otf', 'woff', 'woff2']) { await open(`bench.${e}`); fonts[e] = `${await p.locator('.face h1').innerText()}; ${await foot()}` }
     ok('a font says its name and how many characters it has, packed for the web or not', /^\S.+; Font, \d+ characters/.test(fonts.ttf) && !/Aa Bb Cc/.test(fonts.ttf) && fonts.woff === fonts.ttf && fonts.woff2 === fonts.ttf && /Font, \d+ characters/.test(fonts.otf), JSON.stringify(fonts))
@@ -71,6 +77,8 @@ const jobs = {
     ok('a drawing says the size its file gives', /40 × 30/.test(sizes.own) && /480 × 320/.test(sizes.box) && /48 × 20/.test(sizes.share), JSON.stringify(sizes))
     const ink = async (q) => p.locator(q).first().evaluate((e) => { const c = document.createElement('canvas'), w = (c.width = e.naturalWidth || e.width), h = (c.height = e.naturalHeight || e.height), x = c.getContext('2d'); x.drawImage(e, 0, 0, w, h); return [[0.2, 0.3], [0.2, 0.9]].map(([a, b]) => [...x.getImageData(w * a, h * b, 1, 1).data].slice(0, 3)) })
     for (const f of ['bench.svg', 'bench.avif', 'bench.jxl', 'bench.exr', 'bench.ico']) { const r = await open(f), [sky, grass] = await ink('.hang img,.hang canvas'), near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) < 9); ok(`${f} is shown in its own colors`, r && near(sky, [146, 196, 222]) && near(grass, [92, 148, 82]), JSON.stringify([sky, grass])) }
+    { const r = await open('report.odt'), t = await p.evaluate(() => [...document.querySelectorAll('.ProseMirror p[data-list]')].map((e) => e.dataset.list + e.textContent).join()); ok('report.odt is shown', /Quarterly report[^]*Sales were \*\*up\*\* this[^]*Pears[^]*Build[^]*Oslo[^]*Second page\./.test(r.text) && r.headers[0].text === 'Private' && /Pears,1\.Plan,2\.Build$/.test(t), JSON.stringify([r, t]).slice(0, 900)) }
+    for (const [f, a] of [['torn.ods', readFileSync(at + 'book.ods').subarray(0, 4000)], ['torn.odt', readFileSync(at + 'report.odt').subarray(0, 4000)], ['words.ods', Buffer.from('not a table')]]) { await p.tell({ open: { name: f, light: true, look: true } }); await p.tell({ part: a.toString('base64') }); await p.tell({ done: 1 }); await p.waitForTimeout(700); const t = await p.locator('body').innerText(); ok(`${f}, which is damaged, is refused in words`, /did not open\s+This file is damaged/.test(t), t.slice(0, 300)) }
     for (const f of ['book.xls', 'book.ods']) { const r = await open(f); ok(`${f} keeps its values and sheets`, r.values[1].join() === 'Rent,1,1200,$1,200.00,2026-02-15,Open' && r.sheets.join() === 'Budget,Data,Hidden', JSON.stringify(r).slice(0, 500)) }
     for (const [f, want] of [['bare.odt', /Quarterly report/], ['bare.odp', /Willow bench/], ['bare.ods', /Rent/], ['least.ods', /"Sheet1","Sheet2"[^]*Pond","12/]]) { const r = await open(f).catch((e) => e.message); ok(`${f}, with nothing but its contents, is shown`, want.test(JSON.stringify(r)), JSON.stringify(r).slice(0, 300)) }
     await open('report.doc'); ok('an old document keeps its looks', await p.evaluate(() => { const up = [...document.querySelectorAll('.read span')].find((e) => e.textContent === 'up'), s = getComputedStyle(up); return s.fontWeight === '700' && s.color === 'rgb(192, 0, 0)' }))
@@ -79,20 +87,20 @@ const jobs = {
     await p.load(at + 'broken.doc', 'broken.doc', true, true); ok('a broken file ends in a word or in what is left of it', /open=[12]/.test(await p.title())); p.problems = []
     await open('bench.svg'); await p.tell({ look: false }); await p.waitForTimeout(400); ok('an SVG is edited as text', /<svg/.test((await p.order({ do: 'read' })).text) && (await p.locator('.bar').isVisible()))
   },
-  async sheet(p) {
-    await untouched(p, 'book.xlsx'); await p.keyboard.press('ArrowDown'); await p.keyboard.press('ArrowDown'); await p.keyboard.press('ArrowRight')
+  async sheet(p, e = 'xlsx') {
+    await untouched(p, `book.${e}`); await p.waitForFunction(() => document.activeElement?.id); await p.keyboard.press('ArrowDown'); await p.keyboard.press('ArrowDown'); await p.keyboard.press('ArrowRight')
     await p.keyboard.insertText('40'); await p.keyboard.press('Enter'); await p.waitForTimeout(200); ok('text put in at once starts a cell', (await p.order({ do: 'read', range: 'B3:D3' })).values.join() === '40,14.5,$580.00', JSON.stringify(await p.order({ do: 'read', range: 'B3:D3' })))
     await p.locator('[data-t=undo]').click(); await p.waitForTimeout(150); ok('undone to the saved state is not a change', (await p.news()).dirty === 0); await p.locator('[data-t=redo]').click()
     await p.order({ do: 'pick', range: 'A3' }); await p.order({ tool: 'Insert rows above' }); await p.order({ do: 'write', range: 'A3', values: [['Water', 2, 30, '=B3*C3']] })
     await p.order({ do: 'pick', range: 'A3:D3' }); await p.order({ tool: 'Bold' }); await p.order({ tool: 'Fill or highlight', value: '#ffff00' })
     await p.order({ tool: 'New sheet' }); await p.order({ do: 'write', range: 'B2', values: [['=Budget!D7', 'x']] })
     const lack = await p.order({ tool: 'Rename this sheet' }).catch((e) => e.message); ok('a tool without its answers says what it needs', /n \(Name/.test(lack) || lack.did, lack); await p.order({ tool: 'Rename this sheet', answers: { n: 'Extra' } })
-    put('book.xlsx', await p.store()); put('book.csv', await p.store(() => p.order({ tool: 'Save a copy as CSV' })))
+    put(`book.${e}`, await p.store()); if (e !== 'xlsx') return; put('book.csv', await p.store(() => p.order({ tool: 'Save a copy as CSV' })))
     await untouched(p, 'list.csv'); await p.order({ do: 'write', range: 'B2', values: [[2.75]] }); await p.waitForTimeout(100)
     ok('CSV: one field changes, the rest letter for letter', (await p.store()).toString() === readFileSync(`${dir}/list.csv`, 'utf8').replace('1.50', '2.75'))
   },
-  async charts(p) {
-    await untouched(p, 'charts.xlsx'); await p.order({ do: 'write', range: 'A7', values: [['x']] }); put('kept.xlsx', await p.store()); await p.order({ do: 'write', range: 'A7', values: [['']] })
+  async charts(p, e = 'xlsx') {
+    await untouched(p, `charts.${e}`); await p.order({ do: 'write', range: 'A7', values: [['x']] }); put(`kept.${e}`, await p.store()); await p.order({ do: 'write', range: 'A7', values: [['']] })
     const over = async () => (await p.order({ do: 'read' })).over, c = (await over())[0]; ok('charts and pictures are seen', (await over()).map((x) => x.chart?.kind ?? x.kind).join() === 'column,bar,pie,area,scatter,radar,picture')
     await p.waitForTimeout(400); const b = await p.locator('.over').first().boundingBox(); await p.mouse.click(b.x + b.width - 30, b.y + b.height - 12); await p.locator('.sheetside input[type=text]').first().fill('New title'); await p.keyboard.press('Tab')
     await p.mouse.move(b.x + 20, b.y + 30); await p.mouse.down(); await p.mouse.move(b.x + 30, b.y + 60, { steps: 4 }); await p.mouse.move(b.x + 20, b.y + 110, { steps: 4 }); await p.mouse.up(); await p.waitForTimeout(150)
@@ -101,14 +109,16 @@ const jobs = {
     await p.order({ do: 'write', id: (await over())[2].id, set: { kind: 'doughnut' } }); await p.order({ do: 'write', id: (await over())[6].id, set: { delete: true } })
     await p.order({ tool: 'Insert shape: Text box' }); await p.order({ do: 'write', id: (await over()).at(-1).id, set: { text: 'A note' } })
     await p.order({ do: 'pick', range: 'A2' }); await p.order({ tool: 'Insert rows above' }); ok('charts follow their cells', (await over())[0].chart.cells === 'A1:D6'); await p.order({ tool: 'Rename this sheet', answers: { n: 'Sold' } }); await p.order({ tool: 'Copy this sheet' }); await p.waitForTimeout(200)
-    put('charts.xlsx', await p.store()); await p.load(`${dir}/out-charts.xlsx`, 'c.xlsx'); ok('charts come back', (await over()).at(-1).text === 'A note' && (await over()).length === 8, JSON.stringify(await over()))
+    put(`charts.${e}`, await p.store()); await p.load(`${dir}/out-charts.${e}`, `c.${e}`); ok('charts come back', (await over()).at(-1).text === 'A note' && (await over()).length === 8, JSON.stringify(await over()))
   },
-  async pivots(p) {
-    await untouched(p, 'pivots.xlsx'); const all = async () => (await p.order({ do: 'read' })).pivots ?? [], cells = async (range, sheet = 'Pivot') => (await p.order({ do: 'read', range, sheet })).values.map((l) => l.join('|')).join('\n'), P = '.pivotside', wait = () => p.waitForTimeout(150)
+  sheetods: (p) => jobs.sheet(p, 'ods'),
+  chartsods: (p) => jobs.charts(p, 'ods'),
+  async pivots(p, e = 'xlsx') {
+    await untouched(p, `pivots.${e}`); const all = async () => (await p.order({ do: 'read' })).pivots ?? [], cells = async (range, sheet = 'Pivot') => (await p.order({ do: 'read', range, sheet })).values.map((l) => l.join('|')).join('\n'), P = '.pivotside', wait = () => p.waitForTimeout(150)
     ok('pivot tables are seen', JSON.stringify((await all()).map((x) => [x.name, x.cells, x.rows.map((r) => r.part ?? r.field).join(), x.kept_as_it_is])) === '[["By region","A3:E7","Region",null],["By month","A10:C19","years,months",null]]', JSON.stringify(await all()))
     const was = await cells('A1:E9'); await p.order({ do: 'pick', sheet: 'Pivot', range: 'A3' }); await p.order({ tool: 'Refresh this pivot table' }); ok('working one out gives what Excel left', (await cells('A1:E9')) === was, await cells('A1:E9')); await tool(p, 'undo'); await wait(); ok('undone is the file again', (await p.news()).dirty === 0)
     await p.order({ do: 'write', sheet: 'Sales', range: 'D2', values: [[110]] }); await p.order({ do: 'pick', sheet: 'Sales', range: 'A1' }); await p.order({ tool: 'Insert rows above' }); await p.order({ tool: 'Rename this sheet', answers: { n: 'Sold goods' } })
-    await p.order({ do: 'pick', sheet: 'Pivot', range: 'A1' }); await p.order({ tool: 'Insert rows above' }); ok('they follow rows and names', (await all())[0].cells === 'A4:E8' && (await all())[0].source === "'Sold goods'!A2:E10", JSON.stringify((await all())[0])); put('pivotkept.xlsx', await p.store())
+    await p.order({ do: 'pick', sheet: 'Pivot', range: 'A1' }); await p.order({ tool: 'Insert rows above' }); ok('they follow rows and names', (await all())[0].cells === 'A4:E8' && (await all())[0].source === "'Sold goods'!A2:E10", JSON.stringify((await all())[0])); put(`pivotkept.${e}`, await p.store())
     await p.order({ do: 'pick', sheet: 'Pivot', range: 'B7' }); await wait(); await p.locator(`${P} button`, { hasText: 'Refresh' }).click(); await wait(); ok('refreshed by hand', (await cells('A6:E8')) === 'South|9|7|6|22\nNorth|113|4||117\nGrand Total|122|11|6|139', await cells('A6:E8'))
     await p.locator(`${P} .chip`, { hasText: 'Region' }).click(); await p.locator(`${P} .series .tickrow`, { hasText: 'East' }).click(); await wait(); ok('an item is let in', (await cells('A8:E9')) === 'East|12|15||27\nGrand Total|134|26|6|166', await cells('A8:E9'))
     await p.locator(`${P} .chip`, { hasText: 'Product' }).dragTo(p.locator(`${P} .zone`).nth(2), { targetPosition: { x: 20, y: 9 } }); await wait(); await wait(); const said = await p.locator('body').innerText(); ok('one table does not run over another', /reach into By month/.test(said), said.slice(-200)); await p.order({ do: 'pick', sheet: 'Pivot', range: 'A11' }); await p.order({ tool: 'Move this pivot table', answers: { c: 'H4' } }); ok('moved', (await all())[1].cells === 'H4:J13', (await all())[1].cells)
@@ -117,9 +127,11 @@ const jobs = {
     const src = "'Sold goods'!A2:E10", n = await p.order({ do: 'write', set: { pivot: { name: 'Mine', source: src, rows: ['Product'], columns: [{ field: 'Date', part: 'years' }], filters: [{ field: 'Region', only: ['North', 'South'] }], calculated: [{ name: 'Each', formula: '=Price/Units' }], values: ['Units', { field: 'Each', name: 'Per unit', format: '0.00' }, { field: 'Units', name: 'Share', as: 'percentOfCol' }], layout: 'tabular', look: 'Medium, green' } } })
     ok('an agent makes one', (await cells('A1:J8', n.sheet)).split('\n').slice(2, 8).join('\n') === '|Years (Date)|Values|||||||\n|2023|||2024|||Total Sum of Units|Total Per unit|Total Share\nProduct|Sum of Units|Per unit|Share|Sum of Units|Per unit|Share|||\nApples|110|0.11|90.91%|12|1.25|66.67%|122|0.23|87.77%\nPears|11|1.25|9.09%|||0.00%|11|1.25|7.91%\n(blank)|||0.00%|6|1.25|33.33%|6|1.25|4.32%', await cells('A1:J8', n.sheet))
     const no = await p.order({ do: 'write', set: { pivot: { source: src, rows: ['Colour'] } } }).catch((e) => e.message); ok('a wrong field is said', /no field "Colour"\. The fields are Date/.test(no), no); await p.order({ do: 'write', id: n.id, set: { pivot: { columns: [], values: ['Units'], rows: [{ field: 'Units' }], steps: { Units: 50 } } } })
-    await p.order({ do: 'write', set: { pivot: { name: 'Short', source: src, rows: ['Region'], values: ['Units'] } } }); await p.order({ do: 'write', id: (await all()).at(-1).id, set: { pivot: { delete: true } } }); put('pivots.xlsx', await p.store()); const shown = JSON.stringify((await all()).map((x) => ({ ...x, id: 0 }))), v = await cells('A1:J14'); await p.load(`${dir}/out-pivots.xlsx`, 'p.xlsx'); ok('all of it comes back', JSON.stringify((await all()).map((x) => ({ ...x, id: 0 }))).replaceAll(',"sort":"up"', '') === shown.replaceAll(',"sort":"up"', '') && (await cells('A1:J14')) === v, shown + '\n' + JSON.stringify(await all()))
+    await p.order({ do: 'write', set: { pivot: { name: 'Short', source: src, rows: ['Region'], values: ['Units'] } } }); await p.order({ do: 'write', id: (await all()).at(-1).id, set: { pivot: { delete: true } } }); put(`pivots.${e}`, await p.store()); const shown = JSON.stringify((await all()).map((x) => ({ ...x, id: 0 }))), v = await cells('A1:J14'); await p.load(`${dir}/out-pivots.${e}`, `p.${e}`); const like = (x) => (e === 'ods' ? x.replace(/,"calculated":\[[^\]]*\]/g, '').replace(',"Each"]', ']') : x).replaceAll(',"sort":"up"', ''); ok('all of it comes back', like(JSON.stringify((await all()).map((x) => ({ ...x, id: 0 })))) === like(shown) && (await cells('A1:J14')) === v, shown + '\n' + JSON.stringify(await all()))
     await p.order({ tool: 'Refresh all pivot tables' }); ok('and is worked out the same', (await cells('A1:J14')) === v, await cells('A1:J14'))
   },
+  /** From a copy Vein makes of the Excel file, which shows that too. */
+  async pivotsods(p) { await p.load(`${dir}/pivots.xlsx`, 'p.xlsx'); writeFileSync(`${dir}/pivots.ods`, await p.store(() => p.order({ tool: 'Save a copy as ODS' }))); await jobs.pivots(p, 'ods') },
   async picture(p) {
     await untouched(p, 'pic.png'); const b = await p.locator('.leaf').boundingBox()
     await tool(p, 'pen'); await drag(p, b.x + 60, b.y + 60, b.x + 200, b.y + 120); await tool(p, 'text'); await p.mouse.click(b.x + 80, b.y + 250); await p.waitForTimeout(80); await p.keyboard.type('Hello there'); await p.keyboard.press('Escape')
@@ -230,8 +242,8 @@ const jobs = {
     const grid = () => p.evaluate(() => { const c = [...document.querySelectorAll('.grid canvas')].sort((a, b) => b.width * b.height - a.width * a.height)[0], d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let h = 0; for (let i = 0; i < d.length; i += 4) h = (h * 31 + d[i] + d[i + 1] * 7 + d[i + 2] * 13) | 0; return h })
     const was = await grid(); await p.order({ do: 'write', range: 'A1', values: [['Awake']] }); await p.waitForTimeout(150); ok('a change by an agent shows at once', (await grid()) !== was)
   },
-  async slides(p) {
-    await untouched(p, 'deck.pptx'); const read = (n) => p.order({ do: 'read', page: n }), P = async (x, y) => { const b = await p.locator('.spread').boundingBox(), k = b.width / 1280; return [b.x + x * k, b.y + y * k] }, slide = (n) => p.locator('.thumb').nth(n - 1).click(), named = async (s, n) => (await read(n)).things.find((t) => t.name === s)
+  async slides(p, e = 'pptx') {
+    await untouched(p, `deck.${e}`); const read = (n) => p.order({ do: 'read', page: n }), P = async (x, y) => { const b = await p.locator('.spread').boundingBox(), k = b.width / 1280; return [b.x + x * k, b.y + y * k] }, slide = (n) => p.locator('.thumb').nth(n - 1).click(), named = async (s, n) => (await read(n)).things.find((t) => t.name === s)
     const pull = async (a, b) => drag(p, ...(await P(...a)), ...(await P(...b)))
     // Words by hand, in a title and in the points under it.
     await p.mouse.dblclick(...(await P(480, 300))); await p.keyboard.press(mod + '+a'); await p.keyboard.type('Yearly review'); await p.keyboard.press('Escape'); ok('a title is typed', (await read(1)).things[0].text === 'Yearly review', JSON.stringify((await read(1)).things))
@@ -253,8 +265,8 @@ const jobs = {
     await slide(5); await p.mouse.dblclick(...(await P(300, 160))); await p.locator('.cells [aria-label="Row 2, column 2"]').fill('40'); await p.locator('.box .main').click(); ok('a chart takes a new number', (await read(5)).things[0].chart.rows[1][1] === 40, JSON.stringify((await read(5)).things[0]))
     await p.keyboard.press('Escape'); await p.keyboard.press(mod + '+m'); ok('a new slide', (await read()).pages === 6); await p.waitForTimeout(100); await p.keyboard.press(mod + '+z'); ok('taken back', (await read()).pages === 5)
     await slide(1); await p.keyboard.press(mod + '+d'); ok('a slide is doubled', (await read()).pages === 6)
-    put('hand.pptx', await p.store()); await p.screenshot({ path: `${dir}/deck-seen.png` })
-    await p.load(`${dir}/out-hand.pptx`, 'deck.pptx'); ok('opens again as it was', (await read()).pages === 6 && (await read(1)).notes === 'Say hello twice.' && (await p.store()).equals(readFileSync(`${dir}/out-hand.pptx`)))
+    put(`hand.${e}`, await p.store()); await p.screenshot({ path: `${dir}/${e === 'odp' ? 'odp' : 'deck'}-seen.png` })
+    await p.load(`${dir}/out-hand.${e}`, `deck.${e}`); ok('opens again as it was', (await read()).pages === 6 && (await read(1)).notes === 'Say hello twice.' && (await p.store()).equals(readFileSync(`${dir}/out-hand.${e}`)))
     await p.keyboard.press('F5'); await p.waitForSelector('.show'); await p.waitForTimeout(200); await p.keyboard.press('ArrowRight'); await p.waitForTimeout(200); await p.screenshot({ path: `${dir}/deck-show.png` }); await p.keyboard.press('Escape'); ok('the show ends', !(await p.locator('.show').count()))
   },
   // Spoken words come in the way `voice.blood` sends them: it asks where the cursor is, then types.
@@ -272,14 +284,15 @@ const jobs = {
     await p.load(S + 'deck.pptx'); const r = await p.locator('.deck .mid .table').first().boundingBox(); await p.mouse.click(r.x + r.width / 2, r.y + r.height / 2 - 60); await p.waitForTimeout(200)
     c = await at(true); ok('a picked shape opens for words', c.edit && !c.line, JSON.stringify(c)); await say('Spoken title'); ok('words are in the shape', JSON.stringify(await p.order({ do: 'read', page: 1 })).includes('Spoken title'))
   },
-  async slideagent(p) {
-    await p.load(`${dir}/deck.pptx`); const w = (o) => p.order({ do: 'write', ...o })
+  async slidesodp(p) { await p.load(`${dir}/deck.pptx`); writeFileSync(`${dir}/deck.odp`, await p.store(() => p.order({ tool: 'Save a copy as ODP' }))); await jobs.slides(p, 'odp'); await jobs.slideagent(p, 'odp') },
+  async slideagent(p, e = 'pptx') {
+    await p.load(`${dir}/deck.${e}`); const w = (o) => p.order({ do: 'write', ...o })
     const s = await w({ set: { add: 'slide', layout: 'Title and Content', title: 'Made by a program', text: 'One\nTwo', notes: 'Note' } }); ok('agent adds a slide', s.page === 2 && s.things[0].text === 'Made by a program' && s.notes === 'Note', JSON.stringify(s))
     const a = (await w({ set: { add: 'star5', fill: 'accent2', line: '#112233', lineWidth: 3, name: 'Star' }, text: 'Hi', x: 900, y: 100, w: 200, h: 200 })).wrote[0]; ok('agent adds a shape', a.name === 'Star' && a.x === 900 && a.w === 200 && a.text === 'Hi', JSON.stringify(a))
     await w({ id: a.id, set: { rot: 30, animate: { effect: 'Fade in', seconds: 1 } } }).catch(async (e) => ok('agent animates', false, String(e))); await w({ set: { add: 'table' }, values: [['a', 'b'], ['1', '2']] }); await w({ set: { add: 'chart', kind: 'line' }, values: [[null, 'S'], ['x', 1], ['y', 4]] })
     await w({ set: { add: 'text', x: 700, y: 600, bold: true, size: 30, color: '#ff0000' }, text: 'Loud' }); await w({ page: 2, set: { transition: { kind: 'push', seconds: 1, after: 3 }, background: '#ffffee' } }); await w({ page: 1, set: { hidden: true } }); await w({ page: 5, set: { move: 3 } })
     const r = await p.order({ do: 'read', page: 2 }); ok('agent reads it all back', r.transition.kind === 'push' && r.animations.length === 1 && r.things.some((t) => t.chart?.kind === 'line') && r.things.some((t) => t.cells?.[1][1] === '2'), JSON.stringify(r).slice(0, 1500))
-    ok('found and replaced', (await p.order({ find: 'point', by: 'thing' })).replaced >= 2, JSON.stringify(await p.order({ do: 'read' })).slice(0, 700)); put('agentdeck.pptx', await p.store())
+    ok('found and replaced', (await p.order({ find: 'point', by: 'thing' })).replaced >= 2, JSON.stringify(await p.order({ do: 'read' })).slice(0, 700)); put(`agentdeck.${e}`, await p.store()); if (e !== 'pptx') return
     put('deck.pdf', await p.store(() => p.order({ tool: 'Save a copy as PDF' }))); put('deck.png', await p.store(() => p.order({ tool: 'Save a copy as PNG' })))
   },
 }

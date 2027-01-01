@@ -16,6 +16,8 @@ typedef struct Any { void **calls; } Any;
 #define CALL(o, n, ...) ((HRESULT (STDMETHODCALLTYPE *)(Any *, __VA_ARGS__))(o)->calls[n])
 #define LET(o) do { if (o) { ((ULONG (STDMETHODCALLTYPE *)(Any *))(o)->calls[2])(o); (o) = NULL; } } while (0)
 
+// Microsoft's own uuid.lib lacks this one; MinGW's has it.
+static const GUID PICTURES = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
 static const GUID READER = { 0x433a0b5f, 0xc007, 0x4788, { 0x90, 0xf2, 0x08, 0x14, 0x3d, 0x92, 0x25, 0x99 } };
 static const GUID CHOICES = { 0x3c98056f, 0xb7cf, 0x4c29, { 0x9a, 0x04, 0x52, 0xd9, 0x02, 0x67, 0xf4, 0x25 } };
 static const GUID ASYNC = { 0x00000036, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
@@ -57,7 +59,7 @@ static uint8_t *unpack(IStream *in, int side) {
     UINT w = 0, h = 0;
     LARGE_INTEGER zero = { 0 };
     IStream_Seek(in, zero, STREAM_SEEK_SET, NULL);
-    if (SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&f))
+    if (SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &PICTURES, (void **)&f))
         && SUCCEEDED(IWICImagingFactory_CreateDecoderFromStream(f, in, NULL, WICDecodeMetadataCacheOnDemand, &d)) && SUCCEEDED(IWICBitmapDecoder_GetFrame(d, 0, &fr))
         && SUCCEEDED(IWICBitmapFrameDecode_GetSize(fr, &w, &h)) && w > 0 && h > 0 && fit(&w, &h, (UINT)side)
         && SUCCEEDED(IWICImagingFactory_CreateBitmapScaler(f, &z)) && SUCCEEDED(IWICBitmapScaler_Initialize(z, (IWICBitmapSource *)fr, w, h, WICBitmapInterpolationModeFant))

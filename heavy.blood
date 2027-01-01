@@ -8,7 +8,8 @@ pub const HEAVY: u64 = 16777216
 const MOST_TURNED: u64 = 500000
 
 /// `pane` is 0 for a small picture of `side` dots, otherwise the pane a model is for. With `desk` it is for the editor there.
-pub struct Trip { pub pane: u64 = 0, pub path: str, pub side: u32 = 0, pub desk: u64 = 0 }
+/// `spare` is what the system made of a picture, for when Vein cannot draw it itself.
+pub struct Trip { pub pane: u64 = 0, pub path: str, pub side: u32 = 0, pub desk: u64 = 0, pub spare: Vec<u8> = [] }
 
 /// What an errand brought back.
 pub struct Fetched {
@@ -21,7 +22,7 @@ pub struct Fetched {
 
 pub fn run_trip(move e: Trip) -> Fetched needs { std.sys.Fs } {
     if e.desk != 0 { let scene = blend_glb(((try read_head(e.path, MOST_BOOK)).ok() ?? []).view_of()); return Fetched { trip: move e, scene: move scene } }
-    if e.pane == 0 { let pic = decode_small(e.path, e.side); return Fetched { trip: move e, pic: move pic } }
+    if e.pane == 0 { let pic = decode_small(e.path, e.side); if pic.is_empty() { pic = e.spare.clone() }; return Fetched { trip: move e, pic: move pic } }
     let b = (try read_head(e.path, MOST_BOOK)).ok() ?? []
     let m = read_model(b.view_of(), ext_of(leaf_of(e.path)), parent_of(e.path))
     let r: Option<Model> = if m is .Some(x) { rough_of(x) } else { .None }

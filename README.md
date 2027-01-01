@@ -50,6 +50,7 @@ Finder can open files with it: Open With, or Change All in Get Info. Each opens 
 | Editing files | yes, with Chromium | yes, WebKit | no |
 | Talking to it | yes | yes | with a library of your own build |
 | Quick search from any program | yes | yes | from Vein's menu only |
+| A little friend on the desktop | yes | yes | no |
 | Help in other programs' Open and Save windows | yes | no | no |
 | Files dragged to and from other programs | yes | yes | no |
 | Opening folders in Vein instead of the system's own window | a switch, off at first | no | no |
@@ -70,12 +71,12 @@ system and none is Apple's or Microsoft's. A disk that is plugged in appears wit
 
 ## Updates
 
-Once a day Vein reads one small file, `release.json`, from `updates.generative-creations.com`. It believes nothing
+A few seconds after it starts, and every six hours while it is open, Vein reads one small file, `release.json`, from `updates.generative-creations.com`. It believes nothing
 in it before its Ed25519 signature fits the key in `renew.blood`, takes only a newer version, and checks the
 download against the signed sum. The new version takes the old one's place when Vein closes, or at once with
 "Restart to update". On a Mac it must also carry the same Apple signature as the copy it replaces. Vein sends
-nothing about you or your files. "Update Vein by itself", in the menu of an empty
-spot in a folder, turns this off, and so does an empty `RENEW_KEY` in a build of your own.
+nothing about you or your files. "Look for a new version", in the menu of an empty spot in a
+folder, looks at once and says what it found. "Update Vein by itself" there turns the rest off, and so does an empty `RENEW_KEY` in a build of your own.
 
 ## Editing
 
@@ -102,14 +103,23 @@ A 3D file (glb, gltf, vrm, obj, stl, ply, fbx, blend) opens as a scene. Click a 
 - If another program changed the file meanwhile, the first save says so and does nothing; the second goes through. On leaving, your version is put beside it as "name (edited)".
 - What an agent changed and nobody approved is also put beside the file, never over it.
 - Over the cells of a spreadsheet lie its charts, pictures and shapes. The chart button makes a chart of the selected cells, and clicking one opens its panel.
+- OpenDocument letters (.odt, .ott), spreadsheets (.ods, .ots) and slides (.odp, .otp) are edited with the same tools as Word, Excel and PowerPoint files. The editor works on a Word, Excel or PowerPoint file it makes in memory (`hub.ts`), and on saving only what you changed is written into the original; every other piece goes back letter for letter. What OpenDocument has no way to keep, such as a calculated field in a pivot table, is named when you save. Each kind can be saved as a copy of the other.
+- Rich Text (.rtf) is edited the same way: letters, lists, tables, sections, headers, notes, comments, tracked changes, pictures, shapes and formulas. Only the paragraphs that changed are written anew (`rtfout.ts`); a file nobody changed is the same to the letter. Word letters save a copy as Rich Text. `node test/openrich.mjs FILE.rtf…` checks any file.
 - In a PDF, a double click on a paragraph changes its words where they stand: the lines are set again, the dots move the paragraph and set its width, and the font of the file goes on as far as it has the letters. For letters it lacks, Helvetica, Times or Courier step in. Find and replace works on these words too.
 - A Photoshop file opens showing the picture Photoshop saved in it. From the first change on, Vein draws the layers itself: groups, masks, fills, outlines and glows, and all blend modes. Print colors, color lookup layers and "knockout" are only close or left out in that drawing; they stay in the file.
 - In a picture, levels, curves and thirteen more adjustments are layers of their own, so they can be changed or taken away later. Layers have masks to paint on, can be clipped to the one below, and take a shadow, an outline, a glow or a color. The brush button makes spots vanish, copies from another place, paints, blurs, sharpens, smudges, lightens and darkens; "Fill the area from its surroundings" removes what is in a chosen area. Photoshop files keep all of this, in both directions.
 - A scan with many pages (TIFF) shows its pages beside the picture, an icon its sizes, and a moving GIF, PNG or WebP its frames with how long each shows. Space plays it. Pages and frames can be added, copied, deleted, moved and reordered, and "Put the chosen layer on all frames" writes on a whole animation. Zoomed in, pixels are sharp squares, and the pencil fills whole ones.
 - What nobody touched in a picture goes back into the file exactly as it was: 16-bit numbers, print colors, color tables, profiles, unchanged pages and frames. TIFF, Targa, QOI, Netpbm, PNG, GIF and WebP are read and written by the editor itself (`scan.ts`), because browsers write only the plainest of them and a Mac's page cannot write WebP at all.
+- Radiance (.hdr) and OpenEXR pictures hold more light than a screen can show. They are shown with the brightest parts bent back softly, and a change keeps the light: untouched pixels go back with the very numbers they had, and depth and other channels stay (`light.ts`). DirectDraw pictures (.dds) keep their way of packing, all sides of a cube and the smaller copies; only the blocks you touch are packed anew (`dds.ts`). `python3 test/lights.py` makes files of these kinds and looks at what comes out.
+- AVIF and JPEG XL are packed anew when they change, at high quality and with 8 bits for each color. Moving ones can only be looked at.
+- Camera raw files (.cr2, .nef, .x3f) open with the finished picture the camera put inside them. A change makes a .jpg beside the raw file, which is never written. iPhone pictures (.heic) work the same way, on a Mac only.
+- Excel files from before 2007 (.xls, .xlt) open with their formulas and looks. A change makes an .xlsx beside them and the editor goes on in that one. Charts, pictures, macros and rules that color cells stay behind in the old file; the first save says which of them it had.
+- E-mail (.eml, .msg) opens as a letter: subject, people, attachments and the words, with pictures where they stand. Only the lines and parts that change are written anew (`letter.ts`), and the plain version of the words follows. An Outlook message (.msg) is never written; a change makes an .eml beside it, which Outlook and Mail open.
+- E-books (.epub) open with their chapters at the side. Words, pictures, tables and links are edited in the look of the book; chapters can be added, renamed, moved and deleted, and title and author changed. Chapters nobody touched go back as they were, and in a changed one everything around the change does too (`book.ts`). Pages that are pictures can be moved but not written in. Books locked to a store do not open. `node test/letters.mjs OUT FILE… && python3 test/letters.py OUT FILE…` checks letters and books.
+- A file never turns into another format under its old name. The page names a new file when the old kind cannot hold a change, and Vein looks at the first bytes of everything before it writes (`foreign_form` in `edit.blood`).
 - "All tools" lists everything the editor can do with the file, and finds it by name.
 
-Vein (`edit.blood`) hands the page the file in pieces and takes the changed file back the same way, so only Vein touches the disk. `editor/test/` opens, edits and saves files of every kind and checks them with other programs: `mkdir DIR && python3 test/make.py DIR && python3 test/make_shown.py DIR && node test/edit.mjs DIR && python3 test/check.py DIR`. Pictures have their own: `python3 test/rasters.py make DIR2 && node test/rasters.mjs DIR2 && python3 test/rasters.py check DIR2`. For 3D files it is `python test/make_scenes.py DIR && node test/scenes.mjs DIR && python test/check_scenes.py DIR`, with a Python that has Blender in it (`pip install bpy`). The Python part of the others needs python-docx, openpyxl, python-pptx, reportlab, Pillow, numpy, pymupdf and psd-tools. `npm test` makes up thousands of tables and Photoshop files, changes one thing in each, and compares all the rest; build the page first. A failure prints the smallest file that shows it, and for Photoshop `SEED=… npm test` plays it again. When a fault got past the tests, find out why before you repair it, and make them catch its whole kind. `ci/every_type.py` makes one small file of every kind Vein claims to open, and `ci/every_type_run.py` opens each in a running Vein and keeps a picture of it: run both before you say how many kinds it opens.
+Vein (`edit.blood`) hands the page the file in pieces and takes the changed file back the same way, so only Vein touches the disk. `editor/test/` opens, edits and saves files of every kind and checks them with other programs: `mkdir DIR && python3 test/make.py DIR && python3 test/make_shown.py DIR && node test/edit.mjs DIR && python3 test/check.py DIR`. Pictures have their own: `python3 test/rasters.py make DIR2 && node test/rasters.mjs DIR2 && python3 test/rasters.py check DIR2`. For 3D files it is `python test/make_scenes.py DIR && node test/scenes.mjs DIR && python test/check_scenes.py DIR`, with a Python that has Blender in it (`pip install bpy`). The Python part of the others needs python-docx, openpyxl, python-pptx, reportlab, Pillow, numpy, pymupdf and psd-tools. `python3 test/check_open.py DIR` has LibreOffice read the OpenDocument files the editor saved. `node test/opendoc.mjs`, `EDITS=12 node test/opensheet.mjs` and `EDITS=12 node test/openslide.mjs` make random edits to a letter, a spreadsheet and slides (or to the files you name) and compare all the rest. `node test/pencil.mjs FILE…` goes the way people go: the page shows a file, the pencil turns it into the editor, a change is saved, and a draft of it comes back after a crash; it names every kind in `EDITS` it got no file of. `npm test` makes up thousands of tables and Photoshop files, changes one thing in each, and compares all the rest; build the page first. A failure prints the smallest file that shows it, and for Photoshop `SEED=… npm test` plays it again. When a fault got past the tests, find out why before you repair it, and make them catch its whole kind. `ci/every_type.py` makes one small file of every kind Vein claims to open, and `ci/every_type_run.py` opens each in a running Vein and keeps a picture of it: run both before you say how many kinds it opens.
 
 ## Undo, history and copying
 
@@ -144,6 +154,15 @@ Ctrl or Shift click picks several tabs. Their menu groups and ungroups them, cop
 ## Colors
 
 "Colors…" in the menu of an empty spot changes the look. Start from one of eight themes, or pick the background, the panels, the words and the accent yourself, for the dark look and the light one apart. Everything else, the editor included, follows from those four. When a choice would make words hard to read, Vein uses the nearest color that can be read and says so. An agent can do the same with `arrange`.
+
+## A little friend
+
+"A little friend…" in the menu of an empty spot puts a reaper, a slime or both on the desktop, on Windows and macOS. Nobody is there until you choose.
+
+- **Drag them anywhere**, onto any screen. They stay where you drop them, also after a restart.
+- **A click pets them.** A right click offers to send them away.
+- They react to what happens in Vein, doze off when it is quiet, never take the keyboard, and hide while something fills the whole screen.
+- They live in Vein's own process and leave when it closes. With "Always ready" on they stay while its windows are shut.
 
 ## Talking to it
 
@@ -206,8 +225,8 @@ Word, Excel and PowerPoint files show their words there, and search
 finds those words too. Opened in a pane, they are drawn by the editor's own page without its tools (`look_at` in
 `edit.blood`): nothing in it can change, the pencil turns the same page into the editor, and one page serves
 whichever file is opened next. Files over 50 MB, files the page refuses, and a Windows without Chromium get the
-system's own preview. The same page also draws OpenDocument files, e-mail (EML and Outlook MSG), Visio drawings,
-fonts, SVG, AVIF, JPEG XL, OpenEXR and icons, and on Windows the Word, Excel, PowerPoint and Rich Text files of
+system's own preview. The same page also draws OpenDocument slides, e-mail (EML and Outlook MSG, which the editor changes), Visio drawings,
+fonts, SVG, AVIF, JPEG XL, OpenEXR and icons, and on Windows the Word, Excel and PowerPoint files of
 older programs (`editor/src/view.ts`). Those are only shown, never changed; an SVG is edited as text. A Windows PC without Chromium offers to
 fetch it when such a file is opened and the system has nothing to show it with. EPUB books open a page at a time and remember the page. Photoshop files, camera raw
 files, HDR and DDS open as pictures, and STL, OBJ, PLY, glTF, Blender (`blend.blood`) and FBX (`fbx.blood`) files as models
@@ -243,8 +262,13 @@ Nothing here is fetched until you press the button for it.
 
 zip, 7z, rar, tar, iso, cab and their relatives open like folders, archives inside archives too. The system's
 own `tar` unpacks them into a folder of Vein's own, in a cage that can write nowhere else, and Vein clears that
-folder when it closes. What you change in there is not saved in the archive. Archives with a password do not
-open yet.
+folder when it closes. What you
+change in there (new, renamed, moved, deleted or edited files) goes back into the archive a moment later, and Vein
+waits for that before it closes. Everything that did not change is taken over from the old archive as it was
+(`native/repack.h`, `native/keeper.h`). One undo after the next start brings the archive from before back. Nothing can
+write rar, lha or cab, so changes in those are saved as a zip beside them. A disc image that computers start from, and
+an archive of which only part could be read, are never written. Archives with a password do not open yet.
+`python3 ci/archives.py` checks every kind.
 
 ## Programs and unknown files
 
@@ -272,4 +296,4 @@ form that sends something, and each time an agent wants the microphone on. Blurr
 
 ## License
 
-[MIT](LICENSE). What Vein is built from, and the licenses of those parts: [licenses](licenses/README.md).
+[MIT](LICENSE), the drawings of the reaper and the slime included. What Vein is built from, and the licenses of those parts: [licenses](licenses/README.md).

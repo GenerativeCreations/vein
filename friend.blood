@@ -1,0 +1,418 @@
+/// The little friends: a reaper and a slime that stand on the desktop, over every program, when the person
+/// wants them there. They are picked up with the mouse and stay where they are put.
+///
+/// Each has a small window of its own in Vein's process, so both go when Vein does. It never takes the keyboard.
+/// They know nothing about files: only that Vein is busy, or just did something, or has something to say.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Friends { Nobody, Reaper, Slime, Both }
+
+pub const FRIENDS: [Friends; 4] = [.Nobody, .Reaper, .Slime, .Both]
+
+/// In the order of the drawings.
+@derive(Copy, Eq, Show)
+pub enum Mood { Idle, Happy, Sad, Angry, Surprised, Afraid, Confused, Sleepy, Bored, Excited, Smug, Embarrassed, Wave, Jump, Working, Waiting, Thinking, Reviewing, Success, Failure, Nervous, Determined, Love, Hurt }
+
+pub const MOODS: [Mood; 24] = [.Idle, .Happy, .Sad, .Angry, .Surprised, .Afraid, .Confused, .Sleepy, .Bored, .Excited, .Smug, .Embarrassed, .Wave, .Jump, .Working, .Waiting, .Thinking, .Reviewing, .Success, .Failure, .Nervous, .Determined, .Love, .Hurt]
+
+const LEFT: u64 = 0
+const AHEAD: u64 = 1
+const RIGHT: u64 = 2
+
+/// One dot of the drawing is two points, and is handed over as a square of `FINE` dots, so it stays sharp.
+const DOT: f32 = 2.0
+pub const FINE: u64 = 4
+pub const FRIEND_W: f32 = 128.0
+pub const FRIEND_H: f32 = 136.0
+/// The slime is drawn eight dots higher than the reaper, and both should stand on the same ground.
+const SLIME_DOWN: f32 = 16.0
+/// The button that sends one away, along the bottom, after a click with the right button.
+const AWAY_H: f32 = 26.0
+const AWAY_MS: u64 = 6000
+pub const ART_SIZE: u64 = 1024 + 2 * 3 * 24 * 2 * ART_W * ART_H
+
+pub fn Friends.word(f: Friends) -> str { match f { .Nobody => "off", .Reaper => "reaper", .Slime => "slime", .Both => "both" } }
+pub fn friends_of(word: str) -> Friends { for f in FRIENDS { if f.word() == word { return f } }; .Nobody }
+/// Who is there: 0 the reaper, 1 the slime.
+pub fn Friends.has(f: Friends, who: u64) -> bool { f is .Both || (if who == 0 { f is .Reaper } else { f is .Slime }) }
+pub fn Friends.without(f: Friends, who: u64) -> Friends { if !f.has(who) { f } else if f is .Both { if who == 0 { .Slime } else { .Reaper } } else { .Nobody } }
+
+@derive(Copy, Eq)
+pub struct Foot { pub x: f32, pub y: f32 }
+
+/// What Vein remembers of them.
+pub struct Company {
+    pub who: Friends = .Nobody
+    /// Where each was put down. None is the corner.
+    pub spots: [Option<Foot>; 2] = [.None, .None]
+    /// Their faces in the box where they are picked.
+    pub faces: Vec<ui.ImageId> = []
+}
+
+pub fn company_text(c: Company) -> str {
+    if c.who is .Nobody && c.spots[0] is .None && c.spots[1] is .None { return "" }
+    let s = "friend=${c.who.word()}\n"
+    for i in 0..2u64 { if c.spots[i] is .Some(p) { s.push("friend_at=$i ${p.x} ${p.y}\n") } }
+    s
+}
+
+/// True when the line was about the friends.
+pub fn read_company(mut c: Company, key: str, val: str) -> bool {
+    if key == "friend" { c.who = friends_of(val.trim()); return true }
+    if key != "friend_at" { return false }
+    let p: Vec<str> = val.trim().split(" ")
+    if p.len() == 3 && (p[0] == "0" || p[0] == "1") && (try std.num.parse_f64(p[1])).ok() is .Some(x) && (try std.num.parse_f64(p[2])).ok() is .Some(y) && x > -100000.0 && x < 100000.0 && y > -100000.0 && y < 100000.0 {
+        c.spots[if p[0] == "0" { 0 } else { 1 }] = .Some(Foot { x: x.to_f32(), y: y.to_f32() })
+    }
+    true
+}
+
+// ---- the pictures
+
+pub fn mood_number(m: Mood) -> u64 { for i in 0..24u64 { if MOODS[i] == m { return i } }; 0 }
+
+/// All pictures, unpacked: the colours, then a byte a dot.
+pub fn friend_art() -> Vec<u8> {
+    let packed = std.bytes.of_str(art_text())
+    let small = (try std.enc.base64_decode_vec(packed.view_of(), .Standard)).ok() ?? []
+    (try std.compress.deflate.inflate(small.view_of(), std.compress.deflate.Options { max_out: ART_SIZE, size_hint: ART_SIZE })).ok() ?? []
+}
+
+/// One picture as red, green, blue and alpha, `FINE` times as large. Empty when the drawings are broken.
+pub fn friend_picture(all: Vec<u8>, who: u64, way: u64, mood: Mood, moment: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if all.len() != ART_SIZE { return out }
+    let from = 1024 + (((who * 3 + way) * 24 + mood_number(mood)) * 2 + moment) * ART_W * ART_H
+    for y in 0..ART_H * FINE {
+        for x in 0..ART_W * FINE {
+            let ink = all[from + y / FINE * ART_W + x / FINE].to_u64() * 4
+            for k in 0..4u64 { out.push(all[ink + k]) }
+        }
+    }
+    out
+}
+
+// ---- how they feel
+
+@derive(Copy)
+pub struct Friend {
+    pub who: u64
+    pub way: u64 = AHEAD
+    pub mood: Mood = .Idle
+    /// 0 or 1: which of the two pictures of this mood.
+    pub moment: u64 = 0
+    /// When the picture changes, and when the mood is over, in milliseconds.
+    pub turn: u64 = 0
+    pub until: u64 = 0
+    /// The mood that comes next and when, or 0.
+    pub soon: Mood = .Idle
+    pub soon_at: u64 = 0
+    /// When something last happened.
+    pub heard: u64 = 0
+}
+
+const QUIET_BORED: u64 = 240000
+const QUIET_ASLEEP: u64 = 600000
+
+pub fn Friend.feel(mut f: Friend, m: Mood, now: u64, ms: u64) {
+    f.mood = m
+    f.moment = 0
+    f.turn = now + friend_beat(m, 0, 0)
+    f.until = now + ms
+}
+
+/// How long a picture stays. Calm eyes are open for a while and then blink.
+fn friend_beat(m: Mood, moment: u64, more: u64) -> u64 {
+    match m { .Idle => if moment == 0 { 2600 + more } else { 150 }, .Sleepy => 1600, .Bored => 1200, .Jump => 260, .Wave => 300, _ => 480 }
+}
+
+pub fn moods_for(word: str) -> Option<(Mood, Mood)> {
+    match word {
+        "hello" => .Some((.Wave, .Wave))
+        "opened" => .Some((.Happy, .Excited))
+        "closed" => .Some((.Smug, .Happy))
+        "busy" => .Some((.Working, .Determined))
+        "done" => .Some((.Success, .Jump))
+        "said" => .Some((.Confused, .Thinking))
+        "light" => .Some((.Surprised, .Happy))
+        "night" => .Some((.Smug, .Sleepy))
+        "petted" => .Some((.Love, .Love))
+        "dropped" => .Some((.Happy, .Jump))
+        _ => .None
+    }
+}
+
+/// The slime is a little slower than the reaper, so they do not move as one.
+pub fn Friend.hear(mut f: Friend, word: str, now: u64) {
+    if moods_for(word) is .Some((reaper, slime)) {
+        f.heard = now
+        f.soon = if f.who == 0 { reaper } else { slime }
+        f.soon_at = now + 1 + (if word == "petted" || word == "dropped" { 0 } else { f.who * 260 })
+    }
+}
+
+/// Goes on to `now`. True when there is another picture to show.
+pub fn Friend.go(mut f: Friend, now: u64, mut luck: std.rand.Rng) -> bool {
+    let was = (f.way, f.mood, f.moment)
+    if f.soon_at != 0 && now >= f.soon_at {
+        f.soon_at = 0
+        let m = f.soon
+        f.way = AHEAD
+        f.feel(m, now, if m is .Jump || m is .Wave { 2100 } else { 4300 })
+    } else if now >= f.until {
+        let quiet = now - f.heard
+        if quiet > QUIET_ASLEEP { f.feel(.Sleepy, now, 60000) }
+        else if quiet > QUIET_BORED { f.feel(.Bored, now, 30000) }
+        else if f.mood is .Idle && luck.below(3) == 0 {
+            // Now and then something small crosses its mind.
+            let small: [Mood; 6] = [.Happy, .Thinking, .Smug, .Jump, .Waiting, .Love]
+            f.feel(small[luck.below(6)], now, 2900)
+        } else {
+            f.way = [AHEAD, AHEAD, LEFT, RIGHT][luck.below(4)]
+            f.feel(.Idle, now, 9000 + luck.below(12000))
+        }
+    } else if now >= f.turn {
+        f.moment = 1 - f.moment
+        f.turn = now + friend_beat(f.mood, f.moment, luck.below(2600))
+    }
+    was.0 != f.way || was.1 != f.mood || was.2 != f.moment
+}
+
+/// How long nothing needs to be done.
+pub fn Friend.rest(f: Friend, now: u64) -> u64 {
+    let at = std.num.min(f.turn, f.until)
+    if f.soon_at != 0 { at = std.num.min(at, f.soon_at) }
+    if at > now { at - now } else { 1 }
+}
+
+/// What Vein was like at the last look.
+@derive(Copy, Eq)
+pub struct Scenery { pub light: bool = false, pub busy: bool = false, pub said: bool = false, pub panes: u64 = 0 }
+
+pub fn friend_news(a: Scenery, b: Scenery) -> str {
+    if b.busy && !a.busy { return "busy" }
+    if a.busy && !b.busy { return "done" }
+    if b.said && !a.said { return "said" }
+    if a.light != b.light { return if b.light { "light" } else { "night" } }
+    if b.panes > a.panes { return "opened" }
+    if b.panes < a.panes { "closed" } else { "" }
+}
+
+// ---- their windows
+
+@derive(Copy, Eq)
+pub enum FriendMsg { Nothing }
+
+/// What is drawn in one of the windows.
+pub struct Stand { pub image: ui.ImageId = ui.ImageId.none(), pub slime: bool = false, pub away: bool = false, pub paint: Paint }
+
+struct Pal {
+    sh: ui.Window
+    w: ui.Scene<FriendMsg>
+    f: Friend
+    s: Stand
+    fresh: bool = true
+    /// The left button is down on it, and whether it has been carried since.
+    held: bool = false
+    carried: bool = false
+    /// Until when the button that sends it away is there.
+    away_until: u64 = 0
+    /// Something can see it: no film or game over the whole screen.
+    seen: bool = true
+}
+
+struct Pals {
+    all: Vec<Pal> = []
+    art: Vec<u8> = []
+    ev: buf<ui.engine.HostEvent>
+    luck: std.rand.Rng
+    was: Scenery = Scenery {}
+    look_at: u64 = 0
+}
+
+fn open_pals() -> Pals needs { std.sys.Clock } { Pals { ev: events(), luck: std.rand.seeded(std.sys.Clock.now()) } }
+
+pub fn draw_friend(s: Stand, mut v: ui.View<FriendMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("f", ui.Box { w: .Fill, h: .Fill, pad: at(0.0, if s.slime { SLIME_DOWN } else { 0.0 }) }) { mut v =>
+            v.image("i", ui.Size { w: ART_W.to_f32() * DOT, h: ART_H.to_f32() * DOT }, s.image)
+            v.decorative()
+        }
+        if s.away {
+            v.col("a", ui.Box { w: .Fill, h: .Fill, pad: at(14.0, FRIEND_H - AWAY_H) }) { mut v =>
+                let st = v.style(ui.Style { radius: 12.0, bg: .Some(s.paint.raised), border_w: 1.0, border: .Some(s.paint.line) })
+                v.row("b", ui.Box { w: fixed(FRIEND_W - 28.0), h: fixed(AWAY_H - 2.0), align: .Center, pad: at(19.0, 3.0), style: st }) { mut v =>
+                    v.text_box("t", "Send away", .Fill, fixed(18.0), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(s.paint.text) }))
+                }
+            }
+        }
+    }
+}
+
+fn on_friend(mut s: Stand, move m: FriendMsg, move cmds: ui.Cmds<FriendMsg>) -> ui.Cmds<FriendMsg> { move cmds }
+
+fn pal_comes(a: App, who: u64, now: u64) -> Option<Pal> needs { ui.WindowHost, Native, WinHandle } {
+    let sh = ui.Window.open(FRIEND_W, FRIEND_H, "Vein friend", if a.paint().light { .Light } else { .Dark }, .OverlayHud { start_hidden: true })
+    if !sh.is_open() { return .None }
+    let _ = Native.friend(FRIEND_READY, bar_handle(sh))
+    let put = false
+    if a.friends.spots[who] is .Some(p) { put = sh.set_panel_origin(p.x, p.y) }
+    if !put && sh.display_at_pointer() is .Some(d) {
+        // The corner on the right, above the taskbar or the Dock.
+        let r = d.visible.to_array()
+        let x = r[0] + r[2] - FRIEND_W * (2 - who).to_f32() - 12.0
+        let _ = sh.set_panel_origin(x, if d.top_left_origin() { r[1] + r[3] - FRIEND_H } else { r[1] })
+    }
+    let _ = Native.friend(FRIEND_KEEP, bar_handle(sh))
+    let f = Friend { who, turn: now + 1000, until: now + 1000, heard: now }
+    f.hear("hello", now)
+    sh.set_visible(true)
+    .Some(Pal { sh, w: ui.Scene.open<FriendMsg>(32, FRIEND_W, FRIEND_H), f, s: Stand { slime: who == 1, paint: a.paint() } })
+}
+
+fn pals_go(mut p: Pals) needs { ui.WindowHost } {
+    for i in 0..p.all.len() { p.all[i].sh.close() }
+    p.all = []
+}
+
+/// Everything about the friends in one turn of Vein's loop. Gives how long nothing more needs to be done for them.
+fn pals_turn(mut a: App, mut p: Pals, text: ui.OutlineText) -> u64 needs { std.sys.Clock, ui.WindowHost, Native, WinHandle } {
+    if a.friends.who is .Nobody && p.all.is_empty() { return 100000 }
+    let now = std.sys.Clock.now() / 1000000
+    for i in 0..2u64 {
+        let there: Option<u64> = .None
+        for k in 0..p.all.len() { if p.all[k].f.who == i { there = .Some(k) } }
+        if there is .Some(k) && !a.friends.who.has(i) { p.all[k].sh.close(); let _ = (try p.all.remove(k)).ok() }
+        if there is .None && a.friends.who.has(i) {
+            if p.art.is_empty() { p.art = friend_art() }
+            if pal_comes(a, i, now) is .Some(one) { p.all.push(move one) } else { a.friends.who = a.friends.who.without(i) }
+        }
+    }
+    if p.all.is_empty() { p.art = []; return 100000 }
+    let is = Scenery { light: a.paint().light, busy: !a.hauls.is_empty(), said: a.note != "", panes: a.panes.len() }
+    let word = friend_news(p.was, is)
+    p.was = is
+    let look = now >= p.look_at
+    if look { p.look_at = now + 1000 }
+    let wait = 1000u64
+    for k in 0..p.all.len() {
+        if word != "" { p.all[k].f.hear(word, now); p.all[k].s.paint = a.paint() }
+        let who = p.all[k].f.who
+        if pal_hears(mut p.all[k], mut p.ev, now, text) { a.friends.who = a.friends.who.without(who); wait = 1 }
+        if p.all[k].held {
+            if Native.friend(FRIEND_FOLLOW, bar_handle(p.all[k].sh)) != 1 { pal_drops(mut a, mut p.all[k], now) }
+            wait = std.num.min(wait, 8u64)
+        }
+        else if look {
+            let seen = Native.friend(FRIEND_SEEN, bar_handle(p.all[k].sh)) == 1
+            if seen != p.all[k].seen { p.all[k].seen = seen; if std.os.target() is .Windows { p.all[k].sh.set_visible(seen) }; p.all[k].fresh = true }
+            // A screen that was taken away leaves nobody behind.
+            if seen { let _ = Native.friend(FRIEND_KEEP, bar_handle(p.all[k].sh)) }
+        }
+        if p.all[k].s.away && now >= p.all[k].away_until { p.all[k].s.away = false; p.all[k].w.invalidate() }
+        if !p.all[k].seen { continue }
+        // Someone who is being carried looks surprised all the while.
+        if !(p.all[k].held && p.all[k].carried) || p.all[k].fresh {
+            if p.all[k].f.go(now, mut p.luck) { p.all[k].fresh = true }
+            wait = std.num.min(wait, p.all[k].f.rest(now))
+        }
+        if p.all[k].fresh {
+            p.all[k].fresh = false
+            let f = p.all[k].f
+            let dots = friend_picture(p.art, f.who, f.way, f.mood, f.moment)
+            if !dots.is_empty() { let old = p.all[k].s.image; p.all[k].s.image = p.all[k].sh.replace_image(old, dots.view_of(), ART_W * FINE, ART_H * FINE) }
+            p.all[k].w.invalidate()
+        }
+        pal_shows(mut p.all[k])
+    }
+    wait
+}
+
+fn pal_shows(mut p: Pal) needs { ui.WindowHost } {
+    let kind = p.w.step_host_with(p.s, mut p.sh, draw_friend)
+    if !(kind is .Idle) { let _ = p.sh.present(mut p.w, kind, false) }
+}
+
+/// What the mouse did to it. True when it was sent away.
+fn pal_hears(mut p: Pal, mut ev: buf<ui.engine.HostEvent>, now: u64, text: ui.OutlineText) -> bool needs { ui.WindowHost, Native, WinHandle } {
+    forget(mut ev)
+    let n = { let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32); p.sh.poll_window(0, mut into, mut p.w, text) }
+    let gone = false
+    for i in 0..n {
+        let e = ev[i]
+        let to = Foot { x: e.a.to_f32() / 16.0, y: e.b.to_f32() / 16.0 }
+        let right = friend_button(e.mods) == 1
+        if e.kind == ui.engine.EV_DOWN {
+            if right { p.s.away = true; p.away_until = now + AWAY_MS; p.w.invalidate() }
+            else if friend_button(e.mods) != 0 { continue }
+            else if p.s.away && to.y >= FRIEND_H - AWAY_H { gone = true }
+            else if Native.friend(FRIEND_GRAB, bar_handle(p.sh)) == 1 { p.held = true; p.carried = false }
+        }
+        else if e.kind == ui.engine.EV_RESIZE { p.w.invalidate() }
+    }
+    if p.held && !p.carried && Native.friend(FRIEND_MOVED, bar_handle(p.sh)) == 1 {
+        p.carried = true
+        p.s.away = false
+        p.f.soon_at = 0
+        p.f.way = AHEAD
+        p.f.feel(.Surprised, now, 1000000)
+        p.fresh = true
+    }
+    gone
+}
+
+/// Which button: 0 left, 1 right, 2 the middle one.
+pub fn friend_button(mods: u32) -> u32 { (mods >> ui.engine.BUTTON_SHIFT) & 3 }
+
+fn pal_drops(mut a: App, mut p: Pal, now: u64) needs { ui.WindowHost, Native, WinHandle } {
+    p.held = false
+    p.f.until = now
+    p.f.hear(if p.carried { "dropped" } else { "petted" }, now)
+    if !p.carried { return }
+    p.carried = false
+    let _ = Native.friend(FRIEND_KEEP, bar_handle(p.sh))
+    if p.sh.panel_origin() is .Some((x, y)) { a.friends.spots[p.f.who] = .Some(Foot { x, y }) }
+}
+
+// ---- the box where they are picked
+
+fn friend_box(a: App, mut v: ui.View<Msg>, c: Paint) {
+    let w: f32 = 500.0
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.35)) })
+    v.stack("friendveil", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        v.rect("veil", ui.Box { w: .Fill, h: .Fill, style: veil })
+        v.on_click(.Do(.Cancel))
+    }
+    let st = v.style(ui.Style { overlay: true, radius: 12.0, bg: .Some(c.raised), border_w: 1.0, border: .Some(c.line), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
+    v.col("friend", ui.Box { w: .Fill, h: .Fill, pad: at(ui.nonneg_f32((a.w - w) / 2.0), a.h * 0.2) }) { mut v =>
+        v.col("box", ui.Box { w: fixed(w), h: fixed(300.0), gap: 10.0, style: st, pad: ui.Insets.all(18.0) }) { mut v =>
+            line(mut v, "t", "A little friend", .Fill, 22.0, 15.0, ui.FACE_SEMIBOLD, c.text)
+            let soft = v.style(ui.Style { overlay: true, font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.soft) })
+            v.text_box("y", "Stands on your desktop while Vein runs. Drag it wherever you like. A right click on it sends it away.", .Fill, fixed(36.0), soft)
+            v.row("faces", ui.Box { w: .Fill, h: fixed(104.0), align: .Center, gap: 40.0, pad: at(116.0, 0.0) }) { mut v =>
+                for i in 0..a.friends.faces.len() { v.image("p$i", ui.Size { w: 96.0, h: 102.0 }, a.friends.faces[i]); v.decorative() }
+            }
+            v.row("who", ui.Box { w: .Fill, h: fixed(28.0), gap: 6.0 }) { mut v =>
+                for f in FRIENDS { chip(mut v, c, f.word(), match f { .Nobody => "Nobody", .Reaper => "The reaper", .Slime => "The slime", .Both => "Both" }, a.friends.who == f, .Hug, .Friend(f)) }
+            }
+            front_keys(mut v)
+            v.row("go", ui.Box { w: .Fill, h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.space()
+                big(mut v, c, "yes", "Done", true, .Do(.Cancel))
+            }
+        }
+    }
+}
+
+/// The faces are drawn once the box is open.
+fn friend_faces(mut a: App, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !(a.ask is .Friend) || !a.friends.faces.is_empty() { return false }
+    let art = friend_art()
+    for who in 0..2u64 {
+        let dots = friend_picture(art, who, AHEAD, .Idle, 0)
+        if dots.is_empty() { return false }
+        a.friends.faces.push(sh.upload_image(dots.view_of(), ART_W * FINE, ART_H * FINE))
+    }
+    true
+}

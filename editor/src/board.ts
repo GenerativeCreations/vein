@@ -1003,15 +1003,16 @@ window.VeinPart.board = async (name, bytes, frame: Frame): Promise<Surface> => {
       frame.touch()
     },
     more,
-    formats: isPdf ? ['png', 'jpg', 'txt'] : ['png', 'jpg', 'webp', 'pdf', 'psd', 'gif', 'bmp', 'tif', 'tga', 'qoi', 'ico'].filter((f) => f !== photo!.kind),
+    formats: isPdf ? ['png', 'jpg', 'txt'] : ['png', 'jpg', 'webp', 'pdf', 'psd', 'gif', 'bmp', 'tif', 'tga', 'qoi', 'avif', 'jxl', 'ico'].filter((f) => f !== photo!.kind),
     copyOnly: () => (refused ? 'png' : undefined),
+    saves: () => (photo?.scan?.to && photo.scan.kind === kindAs(extOf(frame.name)) && ids.get(state) ? photo.scan.to : undefined),
     async save(as) {
       if (typing || wording) finish()
       await settling
       if (document.activeElement instanceof HTMLElement && document.activeElement.classList.contains('field')) document.activeElement.blur()
       if (photo) {
         if (!as && !ids.get(state)) return bytes
-        const kind = as ?? (kindAs(extOf(name)) || photo.kind)
+        const kind = as ?? (kindAs(extOf(frame.name)) || photo.kind)
         // What can only be written as another kind leaves a copy when Vein closes.
         const fail = (e: unknown): never => { if (!as && kind !== 'psd' && kind !== 'psb') refused = true; throw e }
         if (!as && photo.scan && kind === photo.kind) return saveScan(photo, state.leaves, state.loops ?? photo.scan.loops).catch(fail)
@@ -1097,7 +1098,7 @@ window.VeinPart.board = async (name, bytes, frame: Frame): Promise<Surface> => {
     focus: () => el.focus({ preventScroll: true }),
     close() { closed = true; playing?.stop(); watch.disconnect(); peek.disconnect(); removeEventListener('keydown', keys); removeEventListener('copy', onCopy); removeEventListener('cut', onCopy); removeEventListener('paste', onPaste); removeEventListener('blur', away); grow.disconnect(); for (const s of sources) void s.doc.loadingTask.destroy() },
   }
-  const kindAs = (e: string) => ({ jpeg: 'jpg', jpe: 'jpg', jfif: 'jpg', tiff: 'tif', pgm: 'ppm', pbm: 'ppm', pnm: 'ppm', pam: 'ppm', cur: 'ico' } as Record<string, string>)[e] ?? e
+  const kindAs = (e: string) => ({ jpeg: 'jpg', jpe: 'jpg', jfif: 'jpg', tiff: 'tif', pgm: 'ppm', pbm: 'ppm', pnm: 'ppm', pam: 'ppm', cur: 'ico', heif: 'heic' } as Record<string, string>)[e] ?? e
   function refillAll() { for (const l of state.leaves) { const v = views.get(l.id); if (v) for (const i of v.form.querySelectorAll<HTMLInputElement>('[data-f]')) if (state.values[i.dataset.f!] === undefined) { v.key = ''; void fresh(l); break } } refill() }
   let sought = '', texts: Promise<{ s: string; x: number; y: number; w: number; h: number }[][]> | null = null, textsFor: Leaf[] | null = null
   async function search(q: Find, step: number) {

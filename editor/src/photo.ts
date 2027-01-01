@@ -4,7 +4,10 @@ import { PDFDocument } from '@cantoo/pdf-lib'
 import { around, canvas, copyOf, ctxOf, draw, flat, soft, thing, type Group, type Leaf, type Pixels, type Thing } from './draw'
 import { extOf, type Bytes } from './kit'
 import { BLEND, drawn, groupMask, groupsOf, paint, pathOf, type Paint } from './layers'
+import { openDds } from './dds'
 import { gif, openGif } from './gif'
+import { avif, jxl, openAvif, openHeic, openJxl, openRaw } from './later'
+import { openExr, openHdr } from './light'
 import { moving, newPng, openPng } from './png'
 import { movingWebp, openWebp, stillWebp } from './webp'
 import { openIcon, openNet, openQoi, openTga, icons, qoi, tga, type IconPart } from './rasters'
@@ -26,7 +29,7 @@ type Kept = Layer & { asRead?: Layer['rawData']; hollow?: boolean; blendKey?: st
 
 export async function openPhoto(name: string, bytes: Bytes): Promise<Photo> {
   if (bytes[0] === 0x38 && bytes[1] === 0x42) return openPsd(bytes)
-  const e = extOf(name), kind = (e === 'tga' && !/png|jpg|gif|tif/.test(kindOf(bytes)) ? 'tga' : kindOf(bytes)) || e, scan = scanOf(kind, bytes)
+  const e = extOf(name), kind = /^(cr2|nef|x3f)$/.test(e) && !/^(jpg|png)$/.test(kindOf(bytes)) ? e : (e === 'tga' && !/png|jpg|gif|tif/.test(kindOf(bytes)) ? 'tga' : kindOf(bytes)) || e, scan = await scanOf(kind, bytes)
   if (scan) {
     const leaves = scan.list.map((p, i): Leaf => ({ id: i + 1, w: p.w, h: p.h, back: scan.solid ? undefined : 'see', things: [], of: i, wait: p.wait })), photo = { kind: scan.kind, leaves, scan }
     await unfold(photo, leaves[0]); return photo
@@ -62,10 +65,10 @@ async function bare(b: Uint8Array, w: number, h: number): Promise<Uint8ClampedAr
 const pixelsOf = (c: Uint8ClampedArray, w: number, h: number): Pixels => { const n = canvas(w, h); ctxOf(n).putImageData(new ImageData(c as Uint8ClampedArray<ArrayBuffer>, w, h), 0, 0); return n }
 /** What went wrong in words of Vein. A damaged file trips readers in ways that say nothing to a person. */
 const plainly = (e: unknown) => (e instanceof Error && e.name === 'Error' && /^[A-Z].*\.$/.test(e.message) ? e : new Error('This picture is damaged and did not open.'))
-function scanOf(kind: string, b: Bytes): Scan | null {
-  try { const s = scanned(kind, b); return s && { ...s, open: async (i) => { try { return await s.open(i) } catch (e) { throw plainly(e) } } } } catch (e) { throw plainly(e) }
+async function scanOf(kind: string, b: Bytes): Promise<Scan | null> {
+  try { const s = await scanned(kind, b); return s && { ...s, open: async (i) => { try { return await s.open(i) } catch (e) { throw plainly(e) } } } } catch (e) { throw plainly(e) }
 }
-function scanned(kind: string, b: Bytes): Scan | null {
+function scanned(kind: string, b: Bytes): Scan | null | Promise<Scan> {
   switch (kind) {
     case 'tif': case 'tiff': return openTiff(b, see)
     case 'tga': return openTga(b)
@@ -74,6 +77,13 @@ function scanned(kind: string, b: Bytes): Scan | null {
     case 'gif': return openGif(b)
     case 'webp': return openWebp(b, see, (c, w, h) => blob(pixelsOf(c, w, h), 'image/webp', 0.95).catch(() => null))
     case 'ppm': case 'pgm': case 'pbm': case 'pnm': case 'pam': return openNet(b)
+    case 'hdr': return openHdr(b)
+    case 'exr': return openExr(b)
+    case 'dds': return openDds(b)
+    case 'avif': return openAvif(b, see)
+    case 'jxl': return openJxl(b, see)
+    case 'heic': case 'heif': return openHeic(b, see)
+    case 'cr2': case 'nef': case 'x3f': return openRaw(kind, b, see)
     case 'ico': case 'cur': return openIcon(b, see, newPng)
   }
   return null
@@ -128,7 +138,7 @@ async function sheets(leaves: Leaf[], p?: Photo, paper = '', all = false): Promi
 }
 function kindOf(b: Uint8Array): string {
   const s = String.fromCharCode(...b.subarray(0, 12))
-  return s.startsWith('\x89PNG') ? 'png' : s.startsWith('\xff\xd8\xff') ? 'jpg' : s.startsWith('GIF8') ? 'gif' : s.startsWith('RIFF') && s.endsWith('WEBP') ? 'webp' : s.startsWith('BM') ? 'bmp' : /^\0\0[\x01\x02]\0[^\0]/.test(s) ? 'ico' : /^(II[*+]\0|MM\0[*+])/.test(s) ? 'tif' : s.startsWith('qoif') ? 'qoi' : /^P[1-7]\s/.test(s) ? 'ppm' : ''
+  return s.startsWith('\x89PNG') ? 'png' : s.startsWith('\xff\xd8\xff') ? 'jpg' : s.startsWith('GIF8') ? 'gif' : s.startsWith('RIFF') && s.endsWith('WEBP') ? 'webp' : s.startsWith('BM') ? 'bmp' : /^\0\0[\x01\x02]\0[^\0]/.test(s) ? 'ico' : /^(II[*+]\0|MM\0[*+])/.test(s) ? 'tif' : s.startsWith('qoif') ? 'qoi' : /^P[1-7]\s/.test(s) ? 'ppm' : s.startsWith('#?') ? 'hdr' : s.startsWith('v/1\x01') ? 'exr' : s.startsWith('DDS ') ? 'dds' : /^....ftypavi[fs]/s.test(s) ? 'avif' : /^....ftyp(hei[cxms]|hev[cx])/s.test(s) ? 'heic' : /^(\xff\x0a|\0\0\0\x0cJXL )/.test(s) ? 'jxl' : ''
 }
 
 function openPsd(bytes: Bytes): Photo {
@@ -294,10 +304,11 @@ export async function savePhoto(l: Leaf, kind: string, old: Bytes | null, psd?: 
   if (film && kind === 'webp') return movingWebp(await anew(all), () => new Uint8ClampedArray(), loops)
   if (kind === 'psd' || kind === 'psb') return savePsd(l, psd, kind === 'psb')
   const solid = /^(jpe?g|jpe|jfif|bmp)$/.test(kind), c = flat(l, 1, null, l.things, solid ? '#ffffff' : '')
+  if (kind === 'avif' || kind === 'jxl') return (kind === 'avif' ? avif : jxl)(ctxOf(c).getImageData(0, 0, c.width, c.height).data, c.width, c.height)
   if (kind === 'pdf') { const d = await PDFDocument.create(); for (const q of all) { if (p) await unfold(p, q); const g = d.addPage([q.w * 0.75, q.h * 0.75]), i = await d.embedPng(await blob(q === l ? c : flat(q, 1, null), 'image/png')); g.drawImage(i, { x: 0, y: 0, width: q.w * 0.75, height: q.h * 0.75 }) } return (await d.save()) as Bytes }
   if (kind === 'bmp') return bmp(c)
   if (kind === 'ico') return icons(await iconSizes(c, p?.scan?.what === 'Size' ? [c.width] : [256, 128, 64, 48, 32, 24, 16].filter((n) => n <= Math.max(c.width, c.height) || n === 16)))
-  if (/^jp/.test(kind) || kind === 'jfif') { const b = await blob(c, 'image/jpeg', 0.95); return old && old[0] === 0xff ? keepJpeg(b, old) : b }
+  if (/^jp/.test(kind) || kind === 'jfif') { const b = await blob(c, 'image/jpeg', 0.95); const was = p?.scan?.from ?? old; return was && was[0] === 0xff ? keepJpeg(b, was) : b }
   if (kind === 'webp') return blob(c, 'image/webp', 0.95).catch(() => stillWebp(ctxOf(c).getImageData(0, 0, c.width, c.height).data, c.width, c.height))
   if (kind === 'png') return newPng(ctxOf(c).getImageData(0, 0, c.width, c.height).data, c.width, c.height)
   throw new Error(`Vein cannot write ${kind.toUpperCase()} pictures. Save a copy as PNG instead, under "All tools".`)

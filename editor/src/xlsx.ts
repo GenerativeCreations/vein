@@ -10,7 +10,7 @@ import type { Cell, Chart, Data } from './chart'
 import { dropPivot, readPivots, writePivot, type Around } from './pivotxml'
 import type { Column, Pivot } from './pivot'
 import { readTables, tableLook, type Table } from './tables'
-import { fontsLike } from './fonts'
+import { digitOf, fontsLike, shade } from './fonts'
 import { Studio } from './worddraw'
 import { h } from './kit'
 
@@ -29,7 +29,7 @@ export interface Spark { cell: string; f: string; type: string; main: string; wi
 interface Seen { auto?: string; v: unknown; f: string; s: unknown; p: string; e: Element }
 /** A rule as the file has it, for as long as nobody changes it. */
 interface Kept { e: Element; json: string; style: string; top: string; more: boolean; from: string }
-interface Sheet { /** The sheet's old drawing: notes and controls. */ old: string; things: Element[]; notes: Map<string, string>; kept: Map<string, Kept>; tables: Table[];  id: string; name: string; path: string; rid: string; node: Element; first: string; seen: Seen[]; colors: Element[]; rules: string; checks: string; filter: string; drawing: string; floats: Marks }
+interface Sheet { /** Long runs of columns: the last one that is shown, where the run ends, and what it looks like. */ tails: { at: number; to: number; was: string }[]; /** The sheet's old drawing: notes and controls. */ old: string; things: Element[]; notes: Map<string, string>; kept: Map<string, Kept>; tables: Table[];  id: string; name: string; path: string; rid: string; node: Element; first: string; seen: Seen[]; colors: Element[]; rules: string; checks: string; filter: string; drawing: string; floats: Marks }
 
 export const col = (n: number): string => { let s = ''; for (n++; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s }
 export const cellRef = (r: number, c: number) => col(c) + (r + 1)
@@ -46,6 +46,10 @@ export class Xlsx {
   pack: Package
   book: IWorkbookData
   moves: Move[] = []
+  /** Copied sheets, and what each is a copy of. */
+  copies = new Map<string, string>()
+  /** The file as it stands before anything is written into it. Only while saving. */
+  private start: { pack: Package; sheets: Sheet[] } | null = null
   /** Some formula has no answer in the file, so all of them are worked out on opening. */
   blank = false
   /** The pivot tables the file came with. */
@@ -82,7 +86,7 @@ export class Xlsx {
     for (const node of kids(kid(wb.documentElement, 'sheets'))) {
       const rid = att(node, 'id') ?? '', r = rels.get(rid)
       if (!r || r.type !== 'worksheet' || !this.pack.has(r.target)) continue
-      const s: Sheet = { id: 's' + this.sheets.length, name: att(node, 'name') ?? '', path: r.target, rid, node, first: '', seen: [], colors: [], rules: '', checks: '', filter: '', drawing: '', floats: new Map(), kept: new Map(), tables: [], old: '', things: [], notes: new Map() }
+      const s: Sheet = { id: 's' + this.sheets.length, name: att(node, 'name') ?? '', path: r.target, rid, node, first: '', tails: [], seen: [], colors: [], rules: '', checks: '', filter: '', drawing: '', floats: new Map(), kept: new Map(), tables: [], old: '', things: [], notes: new Map() }
       const x = this.pack.xml(s.path)!.documentElement
       this.sheets.push(s)
       this.book.sheetOrder.push(s.id)
@@ -186,8 +190,9 @@ export class Xlsx {
     let lastRow = 0, lastCol = 0
     for (const c of kids(kid(x, 'cols'))) {
       const a = +(att(c, 'min') ?? 1) - 1, b = Math.min(+(att(c, 'max') ?? 1) - 1, 16383), w = att(c, 'width'), st = att(c, 'style')
-      if (b - a > 1000 && !yes(att(c, 'hidden'))) { for (let i = a; i < Math.min(b, a + 60); i++) cols[i] = { w: Math.round(+(w ?? 9) * this.digit) }; continue }
-      for (let i = a; i <= Math.min(b, a + 2000); i++) cols[i] = { ...(w && { w: Math.round(+w * this.digit) }), ...(yes(att(c, 'hidden')) && { hd: 1 }), ...(st && +st && { s: 'x' + st }) }
+      // Of a run to the end of the sheet only the front is shown. The rest is put back when the sheet is written.
+      const long = b - a > 1000, top = Math.min(b, a + (!long ? 1000 : yes(att(c, 'hidden')) ? 2000 : 59)); if (top < b) s.tails.push({ at: top, to: b, was: `${w ? Math.round(+w * this.digit) : undefined}|${yes(att(c, 'hidden')) ? 1 : undefined}|${st && +st ? +st : 0}` })
+      for (let i = a; i <= top; i++) cols[i] = { ...(w && { w: Math.round(+w * this.digit) }), ...(yes(att(c, 'hidden')) && { hd: 1 }), ...(st && +st && { s: 'x' + st }) }
       if (b < 2000) lastCol = Math.max(lastCol, b)
     }
     const links = new Map<string, string>(), out = this.pack.rels(s.path)
@@ -220,7 +225,8 @@ export class Xlsx {
           if (fe.textContent) cell.f = '=' + plainF(fe.textContent)
           if (att(fe, 't') === 'array' && att(fe, 'ref')) { cell.ref = att(fe, 'ref'); cell.ft = 2 }
         }
-        if (sx && +sx) cell.s = 'x' + sx
+        // A cell that says nothing is plain, even where its row or column is not.
+        if (sx && +sx) cell.s = 'x' + sx; else if (rd.s || cols[c]?.s) cell.s = 'x0'
         if (!Object.keys(cell).length) continue
         if (fe && v === null) this.blank = true
         const url = links.get(cellRef(r, c))
@@ -291,6 +297,14 @@ export class Xlsx {
       return { ...plain, ...s, ...o, ...(s.bd && o.bd && { bd: { ...s.bd, ...o.bd } }) }
     }
     return null
+  }
+  /** The book with what its tables give their cells written on the cells themselves, for files that know no such tables. */
+  plain(book: IWorkbookData) {
+    for (const id of book.sheetOrder) {
+      const w = book.sheets[id] as IWorksheetData, D = (w.cellData ??= {}) as unknown as Record<number, Record<number, ICellData>>
+      for (const [, g] of this.places(id)) for (let r = g.startRow; r <= Math.min(g.endRow, g.startRow + 100000); r++) for (let c = g.startColumn; c <= g.endColumn; c++) { const x = D[r]?.[c], own = typeof x?.s === 'string' ? book.styles[x.s] : x?.s, s = this.tabled(id, r, c, own as never); if (s) (D[r] ??= {})[c] = { ...x, s: s as never } }
+    }
+    return book
   }
   private placed: { n: number; at: Map<string, [Table, IRange][]> } = { n: -1, at: new Map() }
   private places(sheet: string): [Table, IRange][] {
@@ -498,6 +512,7 @@ export class Xlsx {
       },
       formula: (p) => { const i = p.lastIndexOf('!'), n = nameOf(p.slice(0, i)); return `${/^[A-Za-z_\u0080-\uffff][\w.\u0080-\uffff]*$/.test(n) && !/^[A-Za-z]{1,3}\d+$/.test(n) ? n : `'${n.replace(/'/g, "''")}'`}!${p.slice(i + 1)}` },
       look: (d) => (book ? cellsOf(book, d) : []),
+      origin: (id) => { const s = this.start?.sheets.find((q) => q.floats.has(id)), m = /-f(\d+)$/.exec(id), e = s && m ? kids(this.start!.pack.xml(s.drawing)?.documentElement)[+m[1]] : undefined; return e ? { e, path: s!.drawing, pack: this.start!.pack, was: s!.floats.get(id)! } : null },
     }
   }
   /** A color the way drawings write it: plain, or one of the theme's made lighter or darker. */
@@ -535,12 +550,12 @@ export class Xlsx {
       const old = new Map(this.sheets.map((s) => [s.id, s])), nodes: Element[] = []
       let changed = this.moves.length > 0
       for (const m of this.moves) this.shift(m)
-      this.renamed(book)
+      this.renamed(book); this.start = { pack: this.pack.copy(), sheets: this.sheets.map((s) => ({ ...s })) }
       const floats = res('SHEET_DRAWING_PLUGIN') as unknown as Floats
       for (const id of book.sheetOrder) {
         const now = book.sheets[id] as IWorksheetData
         let s = old.get(id)
-        if (!s) { s = this.addSheet(id, now.name); changed = true }
+        if (!s) { s = this.addSheet(id, now.name, this.first(id)); changed = true }
         const node = s.node
         node.setAttribute('name', now.name)
         if (now.hidden) node.setAttribute('state', now.hidden === 2 ? 'veryHidden' : 'hidden'); else node.removeAttribute('state')
@@ -579,7 +594,9 @@ export class Xlsx {
       }
       // A pivot table nobody changed is the same object still, and keeps its parts.
       for (const o of olds) { dropPivot(this.around(book), old.get(o.sheet)!.path, o.from!); changed = true }
-      for (const p0 of pivots?.all ?? []) if (!this.pivots.includes(p0)) { const p = this.pivot(p0), s = p && this.sheets.find((q) => q.id === p.sheet); if (p && s) { writePivot(this.around(book), p, s.path, pivots!.data(p0)); changed = true } }
+      for (const p0 of pivots?.all ?? []) if (!this.pivots.includes(p0)) { const p = this.pivot(p0), s = p && this.sheets.find((q) => q.id === p.sheet); if (p && s) { const had = new Set(this.pack.order); writePivot(this.around(book), p, s.path, pivots!.data(p0)); changed = true
+        // A file of another program finds its own table again by this.
+        const o = p0.from ? this.start?.pack.xml(p0.from)?.documentElement : undefined, m = [...(o?.attributes ?? [])].find((a) => a.namespaceURI?.startsWith('urn:vein') && a.localName === 'o'), part = m && this.pack.order.find((q) => !had.has(q) && /^xl\/pivotTables\/[^/]+\.xml$/.test(q)); if (m && part) { const d = this.pack.xml(part)!; d.documentElement.setAttributeNS(m.namespaceURI, 'v:like', m.value); this.pack.put(part, d) } } }
       this.writeNames(res('SHEET_DEFINED_NAME_PLUGIN') as never)
       if (changed) {
         const calc = [...this.pack.rels(WB).values()].find((r) => r.type === 'calcChain')
@@ -592,6 +609,7 @@ export class Xlsx {
       } else if (this.made.size !== made.size) this.pack.put('xl/styles.xml', this.styles)
       return this.pack.pack()
     } finally {
+      this.start = null
       this.pack.files = files; this.pack.order = order; this.styles = styles; this.made = made
       // The entries in the list of sheets are looked up again in the copy that was put aside.
       const back = kids(kid(wb.documentElement, 'sheets'))
@@ -600,7 +618,9 @@ export class Xlsx {
       this.wb = wb
     }
   }
-  private addSheet(id: string, name: string): Sheet {
+  /** The sheet of the file a copied sheet began as. */
+  private first(id: string): Sheet | undefined { let at: string | undefined = id; for (let i = 0; at && i < 99; i++) { at = this.copies.get(at); const s = this.start?.sheets.find((q) => q.id === at); if (s) return s } return undefined }
+  private addSheet(id: string, name: string, like?: Sheet): Sheet {
     let n = 1
     while (this.pack.has(`xl/worksheets/sheet${n}.xml`)) n++
     const path = `xl/worksheets/sheet${n}.xml`
@@ -610,7 +630,12 @@ export class Xlsx {
     const node = this.wb.createElementNS(NS.s, 'sheet'), list = kid(this.wb.documentElement, 'sheets')!
     node.setAttribute('name', name); node.setAttribute('sheetId', String(Math.max(0, ...kids(list).map((e) => +(att(e, 'sheetId') ?? 0))) + 1)); node.setAttributeNS(NS.r, 'r:id', rid)
     list.append(node)
-    const s: Sheet = { id, name, path, rid, node, first: '', seen: [], colors: [], rules: '[]', checks: '[]', filter: 'null', drawing: '', floats: new Map(), kept: new Map(), tables: [], old: '', things: [], notes: new Map() }
+    // Paper, margins, what is printed above and below, and protection come along with a copy.
+    if (like && this.start) {
+      const d = this.pack.xml(path)!; for (const k of kids(this.start.pack.xml(like.path)?.documentElement)) if (/^(sheetPr|sheetProtection|protectedRanges|printOptions|pageMargins|pageSetup|headerFooter|rowBreaks|colBreaks)$/.test(k.localName)) { const c = d.importNode(k, true) as Element; c.removeAttribute('codeName'); c.removeAttributeNS(NS.r, 'id'); place(d.documentElement, c, SHEET) } this.pack.put(path, d)
+      for (const a of like.node.attributes) if (a.namespaceURI?.startsWith('urn:vein')) node.setAttributeNS(a.namespaceURI, 'v:like', a.value)
+    }
+    const s: Sheet = { id, name, path, rid, node, first: '', tails: [], seen: [], colors: [], rules: '[]', checks: '[]', filter: 'null', drawing: '', floats: new Map(), kept: new Map(), tables: [], old: '', things: [], notes: new Map() }
     this.sheets.push(s)
     return s
   }
@@ -671,6 +696,7 @@ export class Xlsx {
           if (kid(e, 'f') && att(kid(e, 'f'), 't') === 'shared') { const n = el('f'); n.textContent = fileF(f); kid(e, 'f')!.replaceWith(n) }
         } else {
           e = el('c', { r: cellRef(r, c) })
+          for (const a of o?.e.attributes ?? []) if (a.namespaceURI?.startsWith('urn:vein')) e.setAttributeNS(a.namespaceURI, a.name, a.value)
           if (f) { const n = el('f'); n.textContent = fileF(f); if (cell.ref && cell.ft === 2) { n.setAttribute('t', 'array'); n.setAttribute('ref', String(cell.ref)) } e.append(n) }
           if (v !== null && v !== undefined && v !== '') {
             if (cell.t === 3 || typeof v === 'boolean') { e.setAttribute('t', 'b'); const n = el('v'); n.textContent = v && v !== '0' ? '1' : '0'; e.append(n) }
@@ -681,7 +707,11 @@ export class Xlsx {
         }
         const url = cell.p?.body?.customRanges?.find((q) => q.rangeType === 0)?.properties?.url as string | undefined
         if (url) urls.set(cellRef(r, c), url)
-        const k = this.styleOf((o?.auto !== undefined && o.auto === JSON.stringify(cell.s ?? null) ? o.s : cell.s) as typeof cell.s, book)
+        const own = (o?.auto !== undefined && o.auto === JSON.stringify(cell.s ?? null) ? o.s : cell.s) as typeof cell.s
+        // What was typed into a row or column with a look of its own looks that way.
+        let k = this.styleOf(own ?? ((ri.s ?? (now.columnData as unknown as Record<number, { s?: unknown }> | undefined)?.[c]?.s) as typeof cell.s), book)
+        // Two looks can be the same to the grid and not in the file. The cell keeps the one it had.
+        const k0 = +(att(o?.e, 's') ?? 0); if (o && k !== k0 && this.known[k0] && this.known[k] && JSON.stringify(this.known[k0]) === JSON.stringify(this.known[k])) k = k0
         if (k) e.setAttribute('s', String(k)); else e.removeAttribute('s')
         if (!e.childElementCount && !k) continue
         row.append(e); maxC = Math.max(maxC, c)
@@ -693,6 +723,7 @@ export class Xlsx {
     const dim = kid(x, 'dimension'); if (dim) dim.setAttribute('ref', ref({ startRow: 0, startColumn: 0, endRow: maxR, endColumn: maxC }))
     // Columns.
     const cd = (now.columnData ?? {}) as unknown as Record<number, { w?: number; hd?: number; s?: unknown }>, cols = el('cols')
+    const tails = s.tails.map((t) => { let at = t.at; for (const m of this.moves) if (m.sheet === s.id && !m.row && at >= m.at) at = !m.gone ? at + m.count : at >= m.at + m.count ? at - m.count : m.at - 1; return { ...t, at, to: t.to >= 16383 ? t.to : t.to + at - t.at } })
     let run: Element | null = null, sig = '', end = -2
     for (const i of Object.keys(cd).map(Number).sort((a, b) => a - b)) {
       const c = cd[i]
@@ -701,6 +732,7 @@ export class Xlsx {
       if (run && key === sig && end === i - 1) run.setAttribute('max', String(i + 1))
       else { run = el('col', { min: i + 1, max: i + 1, width: Math.round(((c.w ?? now.defaultColumnWidth ?? 64) / this.digit) * 1000) / 1000, customWidth: 1 }); if (c.hd) run.setAttribute('hidden', '1'); if (st) run.setAttribute('style', String(st)); cols.append(run) }
       sig = key; end = i
+      const t = tails.find((q) => q.at === i); if (t && t.was === `${c.w}|${c.hd || undefined}|${st || 0}` && cd[i + 1] === undefined) { let to = t.to; while (to > i && Object.keys(cd).some((k) => +k > i && +k <= to)) to = Math.min(...Object.keys(cd).map(Number).filter((k) => k > i)) - 1; run.setAttribute('max', String(to + 1)) }
     }
     if (cols.childElementCount) place(x, cols, SHEET); else kid(x, 'cols')?.remove()
     kid(x, 'mergeCells')?.remove()
@@ -933,24 +965,8 @@ const plainF = (f: string) => f.replace(/_xlfn\.(_xlws\.)?/g, '').replace(/_xlpm
 const NEW = /(?<![\w.])(XLOOKUP|XMATCH|UNIQUE|SEQUENCE|RANDARRAY|LET|LAMBDA|TEXTJOIN|CONCAT|IFS|SWITCH|MAXIFS|MINIFS|SORTBY|VSTACK|HSTACK|TOCOL|TOROW|WRAPROWS|WRAPCOLS|TAKE|DROP|CHOOSECOLS|CHOOSEROWS|EXPAND|TEXTSPLIT|TEXTBEFORE|TEXTAFTER|MAP|REDUCE|SCAN|BYROW|BYCOL|MAKEARRAY|ISOMITTED|IFNA|XOR|DAYS|FORMULATEXT|ISFORMULA|NUMBERVALUE|SHEET|SHEETS|UNICHAR|UNICODE|STDEV\.S|STDEV\.P|VAR\.S|VAR\.P|MODE\.SNGL|PERCENTILE\.INC|PERCENTILE\.EXC|QUARTILE\.INC|QUARTILE\.EXC|RANK\.EQ|RANK\.AVG|NORM\.DIST|NORM\.INV|CEILING\.MATH|FLOOR\.MATH|FORECAST\.LINEAR)\(/g
 /** A formula as Excel stores it: newer functions carry a prefix, or older versions call them unknown. */
 const fileF = (f: string) => f.replace(/^=/, '').split(/("(?:[^"]|"")*")/).map((p, i) => (i % 2 ? p : p.replace(NEW, '_xlfn.$1(').replace(/(?<![\w.])(SORT|FILTER)\(/g, '_xlfn._xlws.$1('))).join('')
-function digitOf(r: Element): number {
-  const x = kids(kid(r, 'cellStyleXfs'))[0] ?? kids(kid(r, 'cellXfs'))[0], f = kids(kid(r, 'fonts'))[+(att(x ?? null, 'fontId') ?? 0)] ?? null, size = +(att(kid(f, 'sz'), 'val') ?? 11), name = att(kid(f, 'name'), 'val') ?? 'Calibri'
-  const c = document.createElement('canvas').getContext('2d')!
-  c.font = `${(size * 4) / 3}px "${name.replace(/["\\]/g, '')}"${fontsLike(name)}`
-  return Math.max(4, Math.round(c.measureText('0').width)) || 7
-}
 const pickText = (s: Style): IStyleData => ({ ff: s.ff, fs: s.fs, vt: 3 })
 const value = (e: Element, n: string, type: string | null) => { const t = kid(e, n)?.textContent; if (t === undefined || t === null || t === '') return undefined; const m = /^"(.*)"$/s.exec(t); return type === 'list' && m ? m[1].replace(/""/g, '"') : /^-?[\d.]+$/.test(t) ? t : '=' + t }
-function shade(c: string, t: number): string {
-  let [r, g, b] = [0, 2, 4].map((i) => parseInt(c.slice(i, i + 2), 16) / 255)
-  const hi = Math.max(r, g, b), lo = Math.min(r, g, b), d = hi - lo
-  let l = (hi + lo) / 2
-  const s = d ? d / (1 - Math.abs(2 * l - 1)) : 0, h = !d ? 0 : hi === r ? ((g - b) / d + 6) % 6 : hi === g ? (b - r) / d + 2 : (r - g) / d + 4
-  l = t < 0 ? l * (1 + t) : l * (1 - t) + t
-  const k = (1 - Math.abs(2 * l - 1)) * s, x = k * (1 - Math.abs((h % 2) - 1)), m = l - k / 2
-  ;[r, g, b] = h < 1 ? [k, x, 0] : h < 2 ? [x, k, 0] : h < 3 ? [0, k, x] : h < 4 ? [0, x, k] : h < 5 ? [x, 0, k] : [k, 0, x]
-  return [r, g, b].map((v) => Math.round((v + m) * 255).toString(16).padStart(2, '0')).join('')
-}
 /** What counts as a change to a sheet: not where it is scrolled, and not what the grid adds by itself. */
 function shapeOf(s: Partial<IWorksheetData> | undefined): unknown {
   if (!s) return null

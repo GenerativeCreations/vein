@@ -116,6 +116,7 @@ fn run(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, s
     let turn = Turn { me: (try std.sys.Process.self_path()).ok() ?? "" }
     let hwnd = if std.os.target() is .Windows { WinHandle.hwnd_of(sh.host_handle()) } else { sh.host_handle() }
     a.native = Native.ready(hwnd) == 1
+    a.befriends = Native.friend(FRIEND_THERE, 0) == 1
     a.hears = Ear.state() != EAR_NO_LIBRARY
     turn.window = hwnd
     a.folders = Native.folders(0) == 1
@@ -148,6 +149,7 @@ fn run(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, s
     a.past = if quiet || turn.config == "" { Past {} } else { read_past((try std.sys.Fs.read_text(past_file(turn))).ok() ?? "") }
     a.kept = if quiet || turn.config == "" { "" } else { join(parent_of(turn.config), "versions") }
     clear_kept(a)
+    if a.kept != "" { let b = std.bytes.of_str(a.kept); Native.keep_place(b.view_of()) }
     a.bench.me = turn.me.clone()
     a.bench.dir = if turn.config != "" { parent_of(turn.config) } else { "" }
     a.next = a.past.free_id()
@@ -173,6 +175,8 @@ fn run(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, s
     bar.real = turn.config != ""
     bind(mut a, mut bar, mut turn, true)
     if o.quiet { a.quick.away = true; let _ = Native.quick(QUICK_HIDDEN, 0); if !a.quick.live { show_vein(mut a, mut sh) } }
+    let pals = open_pals()
+    let rest = 0u64
     let busy = true
     let open = true
     let asks: std.sync.Channel<Trip> = std.sync.Channel.new(4)
@@ -181,7 +185,7 @@ fn run(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, s
         let maker = fork { while (try asks.recv()).ok() is .Some(e) { let _ = backs.try_send(run_trip(move e)) } }
         while open {
             let wait: u64 = if busy || !a.hauls.is_empty() { 8 } else if a.quick.open { 16 } else if a.voice.on || a.voice.fetch == FETCH_RUNNING { 30 } else if turn.away > 0 { 30 } else if turn.deep.busy(a) || turn.agents.busy(std.sys.Clock.now()) || unpacking(a) || (a.ask is .Room && a.space.state == ROOM_LOOKING) { 40 } else if playing(a) || turn.agents.there() || !turn.steps.is_empty() { 100 } else { 500 }
-            open = listen(mut sh, wait, mut ev, mut w, mut a, text)
+            open = listen(mut sh, std.num.min(wait, rest), mut ev, mut w, mut a, text)
             bar_listen(mut a, mut bar, text)
             if came(ev, ui.EV_REOPEN) is .Some(_) { a.quick.todo.push(.Front) }
             if !open {
@@ -204,14 +208,16 @@ fn run(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, s
             if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
             place_guests(a, w)
             bar_show(a, mut bar)
+            rest = pals_turn(mut a, mut pals, text)
             if a.renew.again && !a.bench.shutting { turn.staying = false; if !close_up(mut a) { break } }
             if a.bench.shutting && !a.closing() {
-                if a.bench.desks.is_empty() {
+                if a.bench.desks.is_empty() && a.pack_end != 3 {
                     if !turn.staying { break }
                     put_away(mut a, mut sh, mut turn)
                 }
                 // Something could not be saved, so Vein stays and says so.
                 a.bench.shutting = false
+                a.pack_end = 0
                 a.renew.again = false
             }
         }
@@ -229,11 +235,14 @@ fn run(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, s
         for _ in 0..500u64 { if Native.carried(mut b, mut t) != 1 { break }; std.sys.Clock.sleep(std.time.millis(10)) }
         if a.hauls[0].node == NOWHERE { record(mut a, if a.hauls[0].moving { .Moved } else { .Copied }, a.hauls[0].steps) }
     }
+    for (path, kept) in a.repacked.entries() { record_edit(mut a, path, kept) }
+    if !a.repacked.is_empty() { thin_kept(a) }
     save_past(mut a, turn)
     // From the next start on, a tag missing in Finder was taken off there.
     if std.os.target() is .MacOs { a.linked = true }
     // Spotlight has its shortcut back while Vein is not there to answer it.
     if a.quick.owes && bar.real && Native.quick(QUICK_SPOTLIGHT_ON, 0) == 1 { a.quick.owes = false }
+    pals_go(mut pals)
     bar.sh.close()
     save_settings(a, mut turn)
     Brain.fetch(0)
@@ -378,7 +387,7 @@ fn step_msg(a: App, step: str) -> Msg {
         "hidden" => .Do(.Hidden), "trail" => .Do(.Trail), "next" => .Do(.NextPane), "rename" => .Do(.Rename), "delete" => .Do(.Delete)
         "end" => .Do(.End), "all" => .Do(.SelectAll), "right" => .Do(.CursorRight), "copy" => .Do(.Copy), "paste" => .Do(.Paste)
         "ok" => .Do(.Confirm), "cancel" => .Do(.Cancel), "find" => .Do(.Find), "filter" => .Do(.Filter), "pin" => .Do(.Pin), "talk" => .Do(.Talk), "talkhere" => .Do(.TalkHere), "searchweb" => .Do(.SearchWeb), "fetchear" => .Do(.FetchEar), "suggest" => .Do(.Suggest), "fetch" => .Do(.Fetch), "fetchweb" => .Do(.FetchWeb), "strip" => .Do(.Strip), "blur" => .Do(.Blur), "show" => .Do(.Uncover), "web" => .Do(.Web), "page" => .Do(.AsPage), "path" => .Do(.Path), "list" => .Do(.AsList), "both" => .Do(.AsBoth), "columns" => .Do(.AsCols), "info" => .Do(.Properties), "compress" => .Do(.Compress), "recents" => .Do(.Recents), "bin" => .Do(.Bin), "even" => .Do(.Even), "large" => .Do(.Wing), "swap" => .Do(.WingFlip), "front" => .Front(rest.parse_u64() ?? 0), "full" => .Do(.Full), "fill" => .Do(match rest { "4" => .Fill4, "8" => .Fill8, "16" => .Fill16, "32" => .Fill32, _ => .Fill64 }), "tabs" => .TopMenu { about: .Tabs, ix: rest.parse_u64() ?? 0, x: 120.0, y: TOP_H }, "gridmenu" => .TopMenu { about: .Grid, ix: 0, x: 900.0, y: TOP_H }, "tablist" => .TopMenu { about: .List, ix: 0, x: 400.0, y: TOP_H }, "picktab" => .PickTab { ix: rest.parse_u64() ?? 0, add: true, range: false }, "group" => .Do(.TabsGroup), "named" => .Draft(rest), "together" => .Do(.TabsJoin), "apart" => .Do(.TabsApart), "undo" => .Do(.Undo), "redo" => .Do(.Redo), "travel" => .Travel(rest.parse_u64() ?? 0), "duplicate" => .Do(.Duplicate), "stop" => .Do(.StopCopy), "allow" => if a.agent.asks.is_empty() { .DragOff } else { .AgentAnswer { id: a.agent.asks[0].id, yes: true } }, "deny" => if a.agent.asks.is_empty() { .DragOff } else { .AgentAnswer { id: a.agent.asks[0].id, yes: false } }, "agent" => .AgentPanel, "down" => .Do(.CursorDown), "move" => .ToggleMove, "tag" => .ToggleTag(rest), "play" => .Do(.PlayPause), "edit" => .Do(.Edit), "save" => .Do(.Save), "revert" => .Do(.Revert), "close" => .Do(.ClosePane)
-        "quickkey" => .Do(.QuickKey), "light" => .Do(.Light), "colors" => .Do(.Colors), "shared" => .Do(.Shared), "eject" => .Eject(rest), "sort" => .Order { pane: id, to: read_sorting(rest) }, "sortmenu" => .Do(.SortMenu), "sortall" => .OrderAll(id), "room" => .Do(.Room), "roomdisk" => .Do(.RoomDisk), "into" => room_step(a, rest), "way" => .Many(.Way(match rest { "add" => .Add, "number" => .Count, "capitals" => .Capitals, _ => .Replace })), "put" => .Many(.Put(rest)), "theme" => .Tint(.Theme(rest.parse_u64() ?? 0)), "slot" => .Tint(.Slot(rest.parse_u64() ?? 0)), "type" => .Draft(rest), "query" => .Query(rest), "go" => .Go { pane: 0, path: rest }
+        "quickkey" => .Do(.QuickKey), "light" => .Do(.Light), "colors" => .Do(.Colors), "friends" => .Do(.Friends), "friend" => .Friend(friends_of(rest)), "shared" => .Do(.Shared), "eject" => .Eject(rest), "sort" => .Order { pane: id, to: read_sorting(rest) }, "sortmenu" => .Do(.SortMenu), "sortall" => .OrderAll(id), "room" => .Do(.Room), "roomdisk" => .Do(.RoomDisk), "into" => room_step(a, rest), "way" => .Many(.Way(match rest { "add" => .Add, "number" => .Count, "capitals" => .Capitals, _ => .Replace })), "put" => .Many(.Put(rest)), "theme" => .Tint(.Theme(rest.parse_u64() ?? 0)), "slot" => .Tint(.Slot(rest.parse_u64() ?? 0)), "type" => .Draft(rest), "query" => .Query(rest), "go" => .Go { pane: 0, path: rest }
         "menu" => .Context { pane: id, ix: a.panes[a.pane_ix(id) ?? 0].cursor, item: true, x: a.w * 0.4, y: 240.0 }
         "pick" => {
             let k = a.pane_ix(id) ?? 0
@@ -511,6 +520,7 @@ fn service(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, mut bar: Bar, mu
         }
     } else if !a.facts.done { Native.weigh([]); a.facts.done = true }
     if room_turn(mut a, now) { changed = true }
+    if friend_faces(mut a, mut sh) { changed = true }
     if read_tags_of(mut a) { changed = true }
     if bar_turn(mut a, mut bar, mut sh, mut turn, now) { more = true; changed = true }
     if a.find.open && !a.quick.open {
@@ -522,6 +532,7 @@ fn service(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, mut bar: Bar, mu
     if !spoken.is_empty() { tell_window(mut a, mut w, mut bar, spoken); changed = true }
     if read_pages(mut a, mut w, mut turn) { changed = true }
     if desks_turn(mut a) { changed = true }
+    if packs_turn(mut a) { changed = true }
     if a.at_work() { more = true }
     if renew_step(mut a, turn, now) { changed = true }
     if read_outside(mut a, mut turn, now) { changed = true }
@@ -757,6 +768,8 @@ fn do_job(mut a: App, mut sh: ui.Window, j: Job) needs { std.sys.Fs, std.sys.Clo
         }
         .RenewNow => { a.renew.again = a.renew.stage == .Ready }
         .StopUnpack { which } => Native.unpack_stop(which)
+        .PackMoved { dir, to } => { let d = std.bytes.of_str(dir); let t = std.bytes.of_str(to); Native.keep_moved(d.view_of(), t.view_of()) }
+        .PackAlone { dir, from } => { let d = std.bytes.of_str(dir); let f = std.bytes.of_str(from); Native.keep_alone(f.view_of(), d.view_of()) }
         .TakeBack { step, forward } => { take_back(mut a, step, forward); walk(mut a) }
         .Reveal { path } => { let b = std.bytes.of_str(path); let _ = Native.reveal(b.view_of()) }
         .Properties { path } => { let b = std.bytes.of_str(path); let _ = Native.properties(b.view_of()) }
@@ -934,7 +947,9 @@ fn next_thumb(mut a: App, mut sh: ui.Window, mut bar: Bar, mut turn: Turn, now: 
         }
         if got == 0 { break }
         let path = std.text.from_utf8_lossy(std.buf.slice(name, 0, n))
-        if got == 2 { let pic = std.buf.slice(raw, 0, side.to_u64() * side.to_u64() * 4).to_vec(); lay_small(mut a, mut sh, mut bar, mut turn, path, side, move pic) }
+        // A Mac swaps red and blue in some of these, so Vein draws those it can.
+        if got == 2 && ext_of(leaf_of(path)) == "dds" { a.trips.push(Trip { path, side, spare: std.buf.slice(raw, 0, side.to_u64() * side.to_u64() * 4).to_vec() }) }
+        else if got == 2 { let pic = std.buf.slice(raw, 0, side.to_u64() * side.to_u64() * 4).to_vec(); lay_small(mut a, mut sh, mut bar, mut turn, path, side, move pic) }
         else if kind_of(leaf_of(path), false) is .Model | .Image { a.trips.push(Trip { path, side }) }
         else { lay_small(mut a, mut sh, mut bar, mut turn, path, side, []) }
         changed = true
@@ -1160,7 +1175,7 @@ fn files_changed(mut a: App, mut turn: Turn) -> bool needs { std.sys.Fs, std.sys
 
 /// Keeps Windows' own windows over the holes left for them, and out of the way of menus.
 fn place_guests(a: App, w: ui.Scene<Msg>) needs { Native } {
-    let blocked = a.find.open || a.trail || (a.menu.open && a.menu.about is .List) || (a.ask is .Rename | .NewFolder | .NewFile | .Delete | .Suggest | .Start | .Travel | .Info | .Heard | .Ear | .Group | .Erase | .Quick | .Colors | .Many | .Room)
+    let blocked = a.find.open || a.trail || (a.menu.open && a.menu.about is .List) || (a.ask is .Rename | .NewFolder | .NewFile | .Delete | .Suggest | .Start | .Travel | .Info | .Heard | .Ear | .Group | .Erase | .Quick | .Colors | .Many | .Room | .Friend)
     for p in a.panes {
         if !p.session { continue }
         let spot = w.surface(p.id.to_u32())
@@ -1175,7 +1190,7 @@ fn place_guests(a: App, w: ui.Scene<Msg>) needs { Native } {
 }
 
 pub fn settings_text(a: App) -> str {
-    let s = "light=${a.light}\ngrid=${a.grid}\nsidebar=${a.sidebar}\nhidden=${a.hidden}\nopen_beside=${a.beside}\neven_grid=${a.even}\none_large=${a.wing}\nlarge_on_left=${a.wing_left}\nstrip=${a.strip}\nstrip_share=${a.strip_at}\nsidebar_width=${a.side_at}\ncolumn_width=${a.col_w}\ncolumns=${a.in_cols}\nfinder_tags=${a.linked}\nblur=${a.blur}\nhelper=${a.helper}\nupdate=${a.renews}\nagent_careful=${a.agent.careful}\nagent_covered=${a.agent.sees_covered}\n${quick_text(a.quick)}"
+    let s = "light=${a.light}\ngrid=${a.grid}\nsidebar=${a.sidebar}\nhidden=${a.hidden}\nopen_beside=${a.beside}\neven_grid=${a.even}\none_large=${a.wing}\nlarge_on_left=${a.wing_left}\nstrip=${a.strip}\nstrip_share=${a.strip_at}\nsidebar_width=${a.side_at}\ncolumn_width=${a.col_w}\ncolumns=${a.in_cols}\nfinder_tags=${a.linked}\nblur=${a.blur}\nhelper=${a.helper}\nupdate=${a.renews}\nagent_careful=${a.agent.careful}\nagent_covered=${a.agent.sees_covered}\n${quick_text(a.quick)}${company_text(a.friends)}"
     if a.dark_tints != PLAIN_DARK { s.push("colors_dark=${tints_text(a.dark_tints)}\n") }
     if a.light_tints != PLAIN_LIGHT { s.push("colors_light=${tints_text(a.light_tints)}\n") }
     if a.sort != (Sorting {}) { s.push("sort=${sorting_text(a.sort)}\n") }
@@ -1221,7 +1236,7 @@ pub fn read_settings(mut a: App, text: str) {
             "pin" => a.pins.push(val)
             "opens" => { let at = (try val.find(" ")).ok() ?? 0; if at > 0 { let _ = a.likes.insert(val[0..at].clone(), val[at + 1..].clone()) } }
             "start" => { let _ = a.allowed.insert(val) }
-            _ => read_quick(mut a.quick, key, val)
+            _ => if !read_company(mut a.friends, key, val) { read_quick(mut a.quick, key, val) }
         }
     }
 }
@@ -1294,9 +1309,19 @@ fn renew_get(t: Turn, name: str, to: str, most: u64) -> bool needs { Native } {
     Native.one(url.view_of(), path.view_of(), most) == 1
 }
 
+const NOT_REACHED: str = "Vein could not reach the address for new versions. Try again later."
+
+/// Says how the look for a new version went, if someone asked for it.
+fn renew_say(mut a: App, words: str) -> bool {
+    if !a.renew.asked { return false }
+    a.renew.asked = false
+    a.note = words.clone()
+    true
+}
+
 /// Moves the update along by one step. True when the window should be drawn again.
 fn renew_step(mut a: App, turn: Turn, now: u64) -> bool needs { std.sys.Fs, Native } {
-    if RENEW_KEY == "" || !a.renews || turn.config == "" { return false }
+    if RENEW_KEY == "" || (!a.renews && !a.renew.asked) || turn.config == "" { return false }
     if a.renew.stage == .Ready || (a.renew.stage == .Idle && now < a.renew.next) { return false }
     let st = Native.one_state()
     if st == 1 { return false }
@@ -1310,27 +1335,30 @@ fn renew_step(mut a: App, turn: Turn, now: u64) -> bool needs { std.sys.Fs, Nati
                 return false
             }
             a.renew.next = later
-            if (try std.sys.Fs.make_dir_all(parent_of(renew_file(turn, "new")))).ok() is .None { return false }
-            if renew_get(turn, "release.json", "release.json", 65536) { a.renew.stage = .Asking }
+            if (try std.sys.Fs.make_dir_all(parent_of(renew_file(turn, "new")))).ok() is .Some(_) && renew_get(turn, "release.json", "release.json", 65536) { a.renew.stage = .Asking } else { return renew_say(mut a, NOT_REACHED) }
         }
-        .Asking => { a.renew.stage = if st == 2 && renew_get(turn, "release.json.sig", "release.json.sig", 1024) { .Proving } else { .Idle } }
+        .Asking => { a.renew.stage = if st == 2 && renew_get(turn, "release.json.sig", "release.json.sig", 1024) { .Proving } else { .Idle }; if a.renew.stage == .Idle { return renew_say(mut a, NOT_REACHED) } }
         .Proving => {
             a.renew.stage = .Idle
-            if st != 2 { return false }
+            if st != 2 { return renew_say(mut a, NOT_REACHED) }
             let file = (try std.sys.Fs.read(renew_file(turn, "release.json"))).ok() ?? []
             let sig = (try std.sys.Fs.read_text(renew_file(turn, "release.json.sig"))).ok() ?? ""
             let system = if std.path.host_flavor() is .Windows { "windows-x64" } else { "mac-arm64" }
             if offered(file.view_of(), sig, RENEW_KEY, system, VERSION) is .Some(f) {
-                if renew_get(turn, f.url, "new", f.size) { a.renew.stage = .Getting }
+                let got = renew_get(turn, f.url, "new", f.size)
+                if got { a.renew.stage = .Getting }
+                let now_to = if got { "Getting Vein ${f.version}…" } else { NOT_REACHED }
                 a.renew.found = f
-            }
+                if a.renew.asked { a.note = now_to; a.renew.asked = got; return true }
+            } else { return renew_say(mut a, no_offer(file.view_of(), sig, RENEW_KEY, VERSION)) }
         }
         .Getting => {
             a.renew.stage = .Idle
-            if st != 2 { return false }
+            if st != 2 { return renew_say(mut a, NOT_REACHED) }
             let file = (try std.sys.Fs.read(renew_file(turn, "new"))).ok() ?? []
-            if is_whole(file.view_of(), a.renew.found) { a.renew.stage = .Ready; return true }
+            if is_whole(file.view_of(), a.renew.found) { a.renew.stage = .Ready; let _ = renew_say(mut a, "Vein ${a.renew.found.version} is ready. Restart to update."); return true }
             let _ = (try std.sys.Fs.remove(renew_file(turn, "new"))).ok()
+            return renew_say(mut a, "The new version did not arrive whole, so Vein threw it away. Try again later.")
         }
         .Ready => {}
     }

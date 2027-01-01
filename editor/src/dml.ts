@@ -85,6 +85,8 @@ export const fillIn = (e: Element | null | undefined) => kids(e).find((k) => FIL
 export function stops(e: Element, t: Tones): { at: number; tone: Tone }[] {
   return kids(kid(e, 'gsLst')).map((g) => ({ at: +(att(g, 'pos') ?? 0) / 1e5, tone: toneOf(colorIn(g), t) ?? { c: '#000000', a: 1 } })).sort((a, b) => a.at - b.at)
 }
+/** The two colors a picture is painted in instead of its own, for dark and light. */
+export const duoIn = (blip: Element | null, t: Tones): [string, string] | null => { const c = kids(kid(blip, 'duotone')).map((k) => toneOf(k, t)?.c ?? '#000000'); return c.length === 2 ? [c[0], c[1]] : null }
 export function paint(e: Element | null, w: number, h: number, t: Tones, pics: Pics): Paint {
   const none = { fill: 'none', defs: '' }
   if (!e || e.localName === 'noFill' || e.localName === 'grpFill') return none
@@ -114,10 +116,11 @@ export function paint(e: Element | null, w: number, h: number, t: Tones, pics: P
   if (!src) return { fill: '#e9ebf0', defs: '' }
   const al = kid(blip, 'alphaModFix'), a = al ? +(att(al, 'amt') ?? 1e5) / 1e5 : 1, c = kid(e, 'srcRect'), k = (q: Element | null, n: string) => +(att(q, n) ?? 0) / 1e5, tile = kid(e, 'tile')
   const lum = kid(blip, 'lum'), look = [kid(blip, 'grayscl') && 'grayscale(1)', lum && `brightness(${1 + k(lum, 'bright')}) contrast(${1 + k(lum, 'contrast')})`].filter(Boolean).join(' ')
-  const more = `${a < 1 ? ` opacity="${a}"` : ''}${look ? ` style="filter:${look}"` : ''}`
-  if (tile) { const [nw, nh] = natural.get(src) ?? [128, 128], z = Math.max(1, nw * (+(att(tile, 'sx') ?? 1e5) / 1e5)), zh = Math.max(1, nh * (+(att(tile, 'sy') ?? 1e5) / 1e5)); return { fill: `url(#${id})`, defs: `<pattern id="${id}" width="${z}" height="${zh}" patternUnits="userSpaceOnUse" x="${+(att(tile, 'tx') ?? 0) / EMU}" y="${+(att(tile, 'ty') ?? 0) / EMU}"><image href="${esc(src)}" width="${z}" height="${zh}" preserveAspectRatio="none"${more}/></pattern>` } }
+  const two = duoIn(blip, t), ink = two && (['R', 'G', 'B'] as const).map((n, i) => `<feFunc${n} type="table" tableValues="${two.map((q) => (parseInt(q.slice(1 + i * 2, 3 + i * 2), 16) / 255).toFixed(3)).join(' ')}"/>`).join(''), dye = ink ? `<filter id="${id}d" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feColorMatrix values=".2126 .7152 .0722 0 0 .2126 .7152 .0722 0 0 .2126 .7152 .0722 0 0 0 0 0 1 0"/><feComponentTransfer>${ink}</feComponentTransfer></filter>` : ''
+  const made = `${look}${dye ? ` url(#${id}d)` : ''}`.trim(), more = `${a < 1 ? ` opacity="${a}"` : ''}${made ? ` style="filter:${made}"` : ''}`
+  if (tile) { const [nw, nh] = natural.get(src) ?? [128, 128], z = Math.max(1, nw * (+(att(tile, 'sx') ?? 1e5) / 1e5)), zh = Math.max(1, nh * (+(att(tile, 'sy') ?? 1e5) / 1e5)); const at = att(tile, 'algn') ?? 'tl', ox = /r$/.test(at) ? w - z : /^(t|b|ctr)$/.test(at) ? (w - z) / 2 : 0, oy = /^b/.test(at) ? h - zh : /^(l|r|ctr)$/.test(at) ? (h - zh) / 2 : 0; return { fill: `url(#${id})`, defs: `${dye}<pattern id="${id}" width="${z}" height="${zh}" patternUnits="userSpaceOnUse" x="${ox + +(att(tile, 'tx') ?? 0) / EMU}" y="${oy + +(att(tile, 'ty') ?? 0) / EMU}"><image href="${esc(src)}" width="${z}" height="${zh}" preserveAspectRatio="none"${more}/></pattern>` } }
   const f = kid(kid(e, 'stretch'), 'fillRect'), X = k(f, 'l') * w, Y = k(f, 't') * h, W = w - X - k(f, 'r') * w, H = h - Y - k(f, 'b') * h, cl = k(c, 'l'), ct = k(c, 't'), iw = W / Math.max(0.001, 1 - cl - k(c, 'r')), ih = H / Math.max(0.001, 1 - ct - k(c, 'b'))
-  return { fill: 'none', defs: '', image: `<image href="${esc(src)}" x="${X - cl * iw}" y="${Y - ct * ih}" width="${iw}" height="${ih}" preserveAspectRatio="none"${more}/>` }
+  return { fill: 'none', defs: dye, image: `<image href="${esc(src)}" x="${X - cl * iw}" y="${Y - ct * ih}" width="${iw}" height="${ih}" preserveAspectRatio="none"${more}/>` }
 }
 
 // ---- lines

@@ -3,7 +3,7 @@ import { clamp, fromBase64, h, mac, toBase64, type Ask, type Bytes, type Find, t
 import { att, deep, kid, kids, mime, NS, place } from './ooxml'
 import { boxOf, byId, Deck, Draft, el as pel, gather, nv, outer, parse, piece, plain, props, setBox, things, treeOf, XML, type Box, type Bundle, type Item, type Slide } from './deck'
 import { css, dml, fillIn, LN, SP, solidXml, toneOf, colorIn, EMU } from './dml'
-import { adjOf, bodyOf, cellSource, cellsOf, chartPath, drawItem, drawSlide, fieldsOf, formOf, geomOf, sourceOf, wordsBox, type Cell } from './slidedraw'
+import { adjOf, bestFit, bodyOf, cellSource, cellsOf, chartPath, drawItem, drawSlide, fieldsOf, formOf, geomOf, sourceOf, wordsBox, type Cell } from './slidedraw'
 import { bend, defaults, MENU, preset } from './shapes'
 import { dressAll, fromDoc, looksIn, looksOf, MARKS, NUMBERS, parasAll, toDoc, Typing, type Looks, type ParaKey, type RunKey, type Doc } from './slidetypes'
 import { emptyChart, newChart, putChart, Workbook, type Rows } from './deckchart'
@@ -271,9 +271,7 @@ export class Desk {
         const p: Place = this.placeOf(it), g = (p.rot * Math.PI) / 180, dy = (need - h0) * (0.5 - up), dx = (wide - it.box.w) * (0.5 - side), q = { ...p, w: (wide * p.w) / it.box.w, h: (need * p.h) / h0, cx: p.cx + dx * Math.cos(g) - dy * Math.sin(g), cy: p.cy + dx * Math.sin(g) + dy * Math.cos(g) }
         jobs.push((d) => this.put(d.doc(at), [[it, q]]))
       } else {
-        const room = tx.clientHeight - parseFloat(tx.style.paddingTop || '0') - parseFloat(tx.style.paddingBottom || '0') || it.box.h - b.t - b.b, cy = this.typing?.id === id ? this.typing.t : null, tries: [number, number][] = [[1, 0], [0.925, 0.1], [0.925, 0.2], [0.85, 0.2], [0.775, 0.2], [0.7, 0.2], [0.625, 0.2], [0.55, 0.2], [0.475, 0.2], [0.4, 0.2], [0.325, 0.2], [0.25, 0.2]]
-        let best: [number, number] = tries[tries.length - 1]
-        for (const s of tries) { const src = sourceOf(this.deck, at, it, s[0], s[1]); let height: number; if (cy) { cy.redress(src); height = inner.offsetHeight } else { const t = h('div', { class: 'txi', style: inner.style.cssText }); t.append(...measure(toDoc(kid(it.el, 'txBody')!, fieldsOf(this.deck, at)), src)); tx.append(t); inner.style.display = 'none'; height = t.offsetHeight; t.remove(); inner.style.display = '' } if (height <= room + 1) { best = s; break } }
+        const cy = this.typing?.id === id ? this.typing.t : null, best = bestFit(this.deck, at, it, tx, inner, cy ? (src) => { cy.redress(src); return inner.offsetHeight } : undefined)
         if (Math.abs(best[0] - b.scale) > 0.001 || Math.abs(best[1] - b.tight) > 0.001) jobs.push((d) => { const doc = d.doc(at), p = this.bodyPr(byId(doc, id)!), n = kid(p, 'normAutofit') ?? (() => { const q = piece(doc, '<a:normAutofit/>'); autofit(p, q); return q })(); if (best[0] === 1) { n.removeAttribute('fontScale'); n.removeAttribute('lnSpcReduction') } else { n.setAttribute('fontScale', String(Math.round(best[0] * 1e5))); if (best[1]) n.setAttribute('lnSpcReduction', String(Math.round(best[1] * 1e5))); else n.removeAttribute('lnSpcReduction') } })
         else if (cy) cy.redress(this.srcOf(it))
       }
@@ -527,10 +525,8 @@ export class Desk {
 }
 import { schema as SCH } from './slidetext'
 import { EditorState as ES } from 'prosemirror-state'
-import { show as showText } from './slidetext'
 /** Changes a stretch of words, which keep the looks of its first letter. */
 export function swap(doc: Doc, from: number, to: number, by: string): Doc { const st = ES.create({ doc }), m = doc.resolve(from + 1 <= to ? from + 1 : from).marks(); return (by ? st.tr.replaceWith(from, to, SCH.text(by, m)) : st.tr.delete(from, to)).doc }
-const measure = (doc: Doc, s: Parameters<typeof showText>[1]) => [...showText(doc, s).children]
 export const pattern = (q: Find) => new RegExp((q.word ? '(?<![\\p{L}\\p{N}_])' : '') + q.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + (q.word ? '(?![\\p{L}\\p{N}_])' : ''), q.exact ? 'gu' : 'giu')
 /** Places in the words as drawn: each paragraph takes one more than its letters on both sides. */
 function rangeAt(box: Element, from: number, to: number): globalThis.Range | null {

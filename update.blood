@@ -1211,6 +1211,7 @@ fn act_on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         .AgentOut => a.jobs.push(.AgentOut)
         .ToggleMove => a.advice.move_it = !a.advice.move_it
         .Tint(d) => dab(mut a, d)
+        .Friend(f) => a.friends.who = f
         .Room(s) => stroll(mut a, s)
         .Many(f) => {
             let turn = f is .Way(_)
@@ -1458,6 +1459,7 @@ priv fn do_act(mut a: App, act: Act, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         .Sidebar => a.sidebar = !a.sidebar
         .Light => { a.light = !a.light; if a.ask is .Colors { take_slot(mut a) } }
         .Colors => open_palette(mut a)
+        .Friends => { a.find.open = false; if !a.befriends { a.note = "The friends need Windows or a Mac."; return move cmds }; return ask(mut a, .Friend, "", move cmds) }
         .Room => {
             let one = subjects(a.panes[k])
             let path = if a.panes[k].kind is .Folder && one.len() == 1 && (try std.sys.Fs.list(one[0])).ok() is .Some(_) { one[0].clone() } else { folder_of(a.panes[k]) }
@@ -1664,6 +1666,11 @@ priv fn do_act(mut a: App, act: Act, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         .UseFile => if a.give.on && !hand_over(mut a) { a.note = "That can't be used here." }
         .SkipFile => end_give(mut a)
         .Helper => { a.helper = !a.helper; if !a.helper && a.give.web == 0 { end_give(mut a) } }
+        .RenewLook => {
+            if RENEW_KEY == "" { a.note = "This Vein does not update itself." }
+            else if a.renew.stage == .Ready { a.note = "Vein ${a.renew.found.version} is ready. Restart to update." }
+            else { a.renew.asked = true; if a.renew.stage == .Idle { a.renew.next = 1 }; a.note = "Looking for a new version…" }
+        }
         .RenewSwitch => { a.renews = !a.renews; a.renew.stage = .Idle; a.renew.next = 1 }
         .FoldersHere => a.jobs.push(.Folders { on: !a.folders })
         .Confirm => {}

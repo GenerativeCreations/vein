@@ -47,6 +47,7 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
         if a.ask is .Room { room_box(a, mut v, c) }
         if a.ask is .Many { many_box(a, mut v, c) }
         if a.ask is .Colors { colors_box(a, mut v, c) }
+        if a.ask is .Friend { friend_box(a, mut v, c) }
         if !a.agent.asks.is_empty() { agent_ask(a, mut v, c) }
     }
     keys(a, mut v)
@@ -677,7 +678,7 @@ priv fn foot(a: App, p: Pane, mut v: ui.View<Msg>, c: Paint) {
             if total > 0 { left = "$left, ${size_text(total)}" }
         }
         let root = a.pack_of(p.path())
-        if root != "" { left = "$left. Changes in here are not saved in ${leaf_of(root)}." }
+        if a.pack_fixed(p.path()) { left = "$left. Changes in here are not saved in ${leaf_of(root)}." }
     } else if p.kind is .Edit { left = if p.error != "" { "Not open" } else if p.state == STATE_NO_ENGINE { "Not open yet" } else if p.state == STATE_LOADING { "Opening…" } else if a.unsaved(p) { "Editing. Not saved yet." } else { "Editing. Everything is saved." }
     } else if p.kind is .Web { left = if p.state == STATE_LOADING { "Loading…" } else { host_of(p.path()) }
     } else {
@@ -1354,7 +1355,11 @@ priv fn floating(mut v: ui.View<Msg>, c: Paint, key: str, x: f32, y: f32, w: f32
         v.on_right_click(.Shut)
         v.col("box", ui.Box { w: .Fill, h: .Fill, pad: at(x, y) }) { mut v =>
             let st = v.style(ui.Style { overlay: true, radius: 11.0, bg: .Some(c.raised), border_w: 1.0, border: .Some(c.line), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4, clip_children: true })
-            v.col("in", ui.Box { w: fixed(w), h: fixed(h), style: st, pad: ui.Insets.all(6.0) }) { mut v => body(mut v) }
+            v.col("in", ui.Box { w: fixed(w), h: fixed(h), style: st, pad: ui.Insets.all(6.0) }) { mut v =>
+                body(mut v)
+                // Keys count only from a box in front of the veil.
+                v.key(.Escape, ui.Mods {}, .Shut)
+            }
         }
     }
 }
@@ -1423,8 +1428,9 @@ pub fn menu_items(a: App) -> Vec<Item> {
         }
         if !(p.kind is .Web) { out.push(Item { name: "See what fills this folder…", keys: "", act: .RoomHere, gap: true }) }
         out.push(Item { name: "Colors…", keys: "", act: .Colors, gap: p.kind is .Web })
+        if a.befriends { out.push(Item { name: "A little friend…", keys: match a.friends.who { .Nobody => "Off", .Reaper => "Reaper", .Slime => "Slime", .Both => "Both" }, act: .Friends }) }
         out.push(Item { name: "Quick search from any program…", keys: if a.quick.live { chord_name(a.quick.key) } else { "Off" }, act: .QuickKey })
-        if a.native && RENEW_KEY != "" { out.push(Item { name: "Update Vein by itself", keys: if a.renews { "On" } else { "Off" }, act: .RenewSwitch }) }
+        if a.native && RENEW_KEY != "" { out.push(Item { name: "Update Vein by itself", keys: if a.renews { "On" } else { "Off" }, act: .RenewSwitch }); out.push(Item { name: "Look for a new version", keys: "", act: .RenewLook }) }
     }
     out
 }
@@ -1673,7 +1679,7 @@ priv fn find_box(a: App, mut v: ui.View<Msg>, c: Paint) {
                 line(mut v, "t", a.find.said, .Fill, 18.0, 13.5, ui.FACE_MEDIUM, c.text)
             } }
             if offer_shown(a) { offer(a, mut v, c, "Also search inside photos, videos and recordings.") }
-            let note = if a.find.recent { if a.find.asked && a.find.hits.is_empty() { "Looking…" } else if !a.find.shared { "Opened lately" } else if a.find.barred { "macOS does not let Vein look in iCloud Drive. System Settings, Privacy & Security, Files & Folders changes that." } else if a.find.hits.is_empty() { "Nothing in iCloud Drive is shared." } else { "Shared through iCloud" } } else if a.find.busy { "Reading ${a.find.seen} files so far…" } else if a.find.query != "" && a.find.hits.is_empty() { "Nothing found in ${a.find.seen} files." } else { "${a.find.seen} files" }
+            let note = if a.find.recent { if a.find.asked && a.find.hits.is_empty() { "Looking…" } else if !a.find.shared { "Opened lately" } else if !a.shares { "iCloud Drive is off on this Mac." } else if a.find.barred { "macOS does not let Vein look in iCloud Drive. System Settings, Privacy & Security, Files & Folders changes that." } else if a.find.hits.is_empty() { "Nothing in iCloud Drive is shared." } else { "Shared through iCloud" } } else if a.find.busy { "Reading ${a.find.seen} files so far…" } else if a.find.query != "" && a.find.hits.is_empty() { "Nothing found in ${a.find.seen} files." } else { "${a.find.seen} files" }
             if a.find.said != "" { note = what_then(a.find.said) }
             else if !a.find.hits.is_empty() && a.find.hits[0].typed { note = "Enter goes there" }
             else if a.find.want != "" || a.find.when != "" { note = "${asked_for(a.find)} $note" }
