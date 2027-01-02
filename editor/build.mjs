@@ -99,6 +99,8 @@ const parts = {
   board: await one('src/board.ts'),
   deck: await one('src/slides.ts'),
   view: await one('src/view.ts'),
+  face: await one('src/face.ts'),
+  flow: await one('src/flow.ts'),
   // The unpacker of Draco shapes names its files by an address; they come out of this page (`Draco` in sceneview.ts).
   scene: await one('src/scene.ts', { define: { 'process.env.NODE_ENV': '"production"', 'import.meta.url': '"file:///vein/"' } }),
   dracojs: readFileSync(here + 'node_modules/three/examples/jsm/libs/draco/gltf/draco_wasm_wrapper.js', 'utf8'),

@@ -3,9 +3,9 @@
  * pictures. The system has programs for some of these on one computer and not on the next, so here they look the same everywhere.
  */
 import { h, extOf, type Ask, type Bytes, type Find, type Frame, type Surface } from './kit'
-import { doc, ppt } from './legacy'
+import { docGone, docToDocx } from './olddoc'
+import { pptGone, pptToPptx } from './oldppt'
 import { eml, letter, msg } from './mail'
-import { vsdx } from './visio'
 import { gone, toXlsx } from './oldtables'
 import { EXRLoader } from 'three/examples/jsm/loaders/EXRLoader.js'
 import { FloatType } from 'three'
@@ -15,7 +15,7 @@ import { jxlPng } from './later'
 import { decompress as unbrotli } from 'brotli/decompress'
 import { unzlibSync } from 'fflate'
 
-declare global { interface Window { VeinTables: (name: string, bytes: Bytes, keep?: boolean) => Bytes; VeinGone: (bytes: Bytes) => string[] } }
+declare global { interface Window { VeinTables: (name: string, bytes: Bytes, keep?: boolean) => Bytes; VeinGone: (bytes: Bytes) => string[]; VeinDoc: (bytes: Bytes) => Bytes; VeinDocGone: (bytes: Bytes) => string[]; VeinPpt: (bytes: Bytes) => Bytes; VeinPptGone: (bytes: Bytes) => string[] } }
 
 /** What every one of them can do: be read, be searched, be shown larger. */
 function surface(frame: Frame, el: HTMLElement, what: string, zoom: (z: number) => void, more: { w?: number; h?: number; pages?: number; close?(): void } = {}): Surface {
@@ -41,11 +41,6 @@ function surface(frame: Frame, el: HTMLElement, what: string, zoom: (z: number) 
 
 function paper(frame: Frame, page: HTMLElement, what: string): Surface {
   const desk = h('div', { class: 'desk', tabindex: '0' }, page); return surface(frame, desk, what, (z) => page.style.setProperty('zoom', String(z)))
-}
-function deck(frame: Frame, d: { w: number; h: number; slides: HTMLElement[] }, what: string): Surface {
-  if (!d.slides.length) throw new Error('There is nothing in this file to show.')
-  const roll = h('div', { class: 'roll', tabindex: '0' }, ...d.slides); let z = 1; const fit = () => { const w = roll.clientWidth - 48; if (w > 0) for (const s of d.slides) s.style.setProperty('zoom', String(Math.min(1.6, w / parseFloat(s.style.width), Math.max(0.3, (roll.clientHeight - 40) / parseFloat(s.style.height)) * (d.slides.length > 1 ? 1.15 : 1)) * z)) }, o = new ResizeObserver(fit); o.observe(roll); const n = d.slides.length
-  return surface(frame, roll, `${n} ${what}${n > 1 ? 's' : ''}`, (v) => { z = v; fit() }, { pages: n, close: () => o.disconnect() })
 }
 async function picture(frame: Frame, list: { src: string | HTMLCanvasElement; name?: string }[], what: string, said?: [number, number]): Promise<Surface> {
   const pics = await Promise.all(list.map(async (p) => { if (typeof p.src !== 'string') return p.src; const i = h('img', { src: p.src, alt: '' }); await i.decode().catch(() => { if (!i.complete || !i.naturalWidth) throw new Error('This picture is damaged, or this computer cannot draw it.') }); return i }))
@@ -109,9 +104,7 @@ async function font(frame: Frame, file: Bytes): Promise<Surface> {
 window.VeinPart.view = async (name, b, frame: Frame): Promise<Surface> => {
   const e = extOf(name), at = (...x: number[]) => x.every((y, i) => b[i] === y), count = (d: HTMLElement) => `${[...d.querySelectorAll('p,h1,h2,h3,h4,h5,h6')].reduce((n, e) => n + (e.textContent ?? '').split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length, 0)} words`, old = at(0xd0, 0xcf, 0x11, 0xe0), write = (d: HTMLElement) => paper(frame, d, count(d))
   switch (e) {
-    case 'doc': case 'dot': { if (old) return write(doc(b)); const s = new TextDecoder().decode(b.subarray(0, 2000)); if (/<html|<body|mime-version/i.test(s)) return paper(frame, letter({ ...(/mime-version/i.test(s) ? eml(b) : { html: new TextDecoder().decode(b), text: '', files: [], from: '', to: '', cc: '', date: '' }), subject: name.replace(/^.*[\\/]/, '') }), 'Page'); throw new Error('This is not a Word file, or it is damaged.') }
-    case 'ppt': case 'pps': case 'pot': return deck(frame, ppt(b), 'slide')
-    case 'vsdx': case 'vstx': return deck(frame, vsdx(b), 'page')
+    case 'doc': case 'dot': { const s = new TextDecoder().decode(b.subarray(0, 2000)); if (/<html|<body|mime-version/i.test(s)) return paper(frame, letter({ ...(/mime-version/i.test(s) ? eml(b) : { html: new TextDecoder().decode(b), text: '', files: [], from: '', to: '', cc: '', date: '' }), subject: name.replace(/^.*[\\/]/, '') }), 'Page'); throw new Error('This is not a Word file, or it is damaged.') }
     case 'eml': return paper(frame, letter(eml(b)), 'E-mail')
     case 'msg': return paper(frame, letter(msg(b)), 'E-mail')
     case 'ttf': case 'otf': case 'woff': case 'woff2': return font(frame, b)
@@ -124,4 +117,4 @@ window.VeinPart.view = async (name, b, frame: Frame): Promise<Surface> => {
   throw new Error('This kind of file cannot be shown in Vein yet.')
 }
 window.VeinPart.letter = openLetter; window.VeinPart.book = openBook
-window.VeinTables = toXlsx; window.VeinGone = gone
+window.VeinPpt = (b) => pptToPptx(b); window.VeinPptGone = pptGone; window.VeinDoc = docToDocx; window.VeinDocGone = docGone; window.VeinTables = toXlsx; window.VeinGone = gone

@@ -11,7 +11,7 @@ import { SIDES, artOf, backOf, pictured, bodyOf, cellBox, cellLook, cellSource, 
 export * from './slidelook'
 
 void _el; void boxOf
-export interface Look { /** Drawn for the audience: films play, links work, empty placeholders are not there. */ live?: boolean; small?: boolean; /** The thing being typed in is left out. */ typing?: string; onLink?(id: string, action: string, path: string): void; edit?: boolean; /** Words that are not PowerPoint's own, such as those of a text box in Word. */ words?(it: Item): HTMLElement | null }
+export interface Look { /** The slide it is drawn for, when it belongs to the one behind that. */ on?: string; /** Drawn for the audience: films play, links work, empty placeholders are not there. */ live?: boolean; small?: boolean; /** The thing being typed in is left out. */ typing?: string; onLink?(id: string, action: string, path: string): void; edit?: boolean; /** Words that are not PowerPoint's own, such as those of a text box in Word. */ words?(it: Item): HTMLElement | null }
 
 export function fieldsOf(deck: Deck, path: string): FieldText {
   const n = deck.now.slides.findIndex((s) => s.path === path), from = +(deck.doc(deck.main).documentElement.getAttribute('firstSlideNum') ?? 1)
@@ -86,7 +86,7 @@ export function drawItem(deck: Deck, path: string, it: Item, o: Look, group: Ele
   if (empty && o.edit) box.classList.add('hollow')
   if (body && o.typing !== it.id) {
     const src = sourceOf(deck, path, it), z = wordsBox(it, form, w, h1)
-    let doc = toDoc(body, fieldsOf(deck, path))
+    let doc = toDoc(body, fieldsOf(deck, o.on ?? path))
     const hint = empty && !o.small && it.kind === 'shape'
     if (empty && it.chain[0] && hint) { const p = kids(kid(it.chain[0], 'txBody')).find((q) => q.localName === 'p'), words = p && /^(title|ctrTitle|subTitle|dt|ftr|sldNum)$/.test(it.ph!.type) === false ? [...deep(p, 't')].map((q) => q.textContent).join('') : ''; doc = toDoc(parse(`<a:x ${XML}><a:p><a:r><a:t>${(words || PROMPT[it.ph!.type] || 'Text').replace(/[<&]/g, '')}</a:t></a:r></a:p></a:x>`).documentElement, (_t, q) => q) }
     if (!empty || hint) { const tx = h('div', { class: 'tx' + (hint ? ' hint' : ''), style: z.style }), i = show(doc, src, o.onLink && ((id, a) => o.onLink!(id, a, path))); i.className = 'txi'; i.style.cssText = z.inner; tx.append(i); box.append(tx) }
@@ -117,7 +117,7 @@ export function drawSlide(deck: Deck, path: string, o: Look = {}): HTMLElement {
   if (p.fill !== 'none' || p.image) { const b = h('div', { class: 'in' }); b.innerHTML = outline(full, w, H, p, null); box.append(b) }
   const hide = (q: string) => deck.doc(q).documentElement.getAttribute('showMasterSp') === '0', chain = deck.under(path), behind: string[] = []
   if (!hide(path)) for (const q of chain) { behind.unshift(q); if (hide(q)) break }
-  for (const q of behind) for (const it of deck.items(q)) if (!it.ph) { const d = drawItem(deck, q, it, { ...o, edit: false, typing: undefined }); if (d) { d.removeAttribute('data-id'); d.classList.add('behind'); box.append(d) } }
+  for (const q of behind) for (const it of deck.items(q)) if (!it.ph) { const d = drawItem(deck, q, it, { ...o, on: path, edit: false, typing: undefined }); if (d) { d.removeAttribute('data-id'); d.classList.add('behind'); box.append(d) } }
   for (const it of deck.items(path)) { const d = drawItem(deck, path, it, o); if (d) box.append(d) }
   return box
 }
@@ -134,7 +134,7 @@ function drawTable(deck: Deck, path: string, it: Item, o: Look): HTMLElement {
     const td = h('td', { 'data-cell': id, style: c }), vert = att(p, 'vert'); if (k.rows > 1) td.rowSpan = k.rows; if (k.cols > 1) td.colSpan = k.cols
     if (vert && vert !== 'horz') td.style.writingMode = vert === 'vert270' ? 'sideways-lr' : 'vertical-rl'
     const body = kid(k.el, 'txBody')
-    if (body && o.typing !== `${it.id}:${id}`) { const i = show(toDoc(body, fieldsOf(deck, path)), cellSource(deck, path, it, k), o.onLink && ((q, a) => o.onLink!(q, a, path))); i.className = 'txi'; td.append(i) }
+    if (body && o.typing !== `${it.id}:${id}`) { const i = show(toDoc(body, fieldsOf(deck, o.on ?? path)), cellSource(deck, path, it, k), o.onLink && ((q, a) => o.onLink!(q, a, path))); i.className = 'txi'; td.append(i) }
     trs[k.r].append(td)
   }
   return table

@@ -147,7 +147,8 @@ int32_t vein_from_web(const uint8_t *p, size_t n) { (void)p; (void)n; return 0; 
 void vein_carry_mark(const uint8_t *a, size_t n, const uint8_t *b, size_t m) { (void)a; (void)n; (void)b; (void)m; }
 void vein_renew_tidy(void) {}
 int32_t vein_renew_put(const uint8_t *p, size_t n) { (void)p; (void)n; return 0; }
-void vein_renew_open(void) {}
+void vein_renew_open(const uint8_t *p, size_t n) { (void)p; (void)n; }
+int32_t vein_renew_can(void) { return 0; }
 
 uint64_t vein_tags_get(const uint8_t *p, size_t n, uint8_t *out, size_t cap) { (void)p; (void)n; (void)out; (void)cap; return 0; }
 int32_t vein_tags_put(const uint8_t *p, size_t n, const uint8_t *t, size_t m) { (void)p; (void)n; (void)t; (void)m; return 0; }

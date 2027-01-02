@@ -1,3 +1,5 @@
+/** More light is added, not multiplied, and what goes over white stays white: as one contrast and one brightness that say the same. */
+const toned = (b: number, c: number) => { const slope = 1 + c, m = 1 + 2 * b; return m > 0.01 ? `contrast(${slope / m}) brightness(${m})` : 'brightness(0)' }
 /** Colors, fills, lines and shadows the way Office files describe them, turned into pictures a browser can draw. */
 import { att, deep, kid, kids, NS } from './ooxml'
 import { type Form, type Line } from './shapes'
@@ -115,12 +117,14 @@ export function paint(e: Element | null, w: number, h: number, t: Tones, pics: P
   const blip = kid(e, 'blip'), svg = deep(blip, 'svgBlip')[0], src = (svg && pics(att(svg, 'embed') ?? '')) || pics(att(blip, 'embed') ?? att(blip, 'link') ?? '')
   if (!src) return { fill: '#e9ebf0', defs: '' }
   const al = kid(blip, 'alphaModFix'), a = al ? +(att(al, 'amt') ?? 1e5) / 1e5 : 1, c = kid(e, 'srcRect'), k = (q: Element | null, n: string) => +(att(q, n) ?? 0) / 1e5, tile = kid(e, 'tile')
-  const lum = kid(blip, 'lum'), look = [kid(blip, 'grayscl') && 'grayscale(1)', lum && `brightness(${1 + k(lum, 'bright')}) contrast(${1 + k(lum, 'contrast')})`].filter(Boolean).join(' ')
+  const lum = kid(blip, 'lum'), look = [kid(blip, 'grayscl') && 'grayscale(1)', lum && toned(k(lum, 'bright'), k(lum, 'contrast'))].filter(Boolean).join(' ')
   const two = duoIn(blip, t), ink = two && (['R', 'G', 'B'] as const).map((n, i) => `<feFunc${n} type="table" tableValues="${two.map((q) => (parseInt(q.slice(1 + i * 2, 3 + i * 2), 16) / 255).toFixed(3)).join(' ')}"/>`).join(''), dye = ink ? `<filter id="${id}d" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feColorMatrix values=".2126 .7152 .0722 0 0 .2126 .7152 .0722 0 0 .2126 .7152 .0722 0 0 0 0 0 1 0"/><feComponentTransfer>${ink}</feComponentTransfer></filter>` : ''
-  const made = `${look}${dye ? ` url(#${id}d)` : ''}`.trim(), more = `${a < 1 ? ` opacity="${a}"` : ''}${made ? ` style="filter:${made}"` : ''}`
-  if (tile) { const [nw, nh] = natural.get(src) ?? [128, 128], z = Math.max(1, nw * (+(att(tile, 'sx') ?? 1e5) / 1e5)), zh = Math.max(1, nh * (+(att(tile, 'sy') ?? 1e5) / 1e5)); const at = att(tile, 'algn') ?? 'tl', ox = /r$/.test(at) ? w - z : /^(t|b|ctr)$/.test(at) ? (w - z) / 2 : 0, oy = /^b/.test(at) ? h - zh : /^(l|r|ctr)$/.test(at) ? (h - zh) / 2 : 0; return { fill: `url(#${id})`, defs: `${dye}<pattern id="${id}" width="${z}" height="${zh}" patternUnits="userSpaceOnUse" x="${ox + +(att(tile, 'tx') ?? 0) / EMU}" y="${oy + +(att(tile, 'ty') ?? 0) / EMU}"><image href="${esc(src)}" width="${z}" height="${zh}" preserveAspectRatio="none"${more}/></pattern>` } }
+  // One color of it can be see-through: where all three parts of a dot are the ones of that color.
+  const cc = kid(blip, 'clrChange'), gone = cc && toneOf(kid(cc, 'clrFrom'), t), hole = gone && /^#[0-9a-f]{6}$/i.test(gone.c) && (toneOf(kid(cc, 'clrTo'), t)?.a ?? 1) === 0 ? `<filter id="${id}h" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feComponentTransfer>${['R', 'G', 'B'].map((n, i) => `<feFunc${n} type="discrete" tableValues="${Array.from({ length: 256 }, (_, v) => +(v === parseInt(gone.c.slice(1 + i * 2, 3 + i * 2), 16))).join(' ')}"/>`).join('')}</feComponentTransfer><feColorMatrix values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -1 -1 -1 0 3" result="m"/><feComposite in="SourceGraphic" in2="m" operator="in"/></filter>` : ''
+  const made = `${hole ? `url(#${id}h) ` : ''}${look}${dye ? ` url(#${id}d)` : ''}`.trim(), more = `${a < 1 ? ` opacity="${a}"` : ''}${made ? ` style="filter:${made}"` : ''}`
+  if (tile) { const [nw, nh] = natural.get(src) ?? [128, 128], z = Math.max(1, nw * (+(att(tile, 'sx') ?? 1e5) / 1e5)), zh = Math.max(1, nh * (+(att(tile, 'sy') ?? 1e5) / 1e5)); const at = att(tile, 'algn') ?? 'tl', ox = /r$/.test(at) ? w - z : /^(t|b|ctr)$/.test(at) ? (w - z) / 2 : 0, oy = /^b/.test(at) ? h - zh : /^(l|r|ctr)$/.test(at) ? (h - zh) / 2 : 0; return { fill: `url(#${id})`, defs: `${dye}${hole}<pattern id="${id}" width="${z}" height="${zh}" patternUnits="userSpaceOnUse" x="${ox + +(att(tile, 'tx') ?? 0) / EMU}" y="${oy + +(att(tile, 'ty') ?? 0) / EMU}"><image href="${esc(src)}" width="${z}" height="${zh}" preserveAspectRatio="none"${more}/></pattern>` } }
   const f = kid(kid(e, 'stretch'), 'fillRect'), X = k(f, 'l') * w, Y = k(f, 't') * h, W = w - X - k(f, 'r') * w, H = h - Y - k(f, 'b') * h, cl = k(c, 'l'), ct = k(c, 't'), iw = W / Math.max(0.001, 1 - cl - k(c, 'r')), ih = H / Math.max(0.001, 1 - ct - k(c, 'b'))
-  return { fill: 'none', defs: dye, image: `<image href="${esc(src)}" x="${X - cl * iw}" y="${Y - ct * ih}" width="${iw}" height="${ih}" preserveAspectRatio="none"${more}/>` }
+  return { fill: 'none', defs: dye + hole, image: `<image href="${esc(src)}" x="${X - cl * iw}" y="${Y - ct * ih}" width="${iw}" height="${ih}" preserveAspectRatio="none"${more}/>` }
 }
 
 // ---- lines

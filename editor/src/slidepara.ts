@@ -4,7 +4,7 @@ import { colorIn, css, dml, fillIn, stops, toneOf, type Pics, type Tones } from 
 import { parse } from './deck'
 
 export interface Run { size: number; bold: boolean; italic: boolean; under: string; strike: string; color: string; font: string; caps: string; base: number; gap: number; mark: string }
-export interface Para { left: number; first: number; align: string; level: number; line: { pct?: number; pt?: number }; before: { pct?: number; pt?: number }; after: { pct?: number; pt?: number }; bullet: string; auto: string; from: number; picture: string; bfont: string; bcolor: string; bsize: number | string; run: Run; rtl: boolean }
+export interface Para { left: number; first: number; align: string; level: number; line: { pct?: number; pt?: number }; before: { pct?: number; pt?: number }; after: { pct?: number; pt?: number }; bullet: string; auto: string; from: number; picture: string; bfont: string; bcolor: string; bsize: number | string; run: Run; rtl: boolean; /** Where tabs stop, from the edge of the box, and how the words stand there. */ tabs: [number, string][]; /** How far apart they stop after the last of those. */ tab: number }
 /** Where the looks of a text come from: lists of levels, the plainest first. */
 export interface Source { lists: (Element | null)[]; tones: Tones; color?: string | null; font?: string; pics: Pics; scale: number; tight: number; more?: Partial<Run> }
 
@@ -26,7 +26,7 @@ const dmlScheme = (v: string) => dml((scheme ??= parse('<x/>')), 'schemeClr', { 
 const amount = (e: Element | null, was: { pct?: number; pt?: number }) => { const p = att(kid(e, 'spcPct'), 'val'), q = att(kid(e, 'spcPts'), 'val'); return p ? { pct: /%/.test(p) ? parseFloat(p) / 100 : +p / 1e5 } : q ? { pt: +q / 100 } : was }
 function readPara(e: Element | null, p: Para, t: Tones): Para {
   if (!e) return p
-  const n = (k: string) => att(e, k), q: Para = { ...p, left: n('marL') ? +n('marL')! / 9525 : p.left, first: n('indent') ? +n('indent')! / 9525 : p.first, align: n('algn') ?? p.align, rtl: flag(n('rtl'), p.rtl), line: amount(kid(e, 'lnSpc'), p.line), before: amount(kid(e, 'spcBef'), p.before), after: amount(kid(e, 'spcAft'), p.after) }
+  const n = (k: string) => att(e, k), q: Para = { ...p, left: n('marL') ? +n('marL')! / 9525 : p.left, first: n('indent') ? +n('indent')! / 9525 : p.first, align: n('algn') ?? p.align, rtl: flag(n('rtl'), p.rtl), line: amount(kid(e, 'lnSpc'), p.line), before: amount(kid(e, 'spcBef'), p.before), after: amount(kid(e, 'spcAft'), p.after), tab: +(n('defTabSz') ?? 0) / 9525 || p.tab }
   for (const k of kids(e)) switch (k.localName) {
     case 'buNone': q.bullet = q.auto = q.picture = ''; break
     case 'buChar': q.bullet = att(k, 'char') ?? '•'; q.auto = q.picture = ''; break
@@ -39,6 +39,7 @@ function readPara(e: Element | null, p: Para, t: Tones): Para {
     case 'buSzPct': q.bsize = +(att(k, 'val') ?? 1e5) / 1e5; break
     case 'buSzPts': q.bsize = +(att(k, 'val') ?? 1800) / 100 + 'pt'; break
     case 'buSzTx': q.bsize = 1; break
+    case 'tabLst': q.tabs = kids(k).map((x): [number, string] => [+(att(x, 'pos') ?? 0) / 9525, att(x, 'algn') ?? 'l']).sort((a, b) => a[0] - b[0]); break
     case 'defRPr': q.run = readRun(k, q.run, t)
   }
   return q
@@ -49,7 +50,7 @@ export function level(s: Source, n: number): Para {
   let all = memo.get(s)
   if (!all) memo.set(s, (all = []))
   return (all[n] ??= (() => {
-    let p: Para = { left: 0, first: 0, align: 'l', level: n, line: { pct: 1 }, before: { pt: 0 }, after: { pt: 0 }, bullet: '', auto: '', from: 1, picture: '', bfont: '', bcolor: '', bsize: 1, rtl: false, run: { ...RUN0, font: s.font ?? s.tones.theme.minor, color: css(toneOf(dmlScheme('tx1'), s.tones)) } }
+    let p: Para = { left: 0, first: 0, align: 'l', level: n, line: { pct: 1 }, before: { pt: 0 }, after: { pt: 0 }, bullet: '', auto: '', from: 1, picture: '', bfont: '', bcolor: '', bsize: 1, rtl: false, tabs: [], tab: 96, run: { ...RUN0, font: s.font ?? s.tones.theme.minor, color: css(toneOf(dmlScheme('tx1'), s.tones)) } }
     for (const l of s.lists) { p = readPara(kid(l, 'defPPr'), p, s.tones); p = readPara(kid(l, `lvl${n + 1}pPr`), p, s.tones) }
     if (s.color) p = { ...p, run: { ...p.run, color: s.color } }
     if (s.more) p = { ...p, run: { ...p.run, ...s.more } }

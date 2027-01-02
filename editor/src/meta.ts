@@ -1,4 +1,5 @@
 /** Windows metafiles (.wmf, .emf): drawing orders instead of dots. Old Office files keep logos, clip art and pictures of embedded things in them, and no browser shows them. They are played onto a canvas here. */
+import { isPict, pict } from './pict'
 import { gunzipSync } from 'fflate'
 import { toBase64 } from './kit'
 import { tiff } from './tiff'
@@ -314,6 +315,7 @@ export function metafile(of: Uint8Array): string {
     if (b.length > 40 && b[0] === 0x1f && b[1] === 0x8b) { const raw = gunzipSync(b); b = raw }
     const v = new DataView(b.buffer, b.byteOffset, b.byteLength), e = b.length > 100 && v.getUint32(0, true) === 1 && v.getUint32(40, true) === 0x464d4520
     if (e || v.getUint32(0, true) === 0x9ac6cdd7 || ((v.getUint16(0, true) === 1 || v.getUint16(0, true) === 2) && v.getUint16(2, true) === 9)) url = (e ? emf(b) : wmf(b)).toDataURL('image/png')
+    else if (isPict(b)) url = pict(b); else if (b.length > 600 && !b[0] && !b[1] && isPict(b.subarray(512))) url = pict(b.subarray(512))
   } catch (x) { console.warn('metafile', x) }
   done.set(of, url)
   return url

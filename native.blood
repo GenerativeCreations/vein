@@ -165,7 +165,9 @@ pub extern service Native {
     fn one_end() = "vein_one_end"
     /// Puts a checked new version in this one's place, opens it, and clears what an update left.
     fn renew_put(path: [u8]) -> i32 = "vein_renew_put"
-    fn renew_open() = "vein_renew_open"
+    fn renew_open(path: [u8]) = "vein_renew_open"
+    /// Whether that will work: 1 yes, 0 this folder may not be changed, 2 macOS runs this copy from a temporary place.
+    fn renew_can() -> i32 = "vein_renew_can"
     fn renew_tidy() = "vein_renew_tidy"
     /// Gives a copy the internet mark its original has.
     fn carry_mark(from: [u8], to: [u8]) = "vein_carry_mark"

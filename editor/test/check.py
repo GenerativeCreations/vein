@@ -72,6 +72,7 @@ q = next(x for x in s[4].shapes if x.has_table).table; ok('PowerPoint: table', l
 q = [x.chart for x in s[5].shapes if x.has_chart]; import io; ok('PowerPoint: chart and the sheet in it', list(q[0].plots[0].series[0].values) == [40, 18, 9, 22] and openpyxl.load_workbook(io.BytesIO(q[0].part.chart_workbook.xlsx_part.blob)).active['B2'].value == 40)
 c = changed('deck.pptx', 'out-hand.pptx'); ok('PowerPoint: only what was touched changed', not any('slideLayout' in x or 'theme' in x or 'slideMaster' in x for x in c), c)
 p = Presentation(d + 'out-agentdeck.pptx'); s = list(p.slides); q = named(s[1], 'Star'); ok('PowerPoint: made by an agent', len(s) == 6 and s[1].slide_layout.name == 'Title and Content' and q.rotation == 30 and q.auto_shape_type == 92 and b'p:push' in s[1].part.blob and b'show="0"' in s[0].part.blob and b'<p:timing' in s[1].part.blob, [x.slide_layout.name for x in s])
+q = list(Presentation(d + 'out-deck-from-ppt.pptx').slides); w = list(Presentation(d + 'deck.pptx').slides); T = lambda s: [x.text_frame.text for x in s.shapes if x.has_text_frame and x.text_frame.text]; ok('PowerPoint 97: every slide with its words, notes, tables and pictures', len(q) == len(w) and 'Typed here' in T(q[0]) and all(x.shapes.title is None or x.shapes.title.text in T(y) for x, y in zip(w, q)) and [s.has_notes_slide and s.notes_slide.notes_text_frame.text for s in q][0] == w[0].notes_slide.notes_text_frame.text and any(x.has_table for s in q for x in s.shapes), [T(s) for s in q])
 f = pymupdf.open(d + 'out-deck.pdf'); ok('PowerPoint: a PDF that can be searched', len(f) == 5 and 'Made by a program' in f[0].get_text(), f[0].get_text())
 
 import re
@@ -98,4 +99,17 @@ f = pymupdf.open(d + 'out-odd.pdf'); ok('PDF: one that counts its pages wrong', 
 p = PSDImage.open(d + 'out-blends.psd'); q = [l for l in p]; ok('PSD: a changed layer keeps its blend mode and fill', q[3].blend_mode.name == 'VIVID_LIGHT' and q[3].opacity == 204 and q[7].left == 110 and q[7].fill_opacity in (127, 128), [(l.name, l.blend_mode.name, l.opacity) for l in q])
 p = PSDImage.open(d + 'out-groups.psd'); ok('PSD: groups stay, the empty one too', [(l.name, l.is_group() and len(l), l.opacity) for l in p if l.is_group()] == [('half', 2, 128), ('multiplied', 1, 255), ('nothing in it', 0, 255)], [(l.name, l.is_group()) for l in p])
 p = PSDImage.open(d + 'out-cropped.psd'); ok('PSD: cropped, with the mask of the group moved along', p.size == (100, 100) and p[1].is_group() and p[1].mask is not None)
+from fontTools.ttLib import TTFont
+from fontTools.pens.boundsPen import BoundsPen
+for e in ('ttf', 'otf', 'woff', 'woff2'):
+    f, w = TTFont(d + f'out-font.{e}'), TTFont(d + f'shown/bench.{e}'); G, H = f.getGlyphSet(), w.getGlyphSet(); c, k = f.getBestCmap(), w.getBestCmap()
+    def box(g, n): b = BoundsPen(g); g[n].draw(b); return b.bounds and [round(x) for x in b.bounds]
+    same = [chr(u) for u, n in k.items() if chr(u) not in 'xlHe' and (box(G, c[u]) != box(H, n) or G[c[u]].width != H[n].width)]; t = f['kern'].kernTables[0].kernTable if 'kern' in f else {}
+    ok(f'font .{e}: new letters, widths, a pair and names, and the rest as it was', not same and box(G, c[120])[:1] == [100] and abs(box(G, c[120])[3] - 775) < 3 and box(G, c[0x2603]) == [0, 0, 400, 400] and G[c[120]].width == 900 and G[c[72]].width == 2000 and t.get((c[84], c[111])) == -120 and f['name'].getDebugName(1) == 'Willow Hand' and f['name'].getDebugName(9) == 'Ana' and f.flavor == (e if 'w' in e else None), [same, box(G, c[120]), box(G, c[0x2603]), t])
+# A Visio drawing: numbers used once, parts in their order, every line on what it hangs on, and the rest of the file as it was.
+import xml.etree.ElementTree as ET
+V = '{http://schemas.microsoft.com/office/visio/2012/main}'; z, w = zipfile.ZipFile(d + 'out-flow.vsdx'), zipfile.ZipFile(d + 'shown/bench.vsdx'); pages = [ET.fromstring(z.read(n)) for n in sorted(z.namelist()) if n.startswith('visio/pages/page') and n.endswith('.xml') and n != 'visio/pages/pages.xml']; ids = [[s.get('ID') for s in p.iter(V + 'Shape')] for p in pages]; order = ['Cell', 'Trigger', 'Section', 'Text', 'Data1', 'Data2', 'Data3', 'ForeignData', 'Shapes']
+ok('Visio: every number once, parts in order, none empty', len(pages) == 2 and all(len(i) == len(set(i)) for i in ids) and all([order.index(c.tag[len(V):]) for c in s] == sorted(order.index(c.tag[len(V):]) for c in s) for p in pages for s in p.iter(V + 'Shape')) and not [1 for p in pages for n in ('Section', 'Row') for e in p.iter(V + n) if len(e) == 0])
+ok('Visio: lines say what they hang on', all(c.get('FromSheet') in i and c.get('ToSheet') in i for p, i in zip(pages, ids) for c in p.iter(V + 'Connect')) and sum(1 for p in pages for _ in p.iter(V + 'Connect')) == 6, [sum(1 for _ in p.iter(V + 'Connect')) for p in pages])
+ok('Visio: what was not touched is the same', all(z.read(n) == w.read(n) for n in w.namelist() if not n.startswith('visio/pages/') and n not in ('[Content_Types].xml', 'docProps/app.xml')), [n for n in w.namelist() if n not in z.namelist() or z.read(n) != w.read(n)])
 sys.exit(bad > 0)

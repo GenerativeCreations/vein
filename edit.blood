@@ -124,7 +124,7 @@ pub struct Bench {
 }
 
 /// Files the editor has tools for. Everything that is text comes on top of these.
-const EDITS: str = "docx docm dotx odt ott rtf xlsx xlsm xltx xls xlt ods ots pptx pptm potx ppsx odp otp csv tsv md markdown mdx pdf svg png jpg jpeg jpe jfif gif bmp webp psd psb tif tiff tga qoi ppm pgm pbm pnm pam ico cur hdr exr dds avif jxl heic heif cr2 nef x3f eml msg epub $SCENES"
+const EDITS: str = "docx docm dotx doc dot odt ott rtf xlsx xlsm xltx xls xlt ods ots pptx pptm potx ppsx ppt pps pot odp otp csv tsv md markdown mdx pdf svg png jpg jpeg jpe jfif gif bmp webp psd psb tif tiff tga qoi ppm pgm pbm pnm pam ico cur hdr exr dds avif jxl heic heif cr2 nef x3f eml msg epub ttf otf woff woff2 vsdx vstx $SCENES"
 /// 3D files. The page turns those that cannot hold a change into a .glb beside them.
 const SCENES: str = "glb gltf vrm obj stl ply fbx blend"
 

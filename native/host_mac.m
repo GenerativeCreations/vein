@@ -723,10 +723,19 @@ int32_t vein_renew_put(const uint8_t *p, size_t n) {
         return ok;
     }
 }
-void vein_renew_open(void) {
+int32_t vein_renew_can(void) {
     @autoreleasepool {
+        NSString *app = NSBundle.mainBundle.bundlePath;
+        if ([app containsString:@"/AppTranslocation/"]) return 2;
+        NSFileManager *m = NSFileManager.defaultManager;
+        return [app hasSuffix:@".app"] && [m isWritableFileAtPath:app] && [m isWritableFileAtPath:app.stringByDeletingLastPathComponent];
+    }
+}
+void vein_renew_open(const uint8_t *p, size_t n) {
+    @autoreleasepool {
+        NSString *at = text(p, n);
         NSTask *t = [NSTask new];
-        t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"]; t.arguments = @[@"-n", NSBundle.mainBundle.bundlePath];
+        t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"]; t.arguments = at.length ? @[@"-n", NSBundle.mainBundle.bundlePath, @"--args", at] : @[@"-n", NSBundle.mainBundle.bundlePath];
         [t launchAndReturnError:nil];
     }
 }

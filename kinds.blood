@@ -25,12 +25,15 @@ pub const AUDIO: str = "mp3 wav flac m4a aac ogg oga opus spx wma aif aiff aifc 
 pub const VIDEO: str = "mp4 m4v mov mkv webm avi wmv mpg mpeg 3gp 3g2 mts m2ts mk3d ogv f4v m2v vob"
 pub const DOCS: str = "pdf doc docx xls xlsx ppt pptx rtf odt ods odp msg eml heic heif svg avif jxl exr ico cur pbm pnm pam ttf otf vsdx docm dotx dot xlsm xltx xlt pptm potx ppsx pps pot ott ots otp vstx woff woff2"
 pub const APPS: str = "exe lnk msc appref-ms url bat cmd com app appimage scr pif msi msp msix msixbundle appx appxbundle appinstaller cpl jar hta chm pkg dmg deb rpm"
-pub const ARCHIVES: str = "zip 7z rar tar tgz gz tbz tbz2 bz2 txz xz tzst zst cab iso cbz cbr cb7 cbt apk ipa whl nupkg xpi vsix lha lzh cpio xar"
+pub const ARCHIVES: str = "zip 7z rar tar tgz gz tbz tbz2 bz2 txz xz tzst zst cab iso cbz cbr cb7 cbt apk ipa whl nupkg xpi vsix lha lzh cpio xar photoslibrary"
 pub const TABLES: str = "csv tsv"
 pub const TEXTS: str = "txt log ini cfg conf toml yaml yml json jsonc json5 xml html htm css scss less js mjs cjs jsx ts mts cts tsx py pyw rs blood c h cc cpp hpp cxx m mm cs java kt kts swift go rb php lua sh bash zsh fish ps1 psm1 sql graphql proto r jl dart scala clj ex exs erl hs ml vue svelte astro gd gdshader glsl hlsl wgsl vert frag shader cginc tex bib srt vtt ass command applescript vbs jse wsf wsh desktop diff patch env lock gitignore gitattributes editorconfig dockerfile makefile cmake gradle properties reg inf rst org adoc nfo unity prefab asset meta mat tscn tres uproject sln csproj vcxproj plist"
 
-/// On a Mac a program is a folder that behaves like one file.
-pub fn is_bundle(name: str) -> bool { std.os.target() is .MacOs && ext_of(name) == "app" }
+/// On a Mac a program is a folder that behaves like one file, and so is the library of Photos.
+pub fn is_bundle(name: str) -> bool { std.os.target() is .MacOs && (ext_of(name) == "app" || is_photos(name)) }
+
+/// The library of Apple's Photos. It opens like an archive, as pictures by year (`native/photos.h`).
+pub fn is_photos(name: str) -> bool { ext_of(name) == "photoslibrary" }
 
 /// What the person calls the system Vein runs on.
 pub fn system_name() -> str { match std.os.target() { .Windows => "Windows", .MacOs => "macOS", _ => "This system" } }

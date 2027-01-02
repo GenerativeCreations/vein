@@ -1,0 +1,29 @@
+/** Finds the way of a connector between two shapes: along right angles and around what stands between. Inches on the page, with y going up. */
+export type P = [number, number]
+export type Box = [number, number, number, number]
+/** An end of a line: the places it may leave from, each with the way it goes there. No way: any. */
+export interface End { at: { p: P; d: P | null }[]; box?: Box }
+
+const GAP = 0.125
+export const sides = (b: Box): End['at'] => [{ p: [b[2], (b[1] + b[3]) / 2], d: [1, 0] }, { p: [b[0], (b[1] + b[3]) / 2], d: [-1, 0] }, { p: [(b[0] + b[2]) / 2, b[3]], d: [0, 1] }, { p: [(b[0] + b[2]) / 2, b[1]], d: [0, -1] }]
+/** The way out of a box nearest to a place on its edge. */
+export function wayOut(p: P, b: Box): P | null { const d: [number, P][] = [[Math.abs(b[2] - p[0]), [1, 0]], [Math.abs(p[0] - b[0]), [-1, 0]], [Math.abs(b[3] - p[1]), [0, 1]], [Math.abs(p[1] - b[1]), [0, -1]]]; d.sort((a, c) => a[0] - c[0]); return d[0][0] < Math.min(b[2] - b[0], b[3] - b[1]) * 0.3 + 0.02 ? d[0][1] : null }
+
+export function around(a: End, z: End, walls: Box[]): P[] {
+  const fat = (b: Box, by: number): Box => [b[0] - by, b[1] - by, b[2] + by, b[3] + by], own = [a.box, z.box].filter((b): b is Box => !!b), far = (b: Box) => { const m = a.at[0].p, n = z.at[0].p, x = (m[0] + n[0]) / 2, y = (m[1] + n[1]) / 2; return Math.hypot((b[0] + b[2]) / 2 - x, (b[1] + b[3]) / 2 - y) }, all = [...own, ...walls.sort((p, q) => far(p) - far(q)).slice(0, 36)]
+  const S = a.at.map((e) => ({ ...e, o: e.d ? ([e.p[0] + e.d[0] * GAP, e.p[1] + e.d[1] * GAP] as P) : e.p })), T = z.at.map((e) => ({ ...e, o: e.d ? ([e.p[0] + e.d[0] * GAP, e.p[1] + e.d[1] * GAP] as P) : e.p }))
+  const line = (i: 0 | 1) => { const v: number[] = [...S, ...T].map((e) => e.o[i]); for (const b of all) v.push(b[i] - GAP, b[i + 2] + GAP); const [p, q] = own; if (p && q) { if (p[i + 2] < q[i]) v.push((p[i + 2] + q[i]) / 2); else if (q[i + 2] < p[i]) v.push((q[i + 2] + p[i]) / 2) } else v.push((S[0].o[i] + T[0].o[i]) / 2); return v.sort((m, n) => m - n).filter((x, k, l) => !k || x - l[k - 1] > 1e-6) }
+  const X = line(0), Y = line(1), W = X.length, near = (l: number[], v: number) => { let b = 0; for (let i = 1; i < l.length; i++) if (Math.abs(l[i] - v) < Math.abs(l[b] - v)) b = i; return b }, hard = all.map((b) => fat(b, GAP * 0.4)), shut = (x0: number, y0: number, x1: number, y1: number) => { let n = 0; const l = Math.min(x0, x1), r = Math.max(x0, x1), d = Math.min(y0, y1), u = Math.max(y0, y1); for (const b of hard) if (r > b[0] && l < b[2] && u > b[1] && d < b[3]) n++; return n }
+  // Shortest way, where every corner costs as much as some length, and going through a shape a lot.
+  const D: P[] = [[1, 0], [0, 1], [-1, 0], [0, -1]], n = W * Y.length, cost = new Float64Array(n * 4).fill(Infinity), from = new Int32Array(n * 4).fill(-1), heap: [number, number][] = [], push = (c: number, k: number) => { let i = heap.length; heap.push([c, k]); while (i) { const p = (i - 1) >> 1; if (heap[p][0] <= c) break; heap[i] = heap[p]; i = p } heap[i] = [c, k] }, pop = () => { const t = heap[0], l = heap.pop()!; if (heap.length) { let i = 0; for (;;) { let c = i * 2 + 1; if (c >= heap.length) break; if (c + 1 < heap.length && heap[c + 1][0] < heap[c][0]) c++; if (heap[c][0] >= l[0]) break; heap[i] = heap[c]; i = c } heap[i] = l } return t }
+  const CORNER = 0.6, src = new Map<number, number>(), goal = new Map<number, { e: number; dir: number }[]>(); S.forEach((e, i) => { const node = near(Y, e.o[1]) * W + near(X, e.o[0]); D.forEach((d, q) => { if (e.d && (d[0] !== e.d[0] || d[1] !== e.d[1])) return; const k = node * 4 + q; if (cost[k] > 0) { cost[k] = 0; src.set(k, i); push(0, k) } }) })
+  T.forEach((e, i) => { const node = near(Y, e.o[1]) * W + near(X, e.o[0]); goal.set(node, [...(goal.get(node) ?? []), { e: i, dir: e.d ? D.findIndex((d) => d[0] === -e.d![0] && d[1] === -e.d![1]) : -1 }]) })
+  let end = -1, which = 0, best = Infinity
+  while (heap.length) { const [c, k] = pop(); if (c >= best) break; if (c > cost[k]) continue; const node = k >> 2, q = k & 3, x = node % W, y = (node - x) / W; for (const g of goal.get(node) ?? []) { const t = c + (g.dir < 0 || g.dir === q ? 0 : g.dir === (q + 2) % 4 ? 4 * CORNER : CORNER); if (t < best) { best = t; end = k; which = g.e } }
+    for (let r = 0; r < 4; r++) { if (r === (q + 2) % 4) continue; const nx = x + D[r][0], ny = y + D[r][1]; if (nx < 0 || ny < 0 || nx >= W || ny >= Y.length) continue; const len = Math.abs(X[nx] - X[x]) + Math.abs(Y[ny] - Y[y]), t = c + len + (r === q ? 0 : CORNER) + shut(X[x], Y[y], X[nx], Y[ny]) * 6, m = (ny * W + nx) * 4 + r; if (t < cost[m] - 1e-9) { cost[m] = t; from[m] = k; push(t, m) } } }
+  if (end < 0) return [a.at[0].p, z.at[0].p]; const mid: P[] = []; let k = end; while (k >= 0) { const node = k >> 2; mid.unshift([X[node % W], Y[Math.floor(node / W)]]); if (from[k] < 0) break; k = from[k] } const s = S[src.get(k) ?? 0], t = T[which], pts = [s.p, ...mid, t.p]
+  // Points on a straight line between two others say nothing.
+  const out: P[] = []; for (const p of pts) { const l = out.length, q = out[l - 1]; if (q && Math.abs(q[0] - p[0]) < 1e-6 && Math.abs(q[1] - p[1]) < 1e-6) continue; if (l > 1) { const o = out[l - 2]; if ((Math.abs(o[0] - q[0]) < 1e-6 && Math.abs(q[0] - p[0]) < 1e-6) || (Math.abs(o[1] - q[1]) < 1e-6 && Math.abs(q[1] - p[1]) < 1e-6)) out.pop() } out.push(p) } return out.length > 1 ? out : [s.p, t.p]
+}
+/** The point in the middle of a line, by its length. */
+export function halfway(l: P[]): P { const d = l.slice(1).map((p, i) => Math.hypot(p[0] - l[i][0], p[1] - l[i][1])); let r = d.reduce((a, b) => a + b, 0) / 2; for (let i = 0; i < d.length; i++) { if (r <= d[i]) { const t = d[i] ? r / d[i] : 0; return [l[i][0] + (l[i + 1][0] - l[i][0]) * t, l[i][1] + (l[i + 1][1] - l[i][1]) * t] } r -= d[i] } return l[0] }

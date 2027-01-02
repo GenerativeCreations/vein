@@ -33,12 +33,12 @@ window.VeinPart = {}
 window.VeinWorker = () => worker
 window.VeinData = unpack
 
-const PAGES = 'docx docm dotx md markdown mdx odt ott rtf', SHEETS = 'xlsx xlsm xltx ods ots csv tsv', DECKS = 'pptx pptm potx ppsx odp otp', PICTURES = 'png jpg jpeg jpe jfif webp gif bmp avif ico cur psd psb tif tiff tga qoi ppm pgm pbm pnm pam hdr exr dds jxl heic heif cr2 nef x3f'
+const PAGES = 'docx docm dotx doc dot md markdown mdx odt ott rtf', SHEETS = 'xlsx xlsm xltx ods ots csv tsv', DECKS = 'pptx pptm potx ppsx odp otp', PICTURES = 'png jpg jpeg jpe jfif webp gif bmp avif ico cur psd psb tif tiff tga qoi ppm pgm pbm pnm pam hdr exr dds jxl heic heif cr2 nef x3f'
 /** Shown, and not changed. `TABLES` go through the grid, as an .xlsx made from them in memory. */
-const VIEWS = 'doc dot ppt pps pot vsdx vstx eml msg ttf otf woff woff2', TABLES = 'xls xlt', LIVE = 'eml msg epub', LOOKS = 'svg avif ico cur exr jxl'
+const OLD_DECKS = 'ppt pps pot', VIEWS = 'eml msg', DRAWINGS = 'vsdx vstx', TABLES = 'xls xlt', LIVE = 'eml msg epub', LOOKS = 'svg avif ico cur exr jxl ttf otf woff woff2', TYPES = 'ttf otf woff woff2'
 const has = (list: string, e: string) => ` ${list} `.includes(` ${e} `)
 const MODELS = 'glb gltf vrm obj stl ply fbx blend'
-export const canEdit = (name: string) => { const e = extOf(name); return has(`${PAGES} ${SHEETS} ${TABLES} ${DECKS} ${PICTURES} ${MODELS} ${LIVE} pdf`, e) }
+export const canEdit = (name: string) => { const e = extOf(name); return has(`${PAGES} ${SHEETS} ${TABLES} ${DECKS} ${OLD_DECKS} ${PICTURES} ${MODELS} ${LIVE} ${TYPES} ${DRAWINGS} pdf`, e) }
 
 /** Whether what is on the page was chosen for someone who only looks. Then it is no good to edit in, and `look` opens the file again. Ask `viewing()` and never `looking` wherever a surface is chosen. */
 let viewed = false
@@ -59,7 +59,16 @@ async function surfaceFor(name: string, bytes: Bytes): Promise<Surface> {
     if (e === 'rtf') throw new Error('This is not a Rich Text file, or it is damaged.')
   }
   if (has(LIVE, e) && (e === 'epub' || !viewing())) { await part('view'); return window.VeinPart[e === 'epub' ? 'book' : 'letter'](name, bytes, frame) }
-  if ((has(LOOKS, e) && !picture && viewing()) || (has(VIEWS, e) && !picture && !pdf && !(zip && has('doc dot ppt pps pot', e)))) return view()
+  if (has('doc dot', e) && !zip) {
+    if (!old) return view() // A page of the web by that name.
+    await part('view'); const b = window.VeinDoc(bytes); return beside(await openPage(name + '.docx', b, frame), bytes, b, 'docx', window.VeinDocGone(bytes))
+  }
+  if ((has(LOOKS, e) && !picture && viewing()) || (has(VIEWS, e) && !picture && !pdf)) return view()
+  if (has(TYPES, e) && !zip && !pdf && !picture) { await part('face'); return window.VeinPart.face(name, bytes, frame) }
+  if (has(DRAWINGS, e) && !pdf && !picture) { await part('flow'); return window.VeinPart.flow(name, bytes, frame) }
+  if (has(OLD_DECKS, e) && !zip && !pdf && !picture) {
+    await part('view'); const b = window.VeinPpt(bytes); await part('deck'); return beside(await window.VeinPart.deck(name + '.pptx', b, frame), bytes, b, 'pptx', window.VeinPptGone(bytes))
+  }
   if (has('ods ots', e) && !old) { await part('hub'); const o = window.VeinHub.ods(bytes); return lent(name, bytes, { file: o.xlsx, ext: 'xlsx', back: (b, lost) => o.back(b, window.VeinNumber, lost) }) }
   if (has(TABLES, e) && (old || !zip)) { await part('view'); const only = viewing(), b = window.VeinTables(name, bytes, !only), gone = only ? [] : window.VeinGone(bytes); await part('sheet'); const s = await window.VeinPart.sheet(name + '.xlsx', b, frame); return only ? s : beside(s, bytes, b, 'xlsx', gone) }
   if (is(0x67, 0x6c, 0x54, 0x46) || has(MODELS, e)) { await part('scene'); return window.VeinPart.scene(name, bytes, frame) }
@@ -72,7 +81,7 @@ async function surfaceFor(name: string, bytes: Bytes): Promise<Surface> {
     return copies(s, 'ods', (b, lost) => window.VeinHub.toOds(b, window.VeinNumber, lost), 'plain')
   }
   if (has('odp otp', e) && !old) { await part('hub'); const o = window.VeinHub.odp(bytes); return lent(name, bytes, { file: o.pptx, ext: 'pptx', back: o.back }) }
-  if (has(DECKS, e) || has('ppt pps pot', e)) { await part('deck'); return copies(await window.VeinPart.deck(name, bytes, frame), 'odp', (b, lost) => window.VeinHub.toOdp(b, lost)) }
+  if (has(DECKS, e) || has(OLD_DECKS, e)) { await part('deck'); return copies(await window.VeinPart.deck(name, bytes, frame), 'odp', (b, lost) => window.VeinHub.toOdp(b, lost)) }
   if (has('odt ott', e)) { await part('hub'); const o = window.VeinHub.odt(bytes); return lent(name, bytes, { file: o.docx, ext: 'docx', back: o.back }) }
   if (has('md markdown mdx', e)) return openPage(name, bytes, frame)
   if (has(PAGES, e) || has('doc dot', e)) {
@@ -233,7 +242,7 @@ function build(st: Map<ToolId, ToolState>) {
   }
 }
 function toolFor(id: ToolId, st: ToolState): HTMLElement {
-  const label = NAMES[id], tip = label + (KEYS[id] ? ` (${keyName(KEYS[id])})` : '')
+  const label = st.name ?? NAMES[id], tip = label + (KEYS[id] ? ` (${keyName(KEYS[id])})` : '')
   const run = (v?: string) => { now?.run(id, v); frame.touch() }
   if (id === 'style' || id === 'font') {
     const all: [string, string][] = id === 'font' ? FONTS.map((f) => [f, f]) : (st.options ?? []).map(([v, n]) => [v, n])
@@ -246,7 +255,7 @@ function toolFor(id: ToolId, st: ToolState): HTMLElement {
     return i
   }
   const tint = id === 'color' || id === 'fill'
-  const b = h('button', { class: 't' + (tint ? ' tint' : ''), 'data-t': id, title: tip, 'aria-label': label, onmousedown: (e: Event) => e.preventDefault() }, icon(id), tint && h('span', { class: 'dot' }), CHOICES[id] && !tint && null)
+  const b = h('button', { class: 't' + (tint ? ' tint' : ''), 'data-t': id, title: tip, 'aria-label': label, onmousedown: (e: Event) => e.preventDefault() }, icon(st.icon ?? id), tint && h('span', { class: 'dot' }), CHOICES[id] && !tint && null)
   b.onclick = () => {
     if (tint) return colors(b, id === 'fill', run)
     if (id === 'table') return tableSize(b, run)
@@ -326,8 +335,8 @@ function toolList(s: Surface): More[] {
   const list: More[] = []
   for (const g of ORDER) for (const id of g) if (s.state(id)?.able !== false && s.state(id)) {
     const c = id === 'style' ? undefined : s.state(id)!.options?.map(([v, n]): [string, string] => [v, n]).filter(([v]) => v) ?? CHOICES[id]?.()
-    if (c) for (const [v, n] of c) list.push({ name: `${NAMES[id]}: ${n}`, group: 'Toolbar', run: () => s.run(id, v) })
-    else if (!['style', 'font', 'size', 'color', 'fill', 'table'].includes(id)) list.push({ name: NAMES[id], group: 'Toolbar', keys: keyName(KEYS[id]), run: () => s.run(id) })
+    if (c) for (const [v, n] of c) list.push({ name: `${s.state(id)!.name ?? NAMES[id]}: ${n}`, group: 'Toolbar', run: () => s.run(id, v) })
+    else if (!['style', 'font', 'size', 'color', 'fill', 'table'].includes(id)) list.push({ name: s.state(id)!.name ?? NAMES[id], group: 'Toolbar', keys: keyName(KEYS[id]), run: () => s.run(id) })
   }
   list.push(...(s.more?.() ?? []))
   if (s.find) list.push({ name: 'Find and replace', group: 'Edit', keys: keyName('F'), run: () => openFind() })

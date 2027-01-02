@@ -114,7 +114,7 @@ export async function openPage(name: string, bytes: Bytes, frame: Frame): Promis
 
   const askPages = () => { if (!paging && paper) { paging = true; setTimeout(() => { paging = false; if (el.isConnected) layEdges() }, 60) } }
   let paging = false, leaves: Leaf[] = [], k = 1
-  const layer = h('div', { class: 'edges' })
+  const layer = h('div', { class: 'edges' }), under = h('div', { class: 'edges low' })
   const layEdges = () => {
     if (!word || !paper) return
     const wide = (paper.w - paper.left - paper.right) * PT, H = paper.h * PT
@@ -169,7 +169,7 @@ export async function openPage(name: string, bytes: Bytes, frame: Frame): Promis
         used.add(key)
         let box = drawn.get(key)
         const say = part ? `${Math.round(bottom)}:${part}:${e.text[part]}:${leaf.no}:${pages}:${info.fmt}` : ''
-        if (!box) { box = h('div', { class: 'edge ' + kind }); drawn.set(key, box); layer.append(box) }
+        if (!box) { box = h('div', { class: 'edge ' + kind }); drawn.set(key, box); under.append(box) }
         if (!mine && part && box.dataset.say !== say) {
           const d = h('div', { class: 'ProseMirror' })
           d.append(DOMSerializer.fromSchema(schema).serializeFragment(word.sides[e.text[part]].content)); mark(d, word.sides[e.text[part]])
@@ -507,7 +507,7 @@ export async function openPage(name: string, bytes: Bytes, frame: Frame): Promis
   })
   const first = body.state.doc
   if (word) {
-    sheet.append(layer)
+    sheet.append(under, layer)
     sheet.addEventListener('dblclick', (e) => {
       if ((e.target as HTMLElement).closest('.edge.open')) return
       const note = (e.target as HTMLElement).closest<HTMLElement>('[data-note1],[data-foot]'); if (note) { e.preventDefault(); return openNote(note.dataset.note1 ?? note.dataset.foot!) }

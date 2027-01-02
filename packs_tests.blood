@@ -58,3 +58,25 @@ test "Vein waits for open archives before it closes" {
     a.pack_end = 2
     assert !a.closing()
 }
+
+test "a Photos library opens as pictures that are never saved back" {
+    provide { std.sys.Host, Arrivals } {
+    assert is_photos("Photos Library.photoslibrary") && !is_photos("photos.zip")
+    assert kind_of("Photos Library.photoslibrary", false) is .Archive && kind_of("Photos Library.photoslibrary", true) is .Folder
+    let t = std.test.TempDir.with_prefix("vein")?
+    defer std.test.TempDir.close_quiet(move t)
+    let lib = join(t.path(), "My.photoslibrary")
+    assert pack_leaf("My.photoslibrary") == "My" && pack_leaf("a.zip") == "a.zip"
+    let out = join(t.path(), pack_leaf(leaf_of(lib)))
+    let _ = (try std.sys.Fs.make_dir_all(join(out, "2026"))).ok()
+    let a = App {}
+    a.panes.push(Pane { id: 1, hist: History.start(lib.clone()), kind: .Archive, pack: 1, pack_dir: out.clone() })
+    unpacked(mut a, 1, 11)
+    assert a.panes[0].error.contains("Privacy & Security, Photos") && a.packs.is_empty()
+    a.panes[0].pack = 1
+    unpacked(mut a, 1, 14)
+    assert a.panes[0].path() == out && a.panes[0].kind is .Folder && a.panes[0].grid
+    assert a.panes[0].sorting().by is .Modified && a.pack_fixed(join(out, "2026"))
+    assert a.note.contains("iCloud") && a.said(join(out, "2026")) == join(lib, "2026")
+    }
+}

@@ -324,10 +324,26 @@ int32_t vein_renew_put(const uint8_t *p, size_t n) {
     free(from);
     return ok;
 }
-void vein_renew_open(void) {
-    wchar_t exe[1000], old[1040], line[1010];
-    if (!own_names(exe, old)) return;
-    swprintf(line, 1010, L"\"%ls\"", exe);
+int32_t vein_renew_can(void) {
+    wchar_t exe[1000], old[1040], new[1040], gone[1040];
+    if (!own_names(exe, old)) return 0;
+    swprintf(new, 1040, L"%ls.new", exe);
+    swprintf(gone, 1040, L"%ls.try", exe);
+    HANDLE f = CreateFileW(new, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    CloseHandle(f);
+    // Some folders let a file be made but not renamed or removed, and the old program has to step aside.
+    int ok = MoveFileExW(new, gone, MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!DeleteFileW(ok ? gone : new)) ok = 0;
+    return ok;
+}
+void vein_renew_open(const uint8_t *p, size_t n) {
+    wchar_t exe[1000], old[1040], line[6000], *at = wide(p, n);
+    if (!own_names(exe, old)) { free(at); return; }
+    size_t k = at ? wcslen(at) : 0;
+    if (k && k < 4000 && !wcschr(at, L'"')) swprintf(line, 6000, L"\"%ls\" \"%ls%ls\"", exe, at, at[k - 1] == L'\\' ? L"\\" : L"");
+    else swprintf(line, 6000, L"\"%ls\"", exe);
+    free(at);
     STARTUPINFOW s = { .cb = sizeof s }; PROCESS_INFORMATION i;
     if (CreateProcessW(exe, line, NULL, NULL, FALSE, 0, NULL, NULL, &s, &i)) { CloseHandle(i.hThread); CloseHandle(i.hProcess); }
 }

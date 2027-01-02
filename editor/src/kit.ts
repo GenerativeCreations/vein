@@ -3,7 +3,7 @@
 export type Bytes = Uint8Array<ArrayBuffer>
 
 /** What a tool looks like right now. Undefined means "not for what is selected". */
-export interface ToolState { on?: boolean; able?: boolean; value?: string; /** What the tool's menu offers here: value, name, and a small drawing. */ options?: [string, string, string?][] }
+export interface ToolState { on?: boolean; able?: boolean; value?: string; /** What the tool is called here, where that is not the usual. */ name?: string; icon?: string; /** What the tool's menu offers here: value, name, and a small drawing. */ options?: [string, string, string?][] }
 
 /** Everything the frame knows about the thing being edited. Each kind of file has one of these. */
 export interface Surface {
@@ -173,6 +173,7 @@ const P: Record<string, string> = {
   move: 'M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3', turn: 'M20 5v5h-5M19.500 10A8 8 0 1020 14M12 12h.01', scale: 'M4 14v6h6M4 20L20 4M14 4h6v6', snap: 'M6 4v8a6 6 0 0012 0V4h-4v8a2 2 0 01-4 0V4zM6 8h4M14 8h4', add: 'M12 3l8 4.500v9L12 21l-8-4.500v-9zM4 7.500l8 4.500 8-4.500M12 12v9', focus: 'M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M12 9a3 3 0 100 6 3 3 0 000-6z',
   comment: 'M4 5h16v11h-9l-4 4v-4H4zM8 9h8M8 12h5', track: 'M4 20l1-4L15 6l3 3L8 19zM13 20h7M17 4l3 3', check: 'M5 13l4 4L19 7', reply: 'M9 7L4 12l5 5M4 12h9a7 7 0 017 7',
   chart: 'M4 20h16M7 20v-7M12 20V6M17 20v-10', picture: 'M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15.500 9h.01', table: 'M4 5h16v14H4zM4 10h16M4 14.500h16M10 5v14', link: 'M10 14a4 4 0 006 0l3-3a4 4 0 00-6-6l-1 1M14 10a4 4 0 00-6 0l-3 3a4 4 0 006 6l1-1', break: 'M6 3v6h12V3M6 21v-6h12v6M3 12h2M8 12h3M13 12h3M19 12h2',
+  join: 'M4 4h6v6H4zM14 14h6v6h-6zM10 7h7v7', group: 'M4 4h10v10H4zM10 10h10v10H10z',
   search: 'M16 16l5 5M18 11a7 7 0 11-14 0 7 7 0 0114 0z', save: 'M12 4v11M7 11l5 5 5-5M5 20h14', more: 'M5 12h.01M12 12h.01M19 12h.01', side: 'M4 5h16v14H4zM15 5v14', down: 'M7 10l5 5 5-5', plus: 'M12 5v14M5 12h14', close: 'M6 6l12 12M18 6L6 18', eye: 'M3 12s3.500-6 9-6 9 6 9 6-3.500 6-9 6-9-6-9-6zM14.500 12a2.500 2.500 0 11-5 0 2.500 2.500 0 015 0z', up: 'M7 14l5-5 5 5',
 }
 export function icon(id: string): SVGSVGElement {

@@ -114,6 +114,10 @@ A 3D file (glb, gltf, vrm, obj, stl, ply, fbx, blend) opens as a scene. Click a 
 - AVIF and JPEG XL are packed anew when they change, at high quality and with 8 bits for each color. Moving ones can only be looked at.
 - Camera raw files (.cr2, .nef, .x3f) open with the finished picture the camera put inside them. A change makes a .jpg beside the raw file, which is never written. iPhone pictures (.heic) work the same way, on a Mac only.
 - Excel files from before 2007 (.xls, .xlt) open with their formulas and looks. A change makes an .xlsx beside them and the editor goes on in that one. Charts, pictures, macros and rules that color cells stay behind in the old file; the first save says which of them it had.
+- Word files from before 2007 (.doc, .dot) open as the document they would be in today's Word (`olddoc.ts`): styles, lists, tables, sections, headers, notes, comments, tracked changes, fields, pictures and shapes. A change makes a .docx beside them, and the editor goes on in that one. Macros, objects of other programs and the bends of WordArt stay behind in the old file. Word 95 and older, and files with a password, are refused with the reason. `node test/old.mjs OUT FILE…` checks any file.
+- PowerPoint files from before 2007 (.ppt, .pps, .pot) open as the presentation they would be in today's PowerPoint (`oldppt.ts`): masters and layouts, text with its levels and bullets, shapes, tables, pictures (also those of an old Mac), WordArt, charts as they looked, notes, comments, links and transitions. A change makes a .pptx beside them, and the editor goes on in that one. Animations, macros, sounds and films, and objects of other programs (their pictures come along) stay behind in the old file; the first save says which of them it had.
+- A font (.ttf, .otf, .woff, .woff2) opens with all its letters, and a line to try it on that shows every change at once. Enter or a double click puts a letter on the drawing board: points and handles move by hand, the pen and the shapes draw new lines, a double click on a line adds a point, and a drawing (SVG) can be pasted or dropped in. The panel sets widths, the space on both sides and between two letters, and what the font is called. New letters can be added; one with an accent is put together from the letters the font has. The editor reads and writes fonts itself (`fontfile.ts`, `fontbox.ts`, `fontcff.ts`), and only what changed is written anew. Hints for small sizes go from the letters that changed. Collections (.ttc) and fonts made of pictures are only shown.
+- A Visio drawing (.vsdx, .vstx) opens with its shapes on a shelf at the left, the page in the middle with its other pages below, and everything about what is picked on the right. A shape is dragged from the shelf; the small arrows around a picked one lay the next beside it and connect the two. Connectors hang on shapes or on points of them, find their way around what is between, and follow when a shape moves. Words are typed right in a shape. Groups, layers, backgrounds, shape data, links, locks and the drawing's own masters are there too, and Visio's formulas are worked out as Visio does, so a shape that is made wider keeps its form. The file is changed only where something was changed (`editor/src/visiofile.ts`). Lines do not jump over each other, and the old .vsd is not read.
 - E-mail (.eml, .msg) opens as a letter: subject, people, attachments and the words, with pictures where they stand. Only the lines and parts that change are written anew (`letter.ts`), and the plain version of the words follows. An Outlook message (.msg) is never written; a change makes an .eml beside it, which Outlook and Mail open.
 - E-books (.epub) open with their chapters at the side. Words, pictures, tables and links are edited in the look of the book; chapters can be added, renamed, moved and deleted, and title and author changed. Chapters nobody touched go back as they were, and in a changed one everything around the change does too (`book.ts`). Pages that are pictures can be moved but not written in. Books locked to a store do not open. `node test/letters.mjs OUT FILE… && python3 test/letters.py OUT FILE…` checks letters and books.
 - A file never turns into another format under its old name. The page names a new file when the old kind cannot hold a change, and Vein looks at the first bytes of everything before it writes (`foreign_form` in `edit.blood`).
@@ -225,9 +229,9 @@ Word, Excel and PowerPoint files show their words there, and search
 finds those words too. Opened in a pane, they are drawn by the editor's own page without its tools (`look_at` in
 `edit.blood`): nothing in it can change, the pencil turns the same page into the editor, and one page serves
 whichever file is opened next. Files over 50 MB, files the page refuses, and a Windows without Chromium get the
-system's own preview. The same page also draws OpenDocument slides, e-mail (EML and Outlook MSG, which the editor changes), Visio drawings,
+system's own preview. The same page also draws OpenDocument slides, e-mail (EML and Outlook MSG, which the editor changes), Visio drawings (`editor/src/flow.ts`, which also edits them),
 fonts, SVG, AVIF, JPEG XL, OpenEXR and icons, and on Windows the Word, Excel and PowerPoint files of
-older programs (`editor/src/view.ts`). Those are only shown, never changed; an SVG is edited as text. A Windows PC without Chromium offers to
+older programs (`editor/src/view.ts`). An SVG is edited as text. A Windows PC without Chromium offers to
 fetch it when such a file is opened and the system has nothing to show it with. EPUB books open a page at a time and remember the page. Photoshop files, camera raw
 files, HDR and DDS open as pictures, and STL, OBJ, PLY, glTF, Blender (`blend.blood`) and FBX (`fbx.blood`) files as models
 you turn by dragging. A .blend is read without Blender: every version since 2.4, with places, parents, colors, mirrors, rows of
@@ -257,6 +261,14 @@ Nothing here is fetched until you press the button for it.
 - **Web pages:** Chromium, 181 MB to fetch and about 370 MB on disk. While pages are in use Vein looks once a
   day for a newer build and changes over at the next start. This build has no H.264, AAC or Widevine, so some
   video sites and Netflix will not play.
+
+## The Photos library
+
+On a Mac, `Photos Library.photoslibrary` opens as pictures, a folder for each year, newest first. macOS asks once
+whether Vein may see your photos. Vein only reads the library (`native/photos.h`): what you see are clones in Vein's
+own folder, which take no room and go when Vein closes. Edited pictures show with their edits. Hidden and deleted
+ones stay out. A picture that is only in iCloud shows as the small copy on the Mac, if there is one. A library on
+another disk than the home folder does not open yet.
 
 ## Archives
 

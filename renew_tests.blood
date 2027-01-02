@@ -44,3 +44,7 @@ test "versions are compared as numbers" {
 test "the version is the same everywhere it is written" {
     provide { std.sys.Host, Arrivals } { assert std.sys.Fs.read_text("package.blood")?.contains("version: \"$VERSION\"") }
 }
+
+test "a version this copy cannot take says what to do" {
+    assert cannot_renew("2.0.0", 2).contains("Applications") && cannot_renew("2.0.0", 0).contains("vein.red")
+}

@@ -44,6 +44,7 @@ cat > "$app/Contents/Info.plist" <<'P'
 TYPES
 </array>
 <key>NSMicrophoneUsageDescription</key><string>Vein listens when you press the microphone, and turns what you say into words on this Mac.</string>
+<key>NSPhotoLibraryUsageDescription</key><string>Vein shows the pictures in your Photos library when you open it. It never changes the library.</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
 </dict></plist>
 P
@@ -63,11 +64,11 @@ named=$(mktemp)
 sed -i '' -e "/^TYPES$/r $named" -e '/^TYPES$/d' "$app/Contents/Info.plist"
 version=$(sed -n 's/^ *version: "\(.*\)".*/\1/p' "$here/package.blood" | head -1)
 sed -i '' "s/VERSION/$version/" "$app/Contents/Info.plist"
-# A hardened program gets no microphone without this line in its signature.
+# A hardened program gets no microphone and no Photos library without these lines in its signature: macOS says no without asking.
 rights=$(mktemp); cat > "$rights" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>
+<plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/><key>com.apple.security.personal-information.photos-library</key><true/></dict></plist>
 P
 if [ -n "${VEIN_SIGN:-}" ]; then sign=(--options runtime --timestamp --sign "$VEIN_SIGN"); else sign=(--sign -); fi
 if [ -n "${3:-}" ]; then codesign --force "${sign[@]}" "$app/Contents/Frameworks/libtinyasr.dylib"; fi

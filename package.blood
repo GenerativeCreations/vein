@@ -1,7 +1,7 @@
 /// Vein: one window for folders, files and apps.
 Package {
     name: "vein"
-    version: "1.0.1"
+    version: "1.0.2"
     entry: "vein.main"
     toolchain: "0.0.28"
     windows: Windows {
@@ -15,6 +15,7 @@ Package {
             c_sources: ["native/host_mac.m", "native/give_mac.m", "native/quick_mac.m", "native/friend_mac.m", "native/web_mac.m", "native/mkv.c", "native/player.c", "native/ear_mac.m", "native/carry.c", "native/room.c", "native/zip.c", "native/brain.c", "native/ear.c", "native/agent.c"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: ["AppKit", "AVFoundation", "AudioToolbox", "CoreMedia", "VideoToolbox", "Quartz", "QuickLookThumbnailing", "UniformTypeIdentifiers", "ImageIO", "CoreGraphics", "QuartzCore", "WebKit", "CoreServices", "Security"]
+            libs: ["sqlite3"]
         }
         windows: Link {
             c_sources: ["native/host_win.c", "native/give_win.c", "native/quick_win.c", "native/friend_win.c", "native/pdf_win.c", "native/web_win.c", "native/player.c", "native/carry.c", "native/room.c", "native/zip.c", "native/brain.c", "native/ear.c", "native/agent.c"]

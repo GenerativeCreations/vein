@@ -1,7 +1,7 @@
 /** The words on a slide: how they look, from the theme down to the letter, and typing in them. */
 import { Schema, type Node as Doc, type Mark, type NodeSpec } from 'prosemirror-model'
 import { EditorState, TextSelection, type Command, type Transaction } from 'prosemirror-state'
-import { EditorView, type NodeView } from 'prosemirror-view'
+import { Decoration, DecorationSet, EditorView, type NodeView } from 'prosemirror-view'
 import { history, redo, undo, undoDepth, redoDepth } from 'prosemirror-history'
 import { baseKeymap, splitBlock } from 'prosemirror-commands'
 import { keymap } from 'prosemirror-keymap'
@@ -10,6 +10,7 @@ import { dml, solidXml } from './dml'
 import { parse, piece, XML } from './deck'
 
 import { paraOf, readRun, type Para, type Run, type Source } from './slidepara'
+import { signOf } from './signs'
 export * from './slidepara'
 
 const quoted = (f: string) => `'${f.replace(/['\\;]/g, '')}'`
@@ -40,8 +41,6 @@ export function numbered(type: string, n: number) {
   const v = /^alpha/.test(type) ? letters(n) : /^roman/.test(type) ? roman(n) : String(n), u = /Uc/.test(type) ? v.toUpperCase() : v
   return /ParenBoth$/.test(type) ? `(${u})` : /ParenR$/.test(type) ? u + ')' : /Period$/.test(type) ? u + '.' : /Minus$/.test(type) ? `- ${u} -` : u
 }
-// Bullets in the old symbol fonts are other letters in every other font.
-const SYMBOL: Record<string, string> = { '§': '▪', 'ü': '✓', 'Ø': '➢', 'v': '❖', 'q': '❑', 'n': '■', 'l': '●', 'o': '○', '·': '•', 'à': '→', 'Ä': '➔' }
 export const NUMBERS: [string, string][] = [['arabicPeriod', '1. 2. 3.'], ['arabicParenR', '1) 2) 3)'], ['alphaLcPeriod', 'a. b. c.'], ['alphaUcPeriod', 'A. B. C.'], ['alphaLcParenR', 'a) b) c)'], ['romanUcPeriod', 'I. II. III.'], ['romanLcPeriod', 'i. ii. iii.']]
 export const MARKS: [string, string][] = [['•', '•'], ['○', '○'], ['■', '■'], ['–', '–'], ['➔', '➔'], ['✓', '✓'], ['★', '★']]
 
@@ -49,7 +48,7 @@ export const MARKS: [string, string][] = [['•', '•'], ['○', '○'], ['■'
 export function mark(list: { p: Para; empty: boolean }[]): string[] {
   const n: number[] = [], kind: string[] = []
   return list.map(({ p, empty }) => {
-    if (!p.auto) { n.length = Math.min(n.length, p.level + (p.bullet && !empty ? 0 : 0)); return empty ? '' : p.bullet ? (/wingding|symbol|webding/i.test(p.bfont) ? SYMBOL[p.bullet] ?? (p.bullet >= '\uf000' ? '▪' : p.bullet) : p.bullet) : '' }
+    if (!p.auto) { n.length = Math.min(n.length, p.level + (p.bullet && !empty ? 0 : 0)); return empty ? '' : p.bullet ? signOf(p.bfont, p.bullet) : '' }
     if (empty) return ''
     n.length = p.level + 1; n[p.level] = kind[p.level] === p.auto + p.from && n[p.level] ? n[p.level] + 1 : p.from; kind[p.level] = p.auto + p.from
     return numbered(p.auto, n[p.level])
@@ -121,6 +120,26 @@ const runCss = (xml: string, p: Para, s: Source) => (xml ? runStyle(readRun(back
 const tallest = (n: Doc, p: Para, s: Source) => { let z = 0; n.forEach((c) => { z = Math.max(z, c.marks[0] ? readRun(back(c.marks[0].attrs.xml), p.run, s.tones).size : p.run.size) }); return z || (n.attrs.end ? readRun(back(n.attrs.end), p.run, s.tones).size : p.run.size) }
 const bulletUrl = (p: Para, s: Source) => (p.picture ? s.pics(p.picture) : null)
 
+// ---- tabs
+
+let pen: CanvasRenderingContext2D | null = null
+/** What makes each tab of a paragraph as wide as it is, in order. A stop counts from the edge of the box, not from where the words start. Lines that run on to the next are not followed. */
+function tabsOf(n: Doc, p: Para, s: Source): string[] {
+  const bits: { t: string; r: Run }[] = []; let any = false
+  n.forEach((c) => { const r = c.marks[0] ? readRun(back(c.marks[0].attrs.xml), p.run, s.tones) : p.run, t = c.isText ? c.text! : c.type.name === 'br' ? '\n' : String(c.attrs.t ?? 'formula'); for (const q of t.split(/([\t\n])/)) if (q) { bits.push({ t: q, r }); any ||= q === '\t' } })
+  if (!any) return []
+  pen ??= document.createElement('canvas').getContext('2d'); const wide = ({ t, r }: { t: string; r: Run }) => { if (!pen) return 0; const px = (4 / 3) * s.scale; pen.font = `${r.italic ? 'italic ' : ''}${r.bold ? 700 : 400} ${r.size * px * (r.base ? 0.66 : 1)}px ${family(r.font)}`; return pen.measureText(r.caps === 'all' ? t.toUpperCase() : t).width + r.gap * px * t.length }
+  const out: string[] = []; let x = p.left + p.first + (p.bullet || p.auto || p.picture ? Math.max(0, -p.first) : 0)
+  bits.forEach((b, i) => {
+    if (b.t === '\n') { x = p.left; return } if (b.t !== '\t') { x += wide(b); return }
+    let to = 0, how = 'l'; for (const [at, k] of p.tabs) if (at > x + 0.5) { to = at; how = k; break }
+    if (x < p.left - 0.5 && (!to || p.left < to)) { to = p.left; how = 'l' } if (!to) to = (Math.floor((x + 0.5) / p.tab) + 1) * p.tab
+    if (how !== 'l') { let w = 0, j = i + 1, dot = false; for (; j < bits.length && !/[\t\n]/.test(bits[j].t) && !dot; j++) { const [q, rest] = how === 'dec' ? bits[j].t.split(/[.,](?=\d*$)/) : [bits[j].t]; w += wide({ ...bits[j], t: q }); dot = rest !== undefined } to = Math.max(x, to - (how === 'ctr' ? w / 2 : w)) }
+    out.push(x < p.left - 0.5 ? `tab-size:0;padding-left:${(to - x).toFixed(2)}px` : `tab-size:${Math.max(0.01, to - p.left).toFixed(2)}px`); x = to
+  })
+  return out
+}
+
 /** The words as they are shown when nobody types in them. */
 export function show(doc: Doc, s: Source, onLink?: (id: string, action: string) => void): HTMLElement {
   const box = document.createElement('div'), ps: { p: Para; empty: boolean }[] = []
@@ -128,10 +147,10 @@ export function show(doc: Doc, s: Source, onLink?: (id: string, action: string) 
   const marks = mark(ps); let i = 0
   doc.forEach((n) => {
     const { p } = ps[i], e = document.createElement('p')
-    dress(e, n, p, i === 0, marks[i], s)
+    dress(e, n, p, i === 0, marks[i], s); const stops = tabsOf(n, p, s); let tab = 0
     n.forEach((c) => {
       const t = document.createElement(c.type.name === 'br' ? 'br' : 'span')
-      if (c.isText) t.textContent = c.text!; else if (c.type.name === 'fld') t.textContent = c.attrs.t; else if (c.type.name === 'kept') { t.className = 'kept'; t.textContent = 'formula' }
+      if (c.isText) { if (stops.length && c.text!.includes('\t')) for (const q of c.text!.split(/(\t)/)) { if (q !== '\t') { t.append(q); continue } const y = document.createElement('span'); y.style.cssText = stops[tab++] ?? ''; y.textContent = q; t.append(y) } else t.textContent = c.text! } else if (c.type.name === 'fld') t.textContent = c.attrs.t; else if (c.type.name === 'kept') { t.className = 'kept'; t.textContent = 'formula' }
       const xml = c.marks[0]?.attrs.xml as string | undefined
       if (xml && t.localName !== 'br') { t.style.cssText = runCss(xml, p, s); const l = kid(back(xml), 'hlinkClick'); if (l && onLink) { t.style.cursor = 'pointer'; t.addEventListener('click', (ev) => { ev.stopPropagation(); onLink(att(l, 'id') ?? '', att(l, 'action') ?? '') }) } }
       e.append(t)
@@ -234,6 +253,7 @@ export class Typing {
     this.view = new EditorView({ mount: host }, {
       state: EditorState.create({ doc, plugins: [history(), keymap({ Enter: enter, 'Shift-Enter': (st, go) => { go?.(st.tr.replaceSelectionWith(schema.nodes.br.create(null, null, st.storedMarks ?? st.selection.$from.marks()), false).scrollIntoView()); return true }, Tab: shift(1), 'Shift-Tab': shift(-1), Escape: () => { this.on.leave(); return true }, Backspace: back1, 'Mod-z': undo, 'Mod-y': redo, 'Mod-Shift-z': redo, 'Mod-b': () => this.toggle('bold'), 'Mod-i': () => this.toggle('italic'), 'Mod-u': () => this.toggle('underline') }), keymap(baseKeymap)] }),
       dispatchTransaction: (tr: Transaction) => { const st = this.view.state.apply(tr); this.view.updateState(st); this.number(); if (tr.docChanged) this.on.change(st.doc); this.on.touch() },
+      decorations: (st) => { const l: Decoration[] = []; st.doc.forEach((n, at) => { if (!n.textContent.includes('\t')) return; const w = tabsOf(n, paraOf(back(n.attrs.xml), self.src), self.src); let k = 0; n.forEach((c, o) => { if (c.isText) for (let i = c.text!.indexOf('\t'); i >= 0; i = c.text!.indexOf('\t', i + 1)) l.push(Decoration.inline(at + 1 + o + i, at + 2 + o + i, { style: w[k++] ?? '' })) }) }); return DecorationSet.create(st.doc, l) },
       nodeViews: { p: (n) => new Line(n, () => self.src) },
       markViews: { r: (m: Mark) => { const e = document.createElement('span'); e.setAttribute('data-r', m.attrs.xml); return { dom: e, contentDOM: e, ignoreMutation: (q) => q.type === 'attributes' } } },
       handlePaste: (v, e) => { const t = e.clipboardData?.getData('text/plain'); if (!t || e.clipboardData?.getData('text/html').includes('data-pm-slice')) return false; const lines = t.replace(/\r/g, '').replace(/\n$/, '').split('\n'), at = v.state.selection.$from, m = v.state.storedMarks ?? at.marks(); let tr = v.state.tr.deleteSelection(); lines.forEach((l, i) => { if (i) { tr = tr.split(tr.selection.from) } if (l) tr = tr.insert(tr.selection.from, schema.text(l, m)) }); v.dispatch(tr.scrollIntoView()); return true },

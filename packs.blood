@@ -36,6 +36,9 @@ pub fn App.source(a: App, path: str) -> str {
     }
 }
 
+/// What the folder of an opened archive is called. With its ending, that of a Photos library would pass for one itself.
+pub fn pack_leaf(name: str) -> str { if is_photos(name) && name.len() > 14 { name[0..name.len() - 14].clone() } else { name.clone() } }
+
 /// Shows the folder an archive was unpacked to, in place of the archive.
 pub fn enter_pack(mut a: App, id: u64, dir: str) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
     let .Some(k) = a.pane_ix(id) else { return }
@@ -52,12 +55,19 @@ pub fn unpacked(mut a: App, id: u64, state: i32) needs { std.sys.Fs, std.sys.Clo
     let dir = a.panes[k].pack_dir.clone()
     a.panes[k].pack = 0
     if state == 3 && ext_of(leaf_of(path)) == "gz" && lone_gzip(path, dir) { how = 2; a.jobs.push(.PackAlone { dir: dir.clone(), from: path.clone() }) }
-    if how == 2 || how == 10 {
+    let photos = is_photos(leaf_of(path))
+    if how == 2 || how == 10 || how == 14 {
         let _ = a.packs.insert(dir.clone(), path.clone())
         let _ = a.opened.insert(stamp_of(path), dir.clone())
         // A comic is a pile of pages, so it opens as pictures.
         if ext_of(leaf_of(path)).starts_with("cb") { a.panes[k].grid = true }
+        if photos {
+            let _ = a.packs_fixed.insert(dir.clone(), "")
+            a.panes[k].grid = true
+            a.panes[k].pack_sort = Sorting { by: .Modified }
+        }
         enter_pack(mut a, id, dir)
+        if how == 14 { a.note = "Some pictures are only in iCloud. Those show as the small copy on this Mac, or not at all when there is none." }
         if how == 10 { a.note = "Part of this archive is damaged or locked. This is what could be read." }
         return
     }
@@ -66,7 +76,10 @@ pub fn unpacked(mut a: App, id: u64, state: i32) needs { std.sys.Fs, std.sys.Clo
     a.panes[k].error = match how {
         4 => "This archive holds far more than its size suggests, so Vein stopped opening it."
         5 => "There is too little free space on this disk to open this archive."
-        _ => if locked { "This archive has a password. Vein cannot open those yet." } else { "This archive is damaged, has a password, or is a kind this computer cannot read." }
+        11 => "macOS did not let Vein see your photos. Allow Vein in System Settings, Privacy & Security, Photos, then open this again."
+        12 => "This Photos library is on another disk. Vein can only open one on the disk that holds your home folder."
+        13 => "Vein could not read this Photos library. Opening it once in Photos may help."
+        _ => if photos { "Vein could not open this Photos library." } else if locked { "This archive has a password. Vein cannot open those yet." } else { "This archive is damaged, has a password, or is a kind this computer cannot read." }
     }
 }
 

@@ -16,6 +16,8 @@ async function change(p, e) {
   if (SHEETS.includes(e)) return p.order({ do: 'write', range: 'B2', values: [['Typed here']] })
   if (DECKS.includes(e)) return p.order({ do: 'write', page: 1, set: { add: 'text', x: 100, y: 100 }, text: 'Typed here' })
   if (SCENES.includes(e)) return p.order({ do: 'write', set: { add: 'box' } })
+  if (/^(ttf|otf|woff2?)$/.test(e)) return p.order({ do: 'write', set: { family: 'Typed here' } })
+  if (e === 'vsdx' || e === 'vstx') return p.order({ do: 'write', text: 'Typed here', set: { add: 'rect' } })
   if (e === 'eml' || e === 'msg' || e === 'epub') return p.order({ do: 'write', text: 'Typed here' })
   if (WORDS.includes(e)) { await p.order({ do: 'pick', end: true }); return p.keyboard.type('Typed here') }
   return p.order({ do: 'write', text: 'Typed here', x: 1, y: 1 })

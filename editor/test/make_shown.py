@@ -11,6 +11,9 @@ for e in ('eml', 'msg', 'vsdx', 'ttf', 'otf', 'woff', 'woff2', 'odp', 'rtf'): m.
 for e in ('svg', 'avif', 'jxl', 'exr', 'ico'): m.picture(e, e)
 for e, f in (('doc', 'report.docx'), ('odt', 'report.docx'), ('xls', 'book.xlsx'), ('ods', 'book.xlsx'), ('ppt', 'deck.pptx')):
     subprocess.run(['soffice', f'-env:UserInstallation=file://{m.t}/lo', '--headless', '--convert-to', e, '--outdir', to + 'shown', to + f], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# A template differs from a drawing in the name of its kind.
+with zipfile.ZipFile(to + 'shown/bench.vsdx') as a, zipfile.ZipFile(to + 'shown/bench.vstx', 'w', zipfile.ZIP_DEFLATED) as z:
+    for n in a.namelist(): z.writestr(n, a.read(n).replace(b'visio.drawing.main', b'visio.template.main'))
 # The same as OpenDocument, to be edited.
 for e, f in (('ods', 'book.xlsx'), ('ods', 'charts.xlsx'), ('odt', 'review.docx')):
     subprocess.run(['soffice', f'-env:UserInstallation=file://{m.t}/lo', '--headless', '--convert-to', e, '--outdir', to, to + f], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

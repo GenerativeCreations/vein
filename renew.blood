@@ -6,7 +6,7 @@ namespace vein
 // it is believed before the signature fits. The download is then checked against the sum in that file,
 // and takes the old version's place when Vein closes. Vein sends nothing about you or your files.
 
-pub const VERSION: str = "1.0.1"
+pub const VERSION: str = "1.0.2"
 pub const RENEW_FROM: str = "https://updates.generative-creations.com/vein/"
 /// The public half of the signing key, as base64. A copy with none here never looks for updates.
 pub const RENEW_KEY: str = "X60idNU9c8Jwby4pWsNczuqgQW0/vFWUuFoAoTGyjOc="
@@ -19,6 +19,10 @@ pub struct Renew {
     pub found: Found = Found {}
     /// Close, put the new version in place, and open again.
     pub again: bool = false
+    /// The folder it opens again with.
+    pub back: str = ""
+    /// Said once: this copy cannot put a new version in its own place.
+    pub stuck: bool = false
     /// The person asked, so the answer is said. Without that it stays quiet.
     pub asked: bool = false
     pub next: u64 = 0
@@ -75,6 +79,11 @@ pub fn no_offer(file: [u8], signature: str, key: str, have: str) -> str {
     if !genuine(file, signature, key) { return "The answer about new versions was not signed by Vein's makers, so Vein left it alone." }
     let version = if (try std.json.Value.parse(std.text.from_utf8_lossy(file))).ok() is .Some(v) { text_at(v, "version") } else { "" }
     if is_newer(version, have) { "Vein $version is out, but not for this computer." } else { "Vein $have is up to date." }
+}
+
+/// Why a version that is out stays out: what `renew_can` found, in words the person can act on.
+pub fn cannot_renew(version: str, why: i32) -> str {
+    if why == 2 { "Vein $version is out. Move Vein to Applications and open it there, so it can update itself." } else { "Vein $version is out, but Vein may not change the folder it is in. Move Vein to another folder, or get the new one from vein.red." }
 }
 
 /// What the signed release file offers this copy; nothing when the signature does not fit, when it is

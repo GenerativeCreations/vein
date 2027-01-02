@@ -114,7 +114,10 @@ pub fn load(mut a: App, id: u64) needs { std.sys.Fs, std.sys.Clock, Arrivals } {
     if kind is .Binary && seen.kind is .Archive { kind = .Archive }
     a.panes[k].kind = kind
     if kind is .Archive {
-        let known = a.opened.get(stamp_of(path)) ?? ""
+        // The first look into a Photos library can wait for the person's yes, and only a thread of its own may wait.
+        let fresh = is_photos(name)
+        if fresh { for (_, at) in a.packs.entries() { if at == path { fresh = false } } }
+        let known = if fresh { "" } else { a.opened.get(stamp_of(path)) ?? "" }
         if known != "" && taken(known) { enter_pack(mut a, id, known) } else { a.jobs.push(.Unpack { pane: id, path }) }
         return
     }
@@ -676,6 +679,12 @@ priv fn launch(mut a: App, id: u64) {
 /// One program as it is now.
 pub fn stamp_of(path: str) -> str needs { std.sys.Fs } {
     let s = (try std.sys.Fs.stat(path)).ok()
+    // A Photos library keeps its own date while pictures come, go and get hidden. Its list knows better.
+    if is_bundle(leaf_of(path)) && is_photos(leaf_of(path)) {
+        let out = path.clone()
+        for f in ["Photos.sqlite", "Photos.sqlite-wal"] { if (try std.sys.Fs.stat(join(join(path, "database"), f))).ok() is .Some(i) { out = "${i.len}|${i.modified.ns}|$out" } }
+        return out
+    }
     if s is .Some(i) { "${i.len}|${i.modified.ns}|$path" } else { "" }
 }
 
@@ -1262,7 +1271,7 @@ pub fn land_at(mut a: App, from: u64, path: str) needs { std.sys.Fs, std.sys.Clo
     go(mut a, id, dir)
     if a.pane_ix(id) is .Some(k) { land(mut a, k, leaf_of(path)) }
     // A program is only shown. Starting it takes a second, deliberate step.
-    if starts_things(leaf_of(path)) || is_bundle(leaf_of(path)) { return }
+    if starts_things(leaf_of(path)) || (is_bundle(leaf_of(path)) && !is_photos(leaf_of(path))) { return }
     let to = go_beside(mut a, id, path, false)
     a.tabs[a.tab].focus = to
 }

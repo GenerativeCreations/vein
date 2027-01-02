@@ -255,7 +255,7 @@ fn run(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, s
         let new = std.bytes.of_str(renew_file(turn, "new"))
         let _ = Native.renew_put(new.view_of())
         let _ = (try std.sys.Fs.remove(renew_file(turn, "new"))).ok()
-        if a.renew.again { Native.renew_open() }
+        if a.renew.again { let at = std.bytes.of_str(a.renew.back); Native.renew_open(at.view_of()) }
     }
     0
 }
@@ -757,7 +757,7 @@ fn do_job(mut a: App, mut sh: ui.Window, j: Job) needs { std.sys.Fs, std.sys.Clo
             let n = a.next
             a.next += 1
             let up = join(a.den, "$n")
-            let dir = join(up, leaf_of(path))
+            let dir = join(up, pack_leaf(leaf_of(path)))
             if a.den != "" && (try std.sys.Fs.make_dir_all(up)).ok() is .Some(_) {
                 let from = std.bytes.of_str(path)
                 let to = std.bytes.of_str(dir)
@@ -766,7 +766,12 @@ fn do_job(mut a: App, mut sh: ui.Window, j: Job) needs { std.sys.Fs, std.sys.Clo
             }
             if a.panes[k].pack == 0 { a.panes[k].error = "Vein could not make room to open this archive." }
         }
-        .RenewNow => { a.renew.again = a.renew.stage == .Ready }
+        .RenewNow => {
+            a.renew.again = a.renew.stage == .Ready
+            // A web page, or a place inside an archive, is not something to start with.
+            let at = if a.pane_ix(a.focus()) is .Some(k) { a.panes[k].path() } else { "" }
+            a.renew.back = if at != "" && !at.contains("://") && (try std.sys.Fs.resolve(at)).ok() is .Some(_) { at } else { "" }
+        }
         .StopUnpack { which } => Native.unpack_stop(which)
         .PackMoved { dir, to } => { let d = std.bytes.of_str(dir); let t = std.bytes.of_str(to); Native.keep_moved(d.view_of(), t.view_of()) }
         .PackAlone { dir, from } => { let d = std.bytes.of_str(dir); let f = std.bytes.of_str(from); Native.keep_alone(f.view_of(), d.view_of()) }
@@ -1345,6 +1350,15 @@ fn renew_step(mut a: App, turn: Turn, now: u64) -> bool needs { std.sys.Fs, Nati
             let sig = (try std.sys.Fs.read_text(renew_file(turn, "release.json.sig"))).ok() ?? ""
             let system = if std.path.host_flavor() is .Windows { "windows-x64" } else { "mac-arm64" }
             if offered(file.view_of(), sig, RENEW_KEY, system, VERSION) is .Some(f) {
+                let can = Native.renew_can()
+                if can != 1 {
+                    // Nothing is fetched that could not be used. It is said once, and again to who asks.
+                    let quiet = a.renew.stuck && !a.renew.asked
+                    a.renew.stuck = true
+                    a.renew.asked = false
+                    if !quiet { a.note = cannot_renew(f.version, can) }
+                    return !quiet
+                }
                 let got = renew_get(turn, f.url, "new", f.size)
                 if got { a.renew.stage = .Getting }
                 let now_to = if got { "Getting Vein ${f.version}…" } else { NOT_REACHED }

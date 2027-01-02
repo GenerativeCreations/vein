@@ -1319,9 +1319,20 @@ static int move_dir(const char *a, const char *b) { return !rename(a, b); }
 
 #include "repack.h"
 #include "keeper.h"
+#ifdef __APPLE__
+#include "photos.h"
+#endif
 
 THREAD pack_work(void *arg) {
     Pack *k = arg;
+#ifdef __APPLE__
+    if (is_photos(k->from)) {
+        int how = photos_open(k);
+        if (k->stop || (how != P_DONE && how != PH_SOME_AWAY)) drop_tree(k->dir);
+        k->state = k->stop ? P_NONE : how;
+        return 0;
+    }
+#endif
     uint64_t whole = size_of(k->from), most = whole * 200 > 4294967296ull ? whole * 200 : 4294967296ull;
     int state = P_FAILED, code = 1;
     // A password nobody uses: without one, a locked archive would wait for typing that cannot come.
@@ -1439,7 +1450,8 @@ uint32_t vein_unpack(const uint8_t *from, size_t fn, const uint8_t *dir, size_t 
     return 0;
 }
 
-// 1 working, 2 done, 3 cannot be read, 4 far too much inside, 5 disk nearly full, 10 damaged but partly read. An end is told once.
+// 1 working, 2 done, 3 cannot be read, 4 far too much inside, 5 disk nearly full, 10 damaged but partly read,
+// and for the library of Photos: 11 macOS said no, 12 on another disk, 13 not understood, 14 done but some are only in iCloud. An end is told once.
 int32_t vein_unpacked(uint32_t which, uint64_t *bytes, uint64_t *files) {
     if (which < 1 || which > PACKS) return P_FAILED;
     Pack *k = &g_pack[which - 1]; int s = k->state;
